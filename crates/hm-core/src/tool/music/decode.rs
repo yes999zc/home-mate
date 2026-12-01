@@ -185,6 +185,14 @@ pub(crate) fn spawn_decoder(
     tokio::task::spawn_blocking(move || decode_into(rx, content_type, out, max_seconds))
 }
 
+fn resolve_decoded_sample_rate(spec_rate: u32, container_rate: u32) -> u32 {
+    if spec_rate > 0 {
+        spec_rate
+    } else {
+        container_rate
+    }
+}
+
 fn decode_into(
     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     content_type: String,
@@ -243,16 +251,18 @@ fn decode_into(
         return;
     };
     let params = track.codec_params.clone();
-    let rate = params.sample_rate.unwrap_or(44_100);
-    let mut decoder =
-        match symphonia::default::get_codecs().make(&params, &DecoderOptions::default()) {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::warn!(error = %e, rate, "music: no decoder for this stream");
-                return;
-            }
-        };
-    let mut decoded_samples = 0f64;
+    let container_rate = params.sample_rate.unwrap_or(44_100);
+    let mut decoder = match symphonia::default::get_codecs()
+        .make(&params, &DecoderOptions::default())
+    {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, rate = container_rate, "music: no decoder for this stream");
+            return;
+        }
+    };
+    let mut decoded_seconds = 0f64;
+    let mut logged_rate_mismatch = false;
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -267,6 +277,20 @@ fn decode_into(
             Err(_) => break,
         };
         let spec = *audio.spec();
+        // HE-AAC (SBR) `.m4a` streams declare the doubled output rate (e.g.
+        // 44100 Hz) in the MP4 `mp4a` container box while `symphonia-codec-aac`
+        // skips SBR and decodes the core AAC-LC layer at half rate (22050 Hz).
+        // Always tag PCM blocks with `spec.rate` (the decoder's actual output
+        // sample rate) rather than the container header so playback runs at 1.0x.
+        let rate = resolve_decoded_sample_rate(spec.rate, container_rate);
+        if !logged_rate_mismatch && rate != container_rate {
+            tracing::info!(
+                container_rate,
+                decoded_rate = rate,
+                "music: decoded sample rate differs from container header; using decoder rate"
+            );
+            logged_rate_mismatch = true;
+        }
         let channels = spec.channels.count().max(1);
         let mut buf = SampleBuffer::<i16>::new(audio.capacity() as u64, spec);
         buf.copy_interleaved_ref(audio);
@@ -280,8 +304,11 @@ fn decode_into(
                 mono.push((sum / channels as i32) as i16);
             }
         }
-        decoded_samples += mono.len() as f64;
-        if decoded_samples / rate as f64 > max_seconds {
+        if mono.is_empty() {
+            continue;
+        }
+        decoded_seconds += mono.len() as f64 / rate as f64;
+        if decoded_seconds > max_seconds {
             tracing::warn!("music: stream longer than the decode cap, stopping");
             break;
         }
@@ -293,6 +320,113 @@ fn decode_into(
             .is_err()
         {
             return; // consumer gone: the play was stopped
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+
+    // Real 0.06s HE-AAC (SBR) `.m4a` fixture (1,705 bytes):
+    // MP4 `mp4a` container box declares 44,100 Hz, while the `esds`
+    // AudioSpecificConfig core AAC-LC layer is 22,050 Hz with SBR extension.
+    const HE_AAC_44K_CONTAINER_22K_CORE_M4A_B64: &str = concat!(
+        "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",
+    );
+
+    #[test]
+    fn resolve_decoded_sample_rate_prefers_decoder_rate_and_falls_back_on_zero() {
+        assert_eq!(resolve_decoded_sample_rate(22_050, 44_100), 22_050);
+        assert_eq!(resolve_decoded_sample_rate(48_000, 48_000), 48_000);
+        assert_eq!(resolve_decoded_sample_rate(0, 44_100), 44_100);
+    }
+
+    #[test]
+    fn he_aac_m4a_uses_decoder_core_sample_rate_not_container_header() {
+        let m4a = base64::engine::general_purpose::STANDARD
+            .decode(HE_AAC_44K_CONTAINER_22K_CORE_M4A_B64)
+            .expect("valid base64 fixture");
+
+        // Confirm the fixture reproduces the real-world mismatch: MP4 container
+        // `codec_params.sample_rate` claims 44,100 Hz while symphonia-codec-aac
+        // decodes the core layer at 22,050 Hz.
+        {
+            use symphonia::core::formats::FormatOptions;
+            use symphonia::core::io::MediaSourceStream;
+            use symphonia::core::meta::MetadataOptions;
+            use symphonia::core::probe::Hint;
+
+            let mut hint = Hint::new();
+            hint.mime_type("audio/mp4").with_extension("m4a");
+            let mss = MediaSourceStream::new(
+                Box::new(std::io::Cursor::new(m4a.clone())),
+                Default::default(),
+            );
+            let probed = symphonia::default::get_probe()
+                .format(
+                    &hint,
+                    mss,
+                    &FormatOptions::default(),
+                    &MetadataOptions::default(),
+                )
+                .expect("probe m4a");
+            let track = probed.format.default_track().expect("audio track");
+            assert_eq!(
+                track.codec_params.sample_rate,
+                Some(44_100),
+                "fixture mp4a box must declare 44,100 Hz"
+            );
+        }
+
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<PcmBlock>(16);
+        in_tx.try_send(m4a).unwrap();
+        drop(in_tx);
+
+        decode_into(in_rx, "audio/mp4".to_string(), out_tx, 60.0);
+
+        let mut blocks = Vec::new();
+        while let Ok(block) = out_rx.try_recv() {
+            blocks.push(block);
+        }
+        assert!(!blocks.is_empty(), "HE-AAC fixture must produce PCM blocks");
+        for block in &blocks {
+            assert_eq!(
+                block.sample_rate, 22_050,
+                "HE-AAC core PCM must be tagged at 22,050 Hz (not 44,100 Hz 2x speed)"
+            );
+            assert!(!block.pcm.is_empty());
         }
     }
 }
