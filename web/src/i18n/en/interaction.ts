@@ -208,6 +208,14 @@ export default {
   tonePresetBass: 'Bass',
   tonePresetCustom: 'Custom',
   toneReset: 'Reset to balanced',
+  toneProcessing: 'Audio processing',
+  toneProcessingOnHint:
+    'On: applies driver voicing, bass protection, compression, and the 10-band EQ below. Turn off to bypass all audio processing for original-sound passthrough (your EQ bands are preserved).',
+  toneProcessingOffHint:
+    'Off: bypasses driver voicing, 10-band EQ, compression, and limiter for original-sound passthrough. Turn back on to restore your saved EQ bands.',
+  toneBypassedBadge: 'Bypassed',
+  toneBypassNote:
+    'Audio processing is off (original-sound passthrough). Faders are locked with your bands preserved — click “Save and listen” to apply immediately.',
   toneSavedNotApplied: 'Saved, but the device did not confirm it',
   toneGlobal: 'all speakers',
   wakeLogTitle: 'Wake log',

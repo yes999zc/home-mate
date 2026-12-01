@@ -71,6 +71,10 @@ function onPointerDown(e: PointerEvent, i: number): void {
 }
 
 function onPointerMove(e: PointerEvent, i: number): void {
+  if (props.disabled) {
+    dragging.value = null
+    return
+  }
   if (dragging.value !== i) return
   move(e, i)
 }
@@ -96,6 +100,7 @@ function onWheel(e: WheelEvent, i: number): void {
 }
 
 function onKey(e: KeyboardEvent, i: number): void {
+  if (props.disabled) return
   const cur = props.modelValue[i]
   const map: Record<string, number> = {
     ArrowUp: cur + STEP,
@@ -133,7 +138,8 @@ function onKey(e: KeyboardEvent, i: number): void {
       <div
         class="geq__track"
         role="slider"
-        tabindex="0"
+        :tabindex="disabled ? -1 : 0"
+        :aria-disabled="disabled ? 'true' : undefined"
         :aria-label="`${FREQ_LABEL[freq] ?? freq} Hz`"
         :aria-valuemin="MIN"
         :aria-valuemax="MAX"

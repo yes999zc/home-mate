@@ -36,7 +36,9 @@ pub struct EqBandCfg {
 ///
 /// `curve` picks the voicing: `echomuse` (the EchoMuse biscuit voicing we
 /// ported), `official` (the stock EQ_50 shape fitted from the device),
-/// `rui` (the legacy ladder), `custom` (the bands ARE the curve).
+/// `rui` (the legacy ladder), `custom` (the bands ARE the curve), or `off`
+/// (bypass all output audio processing — voicing, EQ, compression, and limiter
+/// — for bit-exact original-sound passthrough while preserving saved `bands`).
 ///
 /// The default is the sound chosen by ear on the device on 2026-11-14:
 /// EchoMuse's voicing with a -6 dB bass / +4 dB presence / +2 dB air taste
@@ -74,7 +76,7 @@ impl Default for AudioEqConfig {
     }
 }
 
-pub const AUDIO_CURVES: [&str; 4] = ["echomuse", "official", "rui", "custom"];
+pub const AUDIO_CURVES: [&str; 5] = ["echomuse", "official", "rui", "custom", "off"];
 
 impl AudioEqConfig {
     /// What the gateway would clamp anyway is refused here instead, so the

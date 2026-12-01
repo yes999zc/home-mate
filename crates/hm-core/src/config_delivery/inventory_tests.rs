@@ -583,6 +583,11 @@ fn all_descriptors_have_typed_metadata_bounds_and_unit_isolation() {
     )
     .is_err());
 
+    let eq_curve = descriptor("audio_eq.curve").unwrap();
+    assert!(validate_descriptor_value(&eq_curve, "audio_eq.curve", &json!("off")).is_ok());
+    assert!(validate_descriptor_value(&eq_curve, "audio_eq.curve", &json!("echomuse")).is_ok());
+    assert!(validate_descriptor_value(&eq_curve, "audio_eq.curve", &json!("loud")).is_err());
+
     let eq_freq = descriptor("audio_eq.bands[0].freq").unwrap();
     assert!(validate_descriptor_value(&eq_freq, "audio_eq.bands[0].freq", &json!(16000.0)).is_ok());
     assert!(

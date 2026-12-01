@@ -813,6 +813,7 @@ fn enrich_descriptor(field: &mut FieldDescriptor) {
                 "official".into(),
                 "echomuse".into(),
                 "custom".into(),
+                "off".into(),
             ]),
             ..Default::default()
         }),

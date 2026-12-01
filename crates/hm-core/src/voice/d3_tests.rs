@@ -757,16 +757,26 @@ async fn voice_mode_requested_duplex_probe_guard_and_restore_projections_241() {
     let loop_dir = std::env::temp_dir().join(id::next("hm-loop-guard-241"));
     std::env::set_var("HM_LOOP_DIR", &loop_dir);
     let arm_path = loop_dir.join("arm");
+    let write_pcm = loop_dir.join("write.pcm");
+    let capture_pcm = loop_dir.join("capture.pcm");
+    let mics_pcm = loop_dir.join("mics.pcm");
     {
         let _guard = VoicePipeline::arm_loopback_probe_guard();
         assert!(
             arm_path.exists(),
             "arm file must exist while LoopbackProbeGuard is alive"
         );
+        std::fs::write(&write_pcm, b"pcm1").unwrap();
+        std::fs::write(&capture_pcm, b"pcm2").unwrap();
+        std::fs::write(&mics_pcm, b"pcm3").unwrap();
     }
     assert!(
         !arm_path.exists(),
         "Dropping LoopbackProbeGuard must remove <HM_LOOP_DIR>/arm"
+    );
+    assert!(
+        !write_pcm.exists() && !capture_pcm.exists() && !mics_pcm.exists(),
+        "Dropping LoopbackProbeGuard must also remove stranded <HM_LOOP_DIR>/*.pcm tracks"
     );
     let _ = std::fs::remove_dir_all(&loop_dir);
 

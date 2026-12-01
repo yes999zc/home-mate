@@ -55,7 +55,7 @@ fn web_dir() -> Option<PathBuf> {
         if p.join("index.html").is_file() {
             return Some(p);
         }
-        eprintln!("HM_WEB_DIR={dir} has no index.html — serving API only");
+        tracing::warn!("HM_WEB_DIR={dir} has no index.html — serving API only");
         return None;
     }
     let default = PathBuf::from("./web/dist");
@@ -91,12 +91,12 @@ async fn main() {
         return;
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "hm_core=info,tower_http=info".into()),
-        )
-        .init();
+    hm_core::logging::init_tracing();
+
+    // Embedded emOS speakers share a 4 MiB /run tmpfs with ntpd (/run/net.log.1),
+    // gateway logs, and probe tracks. Reclaim any accumulated tmpfs bloat at
+    // startup and keep it bounded periodically (strict no-op off root emOS).
+    hm_core::run_housekeeper::spawn_if_emos();
 
     // Speaker deployment: HM_CORE_CPU (supervisor = 2) keeps the core off the
     // audio firmware's core. Opt-in, degrade-never-panic (D/CPU task); the
@@ -335,7 +335,6 @@ async fn main() {
         state.assistant_name,
         marker.trim_end_matches('\0')
     );
-    println!("Home Mate core → http://{bind}  (console dev: web/ on :8931)");
 
     // M9: the auth gate distinguishes loopback (trusted: hm-release) from LAN
     // peers, so the peer address must reach the handlers. Serving without

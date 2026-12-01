@@ -536,7 +536,7 @@ export const getVoiceEvents = (
   )
 }
 
-export type AudioCurve = 'echomuse' | 'official' | 'rui' | 'custom'
+export type AudioCurve = 'echomuse' | 'official' | 'rui' | 'custom' | 'off'
 
 export interface EqBandConfig {
   freq: number

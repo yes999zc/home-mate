@@ -861,9 +861,11 @@ pub enum CoreFrame {
         score: Option<f32>,
     },
     /// M6c-2 (2026-11-14): the output tone. `curve` picks the fixed voicing
-    /// ("echomuse" | "official" | "rui" | "custom"); `bands` is the user's
-    /// peaking EQ on top of it. The gateway applies it to the playback thread
-    /// between periods and logs the result; nothing is played by this frame.
+    /// ("echomuse" | "official" | "rui" | "custom" | "off"); `bands` is the
+    /// user's peaking EQ on top of it (`off` bypasses all output processing
+    /// while preserving saved bands). The gateway applies it to the playback
+    /// thread between periods and logs the result; nothing is played by this
+    /// frame.
     AudioEq {
         device: String,
         curve: String,

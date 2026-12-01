@@ -1996,6 +1996,13 @@ async fn diagnostics_playback_loopback_reports_lag_and_verdict() {
     assert_eq!(lb["verdict"], "loopback_intact", "{resp:?}");
     assert_eq!(lb["lag_samples"], 300, "{resp:?}");
     assert!(lb["correlation"].as_f64().unwrap() > 0.99, "{resp:?}");
+    assert!(
+        !loop_dir.join("arm").exists()
+            && !loop_dir.join("write.pcm").exists()
+            && !loop_dir.join("capture.pcm").exists(),
+        "diagnostic_playback_loopback must clean up arm and *.pcm tracks after reading"
+    );
+    let _ = std::fs::remove_dir_all(&loop_dir);
 }
 
 /// Media trim (2026-11-10): a media-channel play is scaled by the persisted

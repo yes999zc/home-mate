@@ -13,16 +13,18 @@
  * point ~1.3 dB, so 均衡 sounds like the setting the user approved.
  */
 import { computed, ref, watch } from 'vue'
-import { getAudioEq, putAudioEq, type EqBandConfig } from '../../api'
+import { getAudioEq, putAudioEq, type AudioCurve, type EqBandConfig } from '../../api'
 import { t } from '../../i18n'
 import { useSave } from '../../hooks/useSave'
 import Panel from '../Panel.vue'
 import Pill from '../Pill.vue'
+import Toggle from '../Toggle.vue'
 import EmptyState from '../EmptyState.vue'
 import ErrorNotice from '../ErrorNotice.vue'
 import GraphicEq from './GraphicEq.vue'
 
 type Preset = 'balanced' | 'treble' | 'bass' | 'custom'
+type ActiveCurve = Exclude<AudioCurve, 'off'>
 
 /** Octave centres of the graphic EQ (the firmware's peaking bands at Q 1.4). */
 const BANDS = [31.5, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
@@ -40,12 +42,31 @@ const loaded = ref(false)
 const loadError = ref<unknown>(null)
 /** The config as loaded: the curve and any band this editor does not show are
  * carried back on save, so opening the card cannot silently rewrite them. */
-const baseCurve = ref<string>('echomuse')
+const baseCurve = ref<AudioCurve>('echomuse')
+/** Last non-bypass curve seen in this session (or server default when booting
+ * directly into `off`), restored when re-enabling audio processing. */
+const restoreCurve = ref<ActiveCurve>('echomuse')
+/** Server-advertised non-bypass default curve (fallback when restoring
+ * `'custom'` with zero bands, which `AudioEqConfig::validate()` rejects). */
+const defaultCurve = ref<ActiveCurve>('echomuse')
+const hasActiveCurve = ref(false)
 const offGrid = ref<EqBandConfig[]>([])
 /** Q as loaded per grid frequency: an unchanged save must not rewrite it
  * (the stored config may be a 3-band shape with Q 0.6/1.2/1.0). */
 const originalQ = ref<Record<number, number>>({})
 const { busy, message, tone, run } = useSave()
+
+const processingEnabled = computed<boolean>({
+  get: () => baseCurve.value !== 'off',
+  set: (on: boolean) => {
+    if (!on) {
+      baseCurve.value = 'off'
+      return
+    }
+    const hasBands = toBands(gains.value).length + offGrid.value.length > 0
+    baseCurve.value = restoreCurve.value === 'custom' && !hasBands ? defaultCurve.value : restoreCurve.value
+  },
+})
 
 const preset = computed<Preset>(() => {
   for (const key of Object.keys(PRESETS) as Array<Exclude<Preset, 'custom'>>) {
@@ -56,6 +77,7 @@ const preset = computed<Preset>(() => {
 })
 
 function applyPreset(key: Exclude<Preset, 'custom'>): void {
+  if (!processingEnabled.value) return
   gains.value = PRESETS[key].slice()
   // A preset IS the user curve: hidden off-grid bands from an older shape
   // must not be re-sent (they made Balanced 11 bands and Treble 12, which the
@@ -84,6 +106,15 @@ async function load(): Promise<void> {
     const cfg = await getAudioEq()
     gains.value = fromBands(cfg.bands)
     baseCurve.value = cfg.curve
+    if (cfg.default?.curve && cfg.default.curve !== 'off') {
+      defaultCurve.value = cfg.default.curve
+    }
+    if (cfg.curve !== 'off') {
+      restoreCurve.value = cfg.curve
+      hasActiveCurve.value = true
+    } else if (!hasActiveCurve.value) {
+      restoreCurve.value = defaultCurve.value
+    }
     originalQ.value = Object.fromEntries(
       cfg.bands.filter((b) => BANDS.some((f) => Math.abs(b.freq - f) < 1)).map((b) => [b.freq, b.q]),
     )
@@ -116,7 +147,7 @@ watch(
 async function save(): Promise<void> {
   await run(async () => {
     const res = await putAudioEq({
-      curve: baseCurve.value as never,
+      curve: baseCurve.value,
       bands: [...toBands(gains.value), ...offGrid.value],
     })
     await load()
@@ -138,6 +169,7 @@ function reset(): void {
 <template>
   <Panel icon="volume" apply="immediate" :title="t('toneTitle')" :hint="t('toneHint')">
     <template #actions>
+      <Pill v-if="loaded && !processingEnabled" size="sm" tone="warn">{{ t('toneBypassedBadge') }}</Pill>
       <!-- One tone for the whole household (user decision 2026-11-14): the
            card must not read as a property of the selected speaker. -->
       <Pill size="sm" tone="neutral">{{ t('toneGlobal') }}</Pill>
@@ -145,27 +177,40 @@ function reset(): void {
     <ErrorNotice v-if="loadError" :error="loadError" @retry="retry" />
     <EmptyState v-else-if="!loaded" :title="t('loading')" />
     <template v-else>
+      <Toggle
+        v-model="processingEnabled"
+        :label="t('toneProcessing')"
+        :hint="processingEnabled ? t('toneProcessingOnHint') : t('toneProcessingOffHint')"
+        :disabled="busy"
+      />
+
       <div class="tone__presets">
         <button
           v-for="key in (['balanced', 'treble', 'bass'] as const)"
           :key="key"
           type="button"
           class="tone__preset"
-          :class="{ 'tone__preset--on': preset === key }"
+          :class="{ 'tone__preset--on': processingEnabled && preset === key }"
+          :disabled="busy || !processingEnabled"
           @click="applyPreset(key)"
         >
           {{ key === 'balanced' ? t('tonePresetBalanced') : key === 'treble' ? t('tonePresetTreble') : t('tonePresetBass') }}
         </button>
-        <button type="button" class="tone__preset" :class="{ 'tone__preset--on': preset === 'custom' }" disabled>
+        <button
+          type="button"
+          class="tone__preset"
+          :class="{ 'tone__preset--on': processingEnabled && preset === 'custom' }"
+          disabled
+        >
           {{ t('tonePresetCustom') }}
         </button>
         <span class="tone__spacer"></span>
-        <button type="button" class="btn" :disabled="busy" @click="reset">{{ t('toneReset') }}</button>
+        <button type="button" class="btn" :disabled="busy || !processingEnabled" @click="reset">{{ t('toneReset') }}</button>
       </div>
 
-      <GraphicEq v-model="gains" :bands="BANDS" :disabled="busy" />
+      <GraphicEq v-model="gains" :bands="BANDS" :disabled="busy || !processingEnabled" />
 
-      <p class="tone__note">{{ t('toneNote') }}</p>
+      <p class="tone__note">{{ processingEnabled ? t('toneNote') : t('toneBypassNote') }}</p>
 
       <div class="tone__actions">
         <button type="button" class="btn btn--primary" :disabled="busy" @click="save">

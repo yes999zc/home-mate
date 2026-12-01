@@ -203,6 +203,12 @@ impl VoicePipeline {
         std::env::var("HM_LOOP_DIR").unwrap_or_else(|_| "/run/hm-loop".into())
     }
 
+    pub(super) fn cleanup_loopback_probe_dir(dir: &str) {
+        for name in ["arm", "write.pcm", "capture.pcm", "mics.pcm"] {
+            let _ = std::fs::remove_file(format!("{dir}/{name}"));
+        }
+    }
+
     pub(super) fn arm_loopback_probe(armed: bool) {
         let dir = Self::loopback_dir();
         let path = format!("{dir}/arm");
@@ -215,8 +221,10 @@ impl VoicePipeline {
     }
 
     pub(super) fn arm_loopback_probe_guard() -> LoopbackProbeGuard {
-        Self::arm_loopback_probe(true);
-        LoopbackProbeGuard
+        let dir = Self::loopback_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(format!("{dir}/arm"), b"");
+        LoopbackProbeGuard { dir }
     }
 
     pub async fn diagnostic_playback_loopback(
@@ -226,7 +234,7 @@ impl VoicePipeline {
         asset: Option<&str>,
     ) -> serde_json::Value {
         let asset = asset.unwrap_or("loopback-probe.wav");
-        let _probe_guard = Self::arm_loopback_probe_guard();
+        let probe_guard = Self::arm_loopback_probe_guard();
         let play = self
             .diagnostic_play_asset(assets_dir, asset, device, "media", None)
             .await;
@@ -240,7 +248,8 @@ impl VoicePipeline {
         // The tracks are written while the play runs; the last ch8 block
         // lands within one 80 ms capture block of the EOS.
         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-        let dir = std::env::var("HM_LOOP_DIR").unwrap_or_else(|_| "/run/hm-loop".into());
+        probe_guard.disarm();
+        let dir = probe_guard.dir().to_string();
         let read = |name: &str| -> Result<Vec<i16>, String> {
             let bytes =
                 std::fs::read(format!("{dir}/{name}")).map_err(|e| format!("{dir}/{name}: {e}"))?;
@@ -249,8 +258,9 @@ impl VoicePipeline {
                 .map(|c| i16::from_le_bytes([c[0], c[1]]))
                 .collect())
         };
-        drop(_probe_guard);
-        let (write, capture) = match (read("write.pcm"), read("capture.pcm")) {
+        let tracks = (read("write.pcm"), read("capture.pcm"));
+        drop(probe_guard);
+        let (write, capture) = match tracks {
             (Ok(w), Ok(c)) => (w, c),
             (Err(e), _) | (_, Err(e)) => {
                 return json!({
@@ -285,7 +295,7 @@ impl VoicePipeline {
         asset: Option<&str>,
     ) -> serde_json::Value {
         let asset = asset.unwrap_or("loopback-probe.wav");
-        let _probe_guard = Self::arm_loopback_probe_guard();
+        let probe_guard = Self::arm_loopback_probe_guard();
         let play = self
             .diagnostic_play_asset(assets_dir, asset, device, "media", None)
             .await;
@@ -293,10 +303,11 @@ impl VoicePipeline {
             return json!({ "ok": false, "error": "播放未确认；阵列测量不做", "play": play });
         }
         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-        let dir = std::env::var("HM_LOOP_DIR").unwrap_or_else(|_| "/run/hm-loop".into());
-        drop(_probe_guard);
-        let path = format!("{dir}/mics.pcm");
-        let bytes = match std::fs::read(&path) {
+        probe_guard.disarm();
+        let path = format!("{}/mics.pcm", probe_guard.dir());
+        let read_res = std::fs::read(&path);
+        drop(probe_guard);
+        let bytes = match read_res {
             Ok(b) => b,
             Err(e) => {
                 return json!({
@@ -2310,10 +2321,24 @@ pub(super) fn validate_vad(v: &VadSettings) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) struct LoopbackProbeGuard;
+pub(super) struct LoopbackProbeGuard {
+    dir: String,
+}
+
+impl LoopbackProbeGuard {
+    pub(super) fn dir(&self) -> &str {
+        &self.dir
+    }
+
+    /// Disarm `<dir>/arm` immediately so the firmware stops writing tracks
+    /// before diagnostic reads, while `Drop` cleans up all `.pcm` files.
+    pub(super) fn disarm(&self) {
+        let _ = std::fs::remove_file(format!("{}/arm", self.dir));
+    }
+}
 
 impl Drop for LoopbackProbeGuard {
     fn drop(&mut self) {
-        VoicePipeline::arm_loopback_probe(false);
+        VoicePipeline::cleanup_loopback_probe_dir(&self.dir);
     }
 }

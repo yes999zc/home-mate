@@ -635,6 +635,124 @@ Object.assign(globalThis, {
   assert.ok(!text(toneRoot).includes('Unknown error'))
   toneApp.unmount()
 
+  // Audio processing bypass (curve='off'): toggle locks EQ controls, preserves
+  // bands on save, and restores the prior active curve (or server default).
+  let eqState = {
+    curve: 'official' as string,
+    bands: [
+      { freq: 1000, gain_db: 3.5, q: 1.4 },
+      { freq: 175, gain_db: -6, q: 0.6 },
+    ],
+  }
+  const eqPuts: Array<{ curve: string; bands: Array<{ freq: number; gain_db: number; q: number }> }> = []
+  handler = (path, method, body) => {
+    if (path === '/api/v0/config/audio' && method === 'PUT') {
+      eqPuts.push(body)
+      eqState = { curve: body.curve, bands: body.bands }
+      return { state: 'applied', curve: eqState.curve, bands: eqState.bands, sent: ['dot2-a'], errors: [] }
+    }
+    if (path === '/api/v0/config/audio') {
+      return {
+        curve: eqState.curve,
+        bands: eqState.bands,
+        curves: ['echomuse', 'official', 'rui', 'custom', 'off'],
+        default: { curve: 'echomuse', bands: [] },
+        devices: ['dot2-a'],
+      }
+    }
+    return {}
+  }
+  const bypassRoot = node('root')
+  const bypassApp = renderer.createApp(ToneCard)
+  bypassApp.mount(bypassRoot)
+  await flush()
+  const bypassSwitch = () => all(bypassRoot).find((n) => n.tag === 'input' && n.props.role === 'switch')!
+  assert.equal(bypassSwitch().props.checked, true, 'audio processing switch starts ON for active curve')
+  assert.equal(button(bypassRoot, 'Balanced').props.disabled, false)
+  assert.ok(!text(bypassRoot).includes('Bypassed'))
+
+  // Toggle OFF -> presets/reset/EQ disable, Bypassed badge shows, Save sends curve='off' with preserved bands
+  bypassSwitch().props.onChange({ target: { checked: false } })
+  await nextTick()
+  assert.equal(bypassSwitch().props.checked, false)
+  assert.equal(button(bypassRoot, 'Balanced').props.disabled, true)
+  assert.equal(button(bypassRoot, 'Reset to balanced').props.disabled, true)
+  assert.ok(text(bypassRoot).includes('Bypassed'))
+  assert.ok(all(bypassRoot).some((n) => String(n.props.class ?? '').includes('geq--disabled')))
+  const disabledSliders = all(bypassRoot).filter((n) => n.props.role === 'slider')
+  assert.equal(disabledSliders.length, 10)
+  for (const s of disabledSliders) {
+    assert.equal(s.props.tabindex, -1, 'disabled EQ slider must be removed from tab order')
+    assert.equal(s.props['aria-disabled'], 'true', 'disabled EQ slider must expose aria-disabled')
+  }
+  let prevented = false
+  disabledSliders[5].props.onKeydown({ key: 'ArrowUp', preventDefault: () => { prevented = true } })
+  await nextTick()
+  assert.equal(prevented, false, 'disabled EQ slider must not hijack keyboard events')
+  assert.equal(disabledSliders[5].props['aria-valuenow'], 3.5, 'disabled EQ slider value must not change')
+  await button(bypassRoot, 'Save and listen').props.onClick()
+  await flush()
+  assert.equal(eqPuts.length, 1)
+  assert.equal(eqPuts[0].curve, 'off')
+  assert.equal(eqPuts[0].bands.length, 2, 'off-grid and on-grid bands preserved when bypassing')
+
+  // Toggle back ON in same session -> restores prior non-off curve ('official') with bands intact
+  bypassSwitch().props.onChange({ target: { checked: true } })
+  await nextTick()
+  const enabledSliders = all(bypassRoot).filter((n) => n.props.role === 'slider')
+  assert.equal(enabledSliders[0].props.tabindex, 0, 're-enabled EQ slider must be focusable')
+  assert.equal(enabledSliders[0].props['aria-disabled'], undefined)
+  await button(bypassRoot, 'Save and listen').props.onClick()
+  await flush()
+  assert.equal(eqPuts.length, 2)
+  assert.equal(eqPuts[1].curve, 'official', 're-enabling restores prior session curve')
+  assert.equal(eqPuts[1].bands.length, 2)
+  bypassApp.unmount()
+
+  // Fresh mount already in curve='off' -> starts unchecked, re-enabling restores default ('echomuse')
+  eqState = { curve: 'off', bands: [{ freq: 4000, gain_db: 4, q: 1.4 }] }
+  const bypassBootRoot = node('root')
+  const bypassBootApp = renderer.createApp(ToneCard)
+  bypassBootApp.mount(bypassBootRoot)
+  await flush()
+  const bootSwitch = all(bypassBootRoot).find((n) => n.tag === 'input' && n.props.role === 'switch')!
+  assert.equal(bootSwitch.props.checked, false, 'fresh mount on curve=off starts unchecked')
+  assert.ok(text(bypassBootRoot).includes('Bypassed'))
+  bootSwitch.props.onChange({ target: { checked: true } })
+  await nextTick()
+  await button(bypassBootRoot, 'Save and listen').props.onClick()
+  await flush()
+  assert.equal(eqPuts[2].curve, 'echomuse', 'fresh bypass re-enable falls back to default active curve')
+  assert.equal(eqPuts[2].bands.length, 1)
+  bypassBootApp.unmount()
+
+  // Edge case: curve='custom' with bands -> zeroed/cleared while bypassed -> re-enabling
+  // must fall back to default active curve ('echomuse') instead of sending invalid custom+[].
+  eqState = { curve: 'custom', bands: [{ freq: 1000, gain_db: 3, q: 1.4 }] }
+  const customBypassRoot = node('root')
+  const customBypassApp = renderer.createApp(ToneCard)
+  customBypassApp.mount(customBypassRoot)
+  await flush()
+  const customSwitch = () => all(customBypassRoot).find((n) => n.tag === 'input' && n.props.role === 'switch')!
+  const slider1k = () => all(customBypassRoot).find((n) => n.props.role === 'slider' && n.props['aria-label'] === '1K Hz')!
+  // Zero the only band via keyboard, then bypass & save (valid because curve='off' allows empty bands).
+  slider1k().props.onKeydown({ key: '0', preventDefault: () => {} })
+  await nextTick()
+  customSwitch().props.onChange({ target: { checked: false } })
+  await nextTick()
+  await button(customBypassRoot, 'Save and listen').props.onClick()
+  await flush()
+  assert.equal(eqPuts[3].curve, 'off')
+  assert.equal(eqPuts[3].bands.length, 0)
+  // Re-enable with zero bands: must restore 'echomuse', not invalid 'custom' with empty bands.
+  customSwitch().props.onChange({ target: { checked: true } })
+  await nextTick()
+  await button(customBypassRoot, 'Save and listen').props.onClick()
+  await flush()
+  assert.equal(eqPuts[4].curve, 'echomuse', 'empty-band re-enable from custom must fall back to default curve')
+  assert.equal(eqPuts[4].bands.length, 0)
+  customBypassApp.unmount()
+
   // P1-10: VolumeCard no longer renders obsolete physical-button-only mute hint
   const volRoot = node('root')
   const volApp = renderer.createApp(VolumeCard, {

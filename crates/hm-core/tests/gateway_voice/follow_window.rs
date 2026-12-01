@@ -845,7 +845,61 @@ async fn the_output_tone_is_pushed_on_connect_and_on_save() {
         .unwrap();
     assert_eq!(got["curve"], "echomuse");
     assert_eq!(got["bands"].as_array().unwrap().len(), 2);
+    assert!(
+        got["curves"].as_array().unwrap().iter().any(|v| v == "off"),
+        "GET /api/v0/config/audio must advertise 'off' in curves: {got}"
+    );
     assert_eq!(state.config.audio_eq().unwrap().bands[0].freq, 200.0);
+
+    // Switching to `curve: "off"` bypasses audio processing while preserving
+    // saved bands, pushes `AudioEq { curve: "off", .. }`, and persists on GET.
+    let put_off: Value = reqwest::Client::new()
+        .put(format!("{base}/api/v0/config/audio"))
+        .json(&json!({ "curve": "off" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_off["state"], "applied", "{put_off}");
+    assert_eq!(put_off["curve"], "off");
+    assert_eq!(put_off["bands"].as_array().unwrap().len(), 2);
+
+    let f = gw.until(|f| matches!(f, CoreFrame::AudioEq { .. })).await;
+    let CoreFrame::AudioEq { curve, bands, .. } = f else {
+        unreachable!()
+    };
+    assert_eq!(curve, "off");
+    assert_eq!(bands.len(), 2);
+
+    let got_off: Value = reqwest::get(format!("{base}/api/v0/config/audio"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got_off["curve"], "off");
+    assert_eq!(got_off["bands"].as_array().unwrap().len(), 2);
+
+    // `curve: "off"` with empty bands is also accepted.
+    let put_off_empty: Value = reqwest::Client::new()
+        .put(format!("{base}/api/v0/config/audio"))
+        .json(&json!({ "curve": "off", "bands": [] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_off_empty["state"], "applied", "{put_off_empty}");
+    assert_eq!(put_off_empty["curve"], "off");
+    assert!(put_off_empty["bands"].as_array().unwrap().is_empty());
+    let f = gw.until(|f| matches!(f, CoreFrame::AudioEq { .. })).await;
+    assert!(matches!(
+        f,
+        CoreFrame::AudioEq { ref curve, ref bands, .. } if curve == "off" && bands.is_empty()
+    ));
 
     // A curve outside the list is refused and nothing is pushed.
     let bad = reqwest::Client::new()

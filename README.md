@@ -76,8 +76,8 @@ flowchart TD
     LX06 --> L0["Prereq: Root SSH via open-xiaoai -> check MemTotal"]
     L0 -->|"≥ 180,000 kB (256 MB · Verified)"| L256["On-Speaker Dual-Wake (No NAS)<br/>👉 Track A1 &amp; LX06 AI Prompt"]
     L0 -->|"< 180,000 kB (128 MB · Experimental)"| L128{"Experimental — Have a LAN NAS?"}
-    L128 -->|"Yes (Experimental --thin)"| LThin["Track C NAS Full Docker Core + v0.0.56 --thin (Experimental)<br/>👉 Track A2 &amp; LX06 AI Prompt"]
-    L128 -->|"No (Not Recommended)"| LAsr["v0.0.56 --standalone-asr (Very Tight RAM · Experimental Only)<br/>👉 Track A3 (Consider Android / 256 MB)"]
+    L128 -->|"Yes (Experimental --thin)"| LThin["Track C NAS Full Docker Core + v0.0.57 --thin (Experimental)<br/>👉 Track A2 &amp; LX06 AI Prompt"]
+    L128 -->|"No (Not Recommended)"| LAsr["v0.0.57 --standalone-asr (Very Tight RAM · Experimental Only)<br/>👉 Track A3 (Consider Android / 256 MB)"]
 
     Android --> A1["Prereq: Track C Full Docker Core on NAS/Mac/PC (or existing speaker Core)"]
     A1 --> A2["Install v2.3.19 Signed APK (full-arm64 / universal / slim)"]
@@ -211,13 +211,13 @@ python3 -m http.server 18089 --directory build/lx06 &
 
 # Option A2 — 128 MB LX06 + NAS (Recommended; zero-compile prebuilt Thin Gateway -> NAS Full Docker Core):
 mkdir -p build/lx06 && for f in hm-lx06-thin.tar.xz hm-lx06-thin.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.56/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.57/$f" -o "build/lx06/$f"
 done && chmod +x build/lx06/init.sh build/lx06/unxz
 ./deploy/lx06/install-lx06.sh --thin --device-ip 192.168.1.50 --core-addr 192.168.1.10:8932 --device-id lx06-living --core-token "<TOKEN>"
 
 # Option A3 — 128 MB LX06 without NAS (Standalone Pure-ASR trial; zero-compile main bundle, no local KWS):
 mkdir -p build/lx06 && for f in hm-bundle.tar.xz hm-bundle.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.56/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.57/$f" -o "build/lx06/$f"
 done && chmod +x build/lx06/init.sh build/lx06/unxz
 ./deploy/lx06/install-lx06.sh --standalone-asr --device-ip 192.168.1.50 --device-id lx06-standalone
 ```

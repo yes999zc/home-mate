@@ -1460,9 +1460,25 @@ mod token_tests {
         bad.bands[0].q = 0.1;
         assert!(bad.validate().unwrap_err().contains("Q"));
 
-        let mut bad = d;
+        let mut bad = d.clone();
         bad.curve = "custom".into();
         bad.bands.clear();
         assert!(bad.validate().unwrap_err().contains("at least one band"));
+
+        // `off` bypasses all audio processing and accepts both empty and
+        // preserved valid bands, while still rejecting out-of-range bands.
+        let mut off_empty = d.clone();
+        off_empty.curve = "off".into();
+        off_empty.bands.clear();
+        assert!(off_empty.validate().is_ok());
+
+        let mut off_preserved = d.clone();
+        off_preserved.curve = "off".into();
+        assert!(off_preserved.validate().is_ok());
+
+        let mut off_bad_band = d;
+        off_bad_band.curve = "off".into();
+        off_bad_band.bands[0].freq = 5.0;
+        assert!(off_bad_band.validate().unwrap_err().contains("freq"));
     }
 }

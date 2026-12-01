@@ -437,6 +437,213 @@ async fn coordinator_dispatches_audio_eq_persisted_to_active_and_surfaces_readba
 }
 
 #[tokio::test]
+async fn coordinator_dispatches_audio_eq_off_preserving_bands_and_surfaces_readback() {
+    let (_dir, state) = make_app();
+    let delivery = ConfigDelivery::new(state.store.clone());
+    let enrolled = delivery.enroll("dot2-d").unwrap();
+    let hh = enrolled["household_id"].as_str().unwrap().to_string();
+
+    let (mut lines, mut wr) = connect_mock_gateway(&state).await;
+    let _worker = ConfigApplyCoordinator::start_for_app(&state);
+
+    let initial_bands = state.config.audio_eq().unwrap().bands;
+    assert!(
+        !initial_bands.is_empty(),
+        "default AudioEqConfig should have bands to verify preservation"
+    );
+
+    let pkg = make_pkg(
+        &hh,
+        Purpose::NodeConfig,
+        "dot2-d",
+        Some("dot2-d"),
+        vec![Block {
+            name: "audio_eq".into(),
+            schema_version: 1,
+            operations: vec![Operation::Set {
+                path: "audio_eq.curve".into(),
+                value: json!("off"),
+            }],
+        }],
+    );
+    let preflight = delivery.preflight("admin", pkg, json!({})).unwrap();
+    let app_id = "11111111-1111-4111-8111-111111111112";
+    delivery
+        .commit(
+            "admin",
+            &Commit {
+                plan_id: preflight["plan_id"].as_str().unwrap().into(),
+                plan_hash: preflight["plan_hash"].as_str().unwrap().into(),
+                expected_revision: preflight["expected_revision"].as_u64().unwrap(),
+                application_id: app_id.into(),
+            },
+        )
+        .unwrap();
+
+    let expected_band_count = initial_bands.len();
+    let gw_task = tokio::spawn(async move {
+        let mut saw_validate = false;
+        let mut saw_apply = false;
+        while let Ok(Some(line)) = lines.next_line().await {
+            match serde_json::from_str::<CoreFrame>(&line).unwrap() {
+                CoreFrame::ConfigStateGet { request_id, device } => {
+                    send_gw(
+                        &mut wr,
+                        &GatewayFrame::ConfigState {
+                            request_id: Some(request_id),
+                            device,
+                            gateway_boot_id: Some("boot-off".into()),
+                            state_revision: Some(1),
+                            capability_fingerprint: Some("fp-off".into()),
+                            blocks: vec![],
+                            ts: 200,
+                        },
+                    )
+                    .await;
+                }
+                CoreFrame::ConfigValidate {
+                    request_id,
+                    device,
+                    block,
+                    schema_version,
+                    block_hash,
+                    values,
+                    ..
+                } => {
+                    assert_eq!(block, ConfigBlock::AudioEq);
+                    assert_eq!(values["curve"], json!("off"));
+                    assert_eq!(
+                        values["bands"].as_array().unwrap().len(),
+                        expected_band_count
+                    );
+                    saw_validate = true;
+                    send_gw(
+                        &mut wr,
+                        &GatewayFrame::ConfigValidated {
+                            request_id,
+                            device,
+                            block,
+                            schema_version,
+                            block_hash,
+                            ok: true,
+                            supported: true,
+                            blockers: Vec::new(),
+                            state: ConfigReceiptStatus::Validated,
+                            reason: None,
+                            retryable: false,
+                            gateway_boot_id: Some("boot-off".into()),
+                            state_revision: Some(1),
+                            capability_fingerprint: None,
+                            evidence: None,
+                            ts: 201,
+                        },
+                    )
+                    .await;
+                }
+                CoreFrame::ConfigApply {
+                    device,
+                    core_node_id,
+                    data_epoch,
+                    application_id,
+                    operation_id,
+                    desired_revision,
+                    block_generation,
+                    block,
+                    schema_version,
+                    block_hash,
+                    values,
+                    ..
+                } => {
+                    assert_eq!(device, "dot2-d");
+                    assert_eq!(block, ConfigBlock::AudioEq);
+                    assert_eq!(values["curve"], json!("off"));
+                    assert_eq!(
+                        values["bands"].as_array().unwrap().len(),
+                        expected_band_count
+                    );
+                    saw_apply = true;
+                    send_gw(
+                        &mut wr,
+                        &GatewayFrame::ConfigReceipt {
+                            device: device.clone(),
+                            core_node_id: core_node_id.clone(),
+                            data_epoch,
+                            application_id: application_id.clone(),
+                            operation_id: operation_id.clone(),
+                            desired_revision,
+                            block_generation,
+                            block,
+                            schema_version,
+                            block_hash: block_hash.clone(),
+                            state: ConfigReceiptStatus::Persisted,
+                            reason: None,
+                            retryable: false,
+                            gateway_boot_id: Some("boot-off".into()),
+                            state_revision: Some(2),
+                            persisted_hash: Some("ph-off".into()),
+                            active_hash: None,
+                            active_values: None,
+                            evidence: None,
+                            ts: 202,
+                        },
+                    )
+                    .await;
+                    send_gw(
+                        &mut wr,
+                        &GatewayFrame::ConfigReceipt {
+                            device,
+                            core_node_id,
+                            data_epoch,
+                            application_id,
+                            operation_id,
+                            desired_revision,
+                            block_generation,
+                            block,
+                            schema_version,
+                            block_hash,
+                            state: ConfigReceiptStatus::Active,
+                            reason: None,
+                            retryable: false,
+                            gateway_boot_id: Some("boot-off".into()),
+                            state_revision: Some(2),
+                            persisted_hash: Some("ph-off".into()),
+                            active_hash: Some("ah-off".into()),
+                            active_values: Some(values),
+                            evidence: Some(json!({"applied_at_period_boundary": true})),
+                            ts: 244,
+                        },
+                    )
+                    .await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_validate);
+        assert!(saw_apply);
+    });
+
+    for _ in 0..80 {
+        let app = delivery.application("admin", app_id).unwrap();
+        if app["blocks"][0]["state"] == "applied" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    gw_task.await.unwrap();
+
+    let rb = delivery.readback("admin", app_id).unwrap();
+    assert_eq!(rb["publication"]["state"], json!("applied"));
+    assert_eq!(
+        rb["publication"]["gateway_receipt"][0]["active_hash"],
+        json!("ah-off")
+    );
+    let saved = state.config.audio_eq().unwrap();
+    assert_eq!(saved.curve, "off");
+    assert_eq!(saved.bands, initial_bands);
+}
+
+#[tokio::test]
 async fn coordinator_retries_on_retryable_boot_id_mismatch_and_rolls_back_on_partial_failure() {
     let (_dir, state) = make_app();
     let delivery = ConfigDelivery::new(state.store.clone());

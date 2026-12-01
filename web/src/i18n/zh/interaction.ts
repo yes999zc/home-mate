@@ -208,6 +208,14 @@ export default {
   tonePresetBass: '低音',
   tonePresetCustom: '自定义',
   toneReset: '恢复均衡',
+  toneProcessing: '音效处理',
+  toneProcessingOnHint:
+    '开启：应用喇叭校正、低音保护、压缩与下方十段 EQ；关闭可跳过全部音效处理，直通原声输出（EQ 设置会保留）。',
+  toneProcessingOffHint:
+    '已关闭：跳过喇叭校正、十段 EQ、压缩与限幅，直通原声输出；重新开启即可恢复已保留的 EQ 设置。',
+  toneBypassedBadge: '原声直通',
+  toneBypassNote:
+    '音效处理已关闭，当前为原声直通；推子已锁定但数值已保留，点击「保存并试听」后立即生效。',
   toneSavedNotApplied: '已保存，但设备没有确认生效',
   toneGlobal: '全局：所有音箱',
   wakeLogTitle: '唤醒记录',

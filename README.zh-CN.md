@@ -76,8 +76,8 @@ flowchart TD
     LX06 --> L0["前提：open-xiaoai 开 Root SSH → 查 MemTotal"]
     L0 -->|"≥ 180,000 kB (256 MB · 已实机验收)"| L256["本机满血双唤醒（无需 NAS）<br/>👉 轨道 A1 &amp; LX06 AI 提示词"]
     L0 -->|"< 180,000 kB (128 MB · 实验性)"| L128{"实验性支持：家里有常开 NAS 吗？"}
-    L128 -->|"有（实验性 --thin）"| LThin["轨道 C 全量 Docker Core + v0.0.56 --thin（实验性）<br/>👉 轨道 A2 &amp; LX06 AI 提示词"]
-    L128 -->|"无（不推荐日常使用）"| LAsr["v0.0.56 --standalone-asr（内存极紧·仅作实验参考）<br/>👉 轨道 A3（更推荐 256 MB 或安卓终端）"]
+    L128 -->|"有（实验性 --thin）"| LThin["轨道 C 全量 Docker Core + v0.0.57 --thin（实验性）<br/>👉 轨道 A2 &amp; LX06 AI 提示词"]
+    L128 -->|"无（不推荐日常使用）"| LAsr["v0.0.57 --standalone-asr（内存极紧·仅作实验参考）<br/>👉 轨道 A3（更推荐 256 MB 或安卓终端）"]
 
     Android --> A1["前提：轨道 C 在 NAS/电脑跑全量 Docker Core（或连已有音箱 Core 做管理）"]
     A1 --> A2["安装 v2.3.19 签名 APK（64位手机 full-arm64 / 32位86屏·R1 universal / 遥控 slim）"]
@@ -210,13 +210,13 @@ python3 -m http.server 18089 --directory build/lx06 &
 
 # 情况 A2：128 MB 小内存批次 + 有 NAS（推荐，免编译下载瘦网关包直连 NAS 全量 Docker Core）
 mkdir -p build/lx06 && for f in hm-lx06-thin.tar.xz hm-lx06-thin.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.56/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.57/$f" -o "build/lx06/$f"
 done && chmod +x build/lx06/init.sh build/lx06/unxz
 ./deploy/lx06/install-lx06.sh --thin --device-ip 192.168.1.50 --core-addr 192.168.1.10:8932 --device-id lx06-living --core-token "<TOKEN>"
 
 # 情况 A3：128 MB 小内存批次 + 无 NAS（单机纯 ASR 尝鲜，免编译下载主包，不跑本地 KWS）
 mkdir -p build/lx06 && for f in hm-bundle.tar.xz hm-bundle.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.56/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.57/$f" -o "build/lx06/$f"
 done && chmod +x build/lx06/init.sh build/lx06/unxz
 ./deploy/lx06/install-lx06.sh --standalone-asr --device-ip 192.168.1.50 --device-id lx06-standalone
 ```

@@ -242,7 +242,7 @@ impl Authority {
         }
         Ok(())
     }
-    fn session_fingerprint(&self) -> Result<String, String> {
+    fn fingerprint_lan_exempt(&self) -> bool {
         // Physical device sessions (`dev:*`) are owned by the device identity
         // (`DeviceSlot::can_be_claimed_by` blocks lower-trust hijacking) and are
         // bound/managed by `SessionStore` regardless of whether a LAN gateway
@@ -250,11 +250,14 @@ impl Authority {
         // (`lan_exempt = false`). Anonymous HTTP chat sessions (`physical_device
         // == None`) keep `lan_exempt` in the fingerprint so unauthenticated LAN
         // chat cannot share a session with loopback anonymous chat.
-        let fingerprint_lan_exempt = if self.physical_device.is_some() {
+        if self.physical_device.is_some() {
             false
         } else {
             self.lan_exempt
-        };
+        }
+    }
+    fn session_fingerprint(&self) -> Result<String, String> {
+        let fingerprint_lan_exempt = self.fingerprint_lan_exempt();
         serde_json::to_string(&(
             &self.principal,
             fingerprint_lan_exempt,
@@ -262,6 +265,24 @@ impl Authority {
             &self.scope.device_id,
             &self.write_scope,
         ))
+        .map_err(|e| e.to_string())
+    }
+    /// Pre-PR-#288 (`1a4b6f3`) 4-tuple authority fingerprint stored in existing
+    /// on-device SQLite databases before `lan_exempt` was inserted into the
+    /// tuple. Only non-`lan_exempt` authorities may match a legacy 4-tuple row
+    /// so unauthenticated LAN anonymous chat can never claim a pre-PR-#288
+    /// session.
+    fn legacy_session_fingerprint(&self) -> Result<Option<String>, String> {
+        if self.fingerprint_lan_exempt() {
+            return Ok(None);
+        }
+        serde_json::to_string(&(
+            &self.principal,
+            &self.scope.person_id,
+            &self.scope.device_id,
+            &self.write_scope,
+        ))
+        .map(Some)
         .map_err(|e| e.to_string())
     }
     pub(crate) fn session_is_bound(&self, session: &str) -> Result<bool, String> {
@@ -280,6 +301,9 @@ impl Authority {
         let fingerprint = self
             .session_fingerprint()
             .map_err(crate::store::StoreError::Authority)?;
+        let legacy = self
+            .legacy_session_fingerprint()
+            .map_err(crate::store::StoreError::Authority)?;
         let existing: Option<(String, i64)> = c
             .query_row(
                 "SELECT authority,data_epoch FROM execution_sessions WHERE session_id=?1",
@@ -287,7 +311,10 @@ impl Authority {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        Ok(existing.is_some_and(|(key, epoch)| key == fingerprint && epoch as u64 == self.epoch))
+        Ok(existing.is_some_and(|(key, epoch)| {
+            epoch as u64 == self.epoch
+                && (key == fingerprint || legacy.as_deref() == Some(key.as_str()))
+        }))
     }
     pub(crate) fn bind_session_in(
         &self,
@@ -296,6 +323,9 @@ impl Authority {
     ) -> crate::store::Result<()> {
         let fingerprint = self
             .session_fingerprint()
+            .map_err(crate::store::StoreError::Authority)?;
+        let legacy = self
+            .legacy_session_fingerprint()
             .map_err(crate::store::StoreError::Authority)?;
         let existing: Option<(String, i64)> = c
             .query_row(
@@ -306,6 +336,14 @@ impl Authority {
             .optional()?;
         match existing {
             Some((key, epoch)) if key == fingerprint && epoch as u64 == self.epoch => {}
+            Some((key, epoch))
+                if epoch as u64 == self.epoch && legacy.as_deref() == Some(key.as_str()) =>
+            {
+                c.execute(
+                    "UPDATE execution_sessions SET authority=?1 WHERE session_id=?2",
+                    rusqlite::params![fingerprint, session],
+                )?;
+            }
             Some(_) => {
                 return Err(crate::store::StoreError::Authority(
                     "session belongs to another execution scope".into(),
@@ -354,5 +392,198 @@ mod tests {
         assert_eq!(normal.confirmation_requester(), Some(Some("admin".into())));
         let lan_exempt = normal.with_lan_exempt(true);
         assert_eq!(lan_exempt.confirmation_requester(), None);
+    }
+
+    #[test]
+    fn legacy_4tuple_device_session_admits_reads_and_upgrades_in_place() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let sess_id = "dev:context12:dot2-b:ctx-legacy";
+        let legacy_sid = "dev:dot2-b";
+        let legacy_fp = serde_json::to_string(&(
+            "internal",
+            Option::<String>::None,
+            Some("dot2-b"),
+            ("", "dot2-b"),
+        ))
+        .unwrap();
+        store
+            .with(|c| {
+                for sid in [legacy_sid, sess_id] {
+                    c.execute(
+                        "INSERT INTO sessions(id,created_ms,title) VALUES (?1,1000,'')",
+                        [sid],
+                    )?;
+                    c.execute(
+                        "INSERT INTO execution_sessions(session_id,authority,data_epoch) VALUES (?1,?2,0)",
+                        rusqlite::params![sid, legacy_fp],
+                    )?;
+                }
+                c.execute(
+                    "INSERT INTO device_contexts(session_id,device,data_epoch,created_ms,last_activity_ms) VALUES (?1,'dot2-b',0,1000,1000)",
+                    [sess_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let ss = crate::session::SessionStore::new(store.clone());
+        let cur = ss
+            .current_device_context("dot2-b")
+            .expect("legacy 4-tuple context must remain readable")
+            .expect("context present");
+        assert_eq!(cur.session_id, sess_id);
+
+        // Wake admission must succeed without "session belongs to another execution scope".
+        let admitted = ss
+            .admit_device_context("dot2-b", 2000, 240_000, true)
+            .expect("legacy 4-tuple wake admission must succeed");
+        assert_eq!(admitted.session_id, sess_id);
+
+        // Explicit re-bind lazily migrates the row in-place to the 5-tuple format.
+        let auth = Authority::internal(
+            store.clone(),
+            ScopeContext {
+                device_id: Some("dot2-b".into()),
+                person_id: None,
+                room: None,
+            },
+        )
+        .unwrap();
+        auth.bind_session(sess_id)
+            .expect("re-binding legacy 4-tuple session must succeed");
+        let stored_fp: String = store
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT authority FROM execution_sessions WHERE session_id=?1",
+                    [sess_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(stored_fp, auth.session_fingerprint().unwrap());
+
+        // Retreat/archive path on a fresh legacy 4-tuple device context also succeeds
+        // and rotates cleanly to a new context.
+        let retreat_sid = "dev:context12:dot2-retreat:ctx-legacy";
+        let retreat_fp = serde_json::to_string(&(
+            "internal",
+            Option::<String>::None,
+            Some("dot2-retreat"),
+            ("", "dot2-retreat"),
+        ))
+        .unwrap();
+        store
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO sessions(id,created_ms,title) VALUES (?1,1000,'')",
+                    [retreat_sid],
+                )?;
+                c.execute(
+                    "INSERT INTO execution_sessions(session_id,authority,data_epoch) VALUES (?1,?2,0)",
+                    rusqlite::params![retreat_sid, retreat_fp],
+                )?;
+                c.execute(
+                    "INSERT INTO device_contexts(session_id,device,data_epoch,created_ms,last_activity_ms) VALUES (?1,'dot2-retreat',0,1000,1000)",
+                    [retreat_sid],
+                )?;
+                c.execute(
+                    "INSERT INTO messages(session_id,role,content,ts_ms) VALUES (?1,'user','hi',1500)",
+                    [retreat_sid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (archived_sid, archived_count) = ss
+            .archive_and_rotate_device_context("dot2-retreat", 3000)
+            .expect("archive_and_rotate_device_context must accept legacy 4-tuple row");
+        assert_eq!(archived_sid, retreat_sid);
+        assert_eq!(archived_count, 1);
+        let fresh_ctx = ss
+            .current_device_context("dot2-retreat")
+            .unwrap()
+            .expect("rotated fresh context present");
+        assert_ne!(fresh_ctx.session_id, retreat_sid);
+    }
+
+    #[test]
+    fn legacy_4tuple_rejects_wrong_device_epoch_and_lan_exempt_anonymous() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let dev_sid = "dev:dot2-b";
+        let dev_legacy_fp = serde_json::to_string(&(
+            "internal",
+            Option::<String>::None,
+            Some("dot2-b"),
+            ("", "dot2-b"),
+        ))
+        .unwrap();
+        let wrong_epoch_sid = "dev:dot2-b-old-epoch";
+        let anon_sid = "chat:anon-legacy";
+        // Pre-PR-#288 Authority::anonymous(store, None) has write_scope = None.
+        let anon_legacy_fp = serde_json::to_string(&(
+            "anonymous",
+            Option::<String>::None,
+            Option::<String>::None,
+            Option::<(&str, &str)>::None,
+        ))
+        .unwrap();
+        store
+            .with(|c| {
+                for (sid, fp, epoch) in [
+                    (dev_sid, &dev_legacy_fp, 0_i64),
+                    (wrong_epoch_sid, &dev_legacy_fp, 99_i64),
+                    (anon_sid, &anon_legacy_fp, 0_i64),
+                ] {
+                    c.execute(
+                        "INSERT INTO sessions(id,created_ms,title) VALUES (?1,1000,'')",
+                        [sid],
+                    )?;
+                    c.execute(
+                        "INSERT INTO execution_sessions(session_id,authority,data_epoch) VALUES (?1,?2,?3)",
+                        rusqlite::params![sid, fp, epoch],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let same_device = Authority::internal(
+            store.clone(),
+            ScopeContext {
+                device_id: Some("dot2-b".into()),
+                person_id: None,
+                room: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !same_device.session_is_bound(wrong_epoch_sid).unwrap(),
+            "legacy 4-tuple row from a different data_epoch must be rejected"
+        );
+        assert!(same_device.bind_session(wrong_epoch_sid).is_err());
+
+        let other_device = Authority::internal(
+            store.clone(),
+            ScopeContext {
+                device_id: Some("dot2-c".into()),
+                person_id: None,
+                room: None,
+            },
+        )
+        .unwrap();
+        assert!(!other_device.session_is_bound(dev_sid).unwrap());
+        assert!(other_device.bind_session(dev_sid).is_err());
+
+        let loopback_anon = Authority::anonymous(store.clone(), None).unwrap();
+        assert!(
+            loopback_anon.session_is_bound(anon_sid).unwrap(),
+            "fixture must match non-lan_exempt anonymous authority"
+        );
+
+        let lan_exempt_anon = loopback_anon.with_lan_exempt(true);
+        assert!(
+            !lan_exempt_anon.session_is_bound(anon_sid).unwrap(),
+            "lan_exempt anonymous chat must never match legacy 4-tuple rows"
+        );
+        assert!(lan_exempt_anon.bind_session(anon_sid).is_err());
     }
 }

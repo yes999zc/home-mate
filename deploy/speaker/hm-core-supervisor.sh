@@ -25,8 +25,9 @@ BINDIR=$DIR/bin
 # start at all, because the redirect fails before the binary is exec'd).
 if [ -d /run ] && [ -w /run ]; then LOGDIR=/run; else LOGDIR=/tmp; fi
 LOG=$LOGDIR/hm-core.log
-MAX_LOG=1048576               # 1MB cap: firmware log takes the other half
-KEEP_LOG=262144
+MAX_LOG=393216                # 384 KiB cap: leaves headroom inside 4 MiB /run tmpfs
+KEEP_LOG=65536
+NET_LOG_MAX=131072            # 128 KiB cap for /run/net.log* (ntpd O_APPEND inode)
 SUP_LOG=$DIR/supervisor.log
 SUP_MAX=65536
 SUP_KEEP=32768
@@ -63,22 +64,82 @@ sup_log() {
     echo "up=${UP}s wall=$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$SUP_LOG"
 }
 
-# RAM log cap, same shape as the audio supervisor.
+# Query LOGDIR usage percentage and available KiB without relying on Android
+# toolbox `df -Pk` (unsupported on emOS; `busybox df -k` works reliably).
+logdir_df_line() {
+    (busybox df -k "$LOGDIR" 2>/dev/null || df -Pk "$LOGDIR" 2>/dev/null || df -k "$LOGDIR" 2>/dev/null) | \
+        awk 'NR>1 {for(i=2;i<=NF;i++) if($i ~ /^[0-9]+%$/ && $(i-1) ~ /^[0-9]+$/) {u=$i; sub(/%/,"",u); print u, $(i-1); exit}}'
+}
+
+truncate_if_over() {
+    F="$1"
+    CAP="$2"
+    [ -f "$F" ] && [ ! -L "$F" ] || return 0
+    SZ=$(wc -c < "$F" 2>/dev/null)
+    if [ -n "$SZ" ] && [ "$SZ" -gt "$CAP" ] 2>/dev/null; then
+        : > "$F" 2>/dev/null
+    fi
+}
+
+# RAM log cap, same shape as the audio supervisor. Check every 60s and
+# truncate in place if the tmpfs itself is >= 80% full or < 768 KiB free
+# (avoiding ENOSPC when writing a backup copy onto a full /run).
+SUP_PID=$$
 (
+    SLEEP_PID=0
+    trap '[ "$SLEEP_PID" -gt 0 ] 2>/dev/null && kill "$SLEEP_PID" 2>/dev/null; exit 0' TERM INT
     while true; do
-        sleep 300
+        sleep 60 &
+        SLEEP_PID=$!
+        wait $SLEEP_PID
+        SLEEP_PID=0
+        kill -0 "$SUP_PID" 2>/dev/null || exit 0
+        STATS=$(logdir_df_line)
+        USE=""
+        FREE=""
+        if [ -n "$STATS" ]; then
+            set -- $STATS
+            USE=$1
+            FREE=$2
+        fi
+        if { [ -n "$USE" ] && [ "$USE" -ge 80 ] 2>/dev/null; } || \
+           { [ -n "$FREE" ] && [ "$FREE" -lt 768 ] 2>/dev/null; }; then
+            rm -f "${LOG}.1" 2>/dev/null
+            : > "$LOG" 2>/dev/null
+            if [ "$LOGDIR" = "/run" ]; then
+                [ -f /run/net.log.1 ] && [ ! -L /run/net.log.1 ] && : > /run/net.log.1 2>/dev/null
+                [ -f /run/net.log ] && [ ! -L /run/net.log ] && : > /run/net.log 2>/dev/null
+            fi
+            echo "[supervisor] emergency log truncate: ${LOGDIR} ${USE:-?}% full (${FREE:-?}KiB free)" >> "$LOG" 2>/dev/null
+            continue
+        fi
+        if [ "$LOGDIR" = "/run" ]; then
+            truncate_if_over /run/net.log.1 "$NET_LOG_MAX"
+            truncate_if_over /run/net.log "$NET_LOG_MAX"
+        fi
         SIZE=$(wc -c < "$LOG" 2>/dev/null)
-        if [ -n "$SIZE" ] && [ "$SIZE" -gt "$MAX_LOG" ]; then
-            tail -c $KEEP_LOG "$LOG" > "${LOG}.1" 2>/dev/null
-            : > "$LOG"
-            echo "[supervisor] log trimmed: ${SIZE} bytes" >> "$LOG"
+        if [ -n "$SIZE" ] && [ "$SIZE" -gt "$MAX_LOG" ] 2>/dev/null; then
+            if [ -z "$FREE" ] || [ "$FREE" -ge 1024 ] 2>/dev/null; then
+                tail -c $KEEP_LOG "$LOG" > "${LOG}.1" 2>/dev/null
+            else
+                rm -f "${LOG}.1" 2>/dev/null
+            fi
+            : > "$LOG" 2>/dev/null
+            echo "[supervisor] log trimmed: ${SIZE} bytes" >> "$LOG" 2>/dev/null
         fi
     done
 ) &
 TRIM_PID=$!
 
 CHILD=0
-trap 'sup_log "term signalled — core supervisor exiting"; kill $CHILD $TRIM_PID 2>/dev/null; wait $CHILD 2>/dev/null; exit 0' TERM INT
+cleanup_trim() {
+    if [ "$TRIM_PID" -gt 0 ] 2>/dev/null; then
+        kill "$TRIM_PID" 2>/dev/null
+        TRIM_PID=0
+    fi
+}
+trap 'cleanup_trim' EXIT
+trap 'sup_log "term signalled — core supervisor exiting"; [ "$CHILD" -gt 0 ] 2>/dev/null && kill "$CHILD" 2>/dev/null; cleanup_trim; [ "$CHILD" -gt 0 ] 2>/dev/null && wait "$CHILD" 2>/dev/null; exit 0' TERM INT
 
 # Speaker runtime env: loopback gateway link (firmware dials 127.0.0.1:8932;
 # paired LAN Cores auto-promote :8932 to 0.0.0.0 for Bearer-authenticated
