@@ -101,6 +101,7 @@ pub fn valid_peer_id(id: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct WakePeerReply {
     pub peer_id: String,
+    pub state: Option<String>,
     pub claim: Option<serde_json::Value>,
     pub server_time_ms: Option<i64>,
     pub local_midpoint_ms: i64,
@@ -455,6 +456,10 @@ impl FleetService {
                             .json::<serde_json::Value>()
                             .await
                             .unwrap_or(serde_json::Value::Null);
+                        let peer_state = answer
+                            .get("state")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
                         let peer_claim = answer.get("claim").filter(|c| !c.is_null()).cloned();
                         let server_time_ms = answer.get("server_time_ms").and_then(|v| v.as_i64());
                         let rtt_ms = t1_ms.saturating_sub(t0_ms).max(0) as u64;
@@ -463,6 +468,7 @@ impl FleetService {
                             true,
                             Some(WakePeerReply {
                                 peer_id,
+                                state: peer_state,
                                 claim: peer_claim,
                                 server_time_ms,
                                 local_midpoint_ms: midpoint_ms,

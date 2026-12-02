@@ -58,6 +58,14 @@ const reachablePeers = computed(() => {
   return nodes.filter((n) => n.last_ok_ms > 0 && !n.last_error).length
 })
 
+interface ArbClaimSummary {
+  device: string
+  room: string
+  active: boolean
+  word: string
+  rms: string
+}
+
 interface ArbDecisionRow {
   key: string
   tsMs: number
@@ -66,6 +74,7 @@ interface ArbDecisionRow {
   winnerRoom: string
   reason: string
   margin: string
+  claims: ArbClaimSummary[]
 }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -78,6 +87,27 @@ function str(v: unknown): string {
 
 function num(v: unknown): number | null {
   return typeof v === 'number' && Number.isFinite(v) ? v : null
+}
+
+function parseClaims(v: unknown): ArbClaimSummary[] {
+  if (!Array.isArray(v)) return []
+  const out: ArbClaimSummary[] = []
+  for (const item of v) {
+    const c = asRecord(item)
+    if (!c) continue
+    const device = str(c.device)
+    if (!device) continue
+    const word = str(c.word).trim()
+    const rmsNum = num(c.rms_dbfs)
+    out.push({
+      device,
+      room: str(c.room),
+      active: word.length > 0,
+      word,
+      rms: rmsNum !== null ? `${rmsNum.toFixed(1)} dBFS` : '—',
+    })
+  }
+  return out
 }
 
 const recentArbitrations = computed<ArbDecisionRow[]>(() => {
@@ -107,6 +137,7 @@ const recentArbitrations = computed<ArbDecisionRow[]>(() => {
         winnerRoom,
         reason,
         margin: parts.join(' · ') || '—',
+        claims: parseClaims(ev.claims ?? dec?.claims),
       }
     })
 })
@@ -259,13 +290,27 @@ async function save(): Promise<void> {
         <p v-if="!recentArbitrations.length" class="arb__events-empty">{{ t('arbEventsEmpty') }}</p>
         <ul v-else class="arb__event-list">
           <li v-for="row in recentArbitrations" :key="row.key" class="arb__event">
-            <span class="mono arb__event-time">{{ formatTime(row.tsMs) }}</span>
-            <Pill size="sm" :tone="kindTone(row.kind)">{{ kindLabel(row.kind) }}</Pill>
-            <span class="arb__event-winner">
-              {{ row.winner }}<template v-if="row.winnerRoom"> ({{ row.winnerRoom }})</template>
-            </span>
-            <span class="arb__event-reason">{{ reasonLabel(row.reason) }}</span>
-            <span v-if="row.margin !== '—'" class="mono arb__event-margin">{{ row.margin }}</span>
+            <div class="arb__event-main">
+              <span class="mono arb__event-time">{{ formatTime(row.tsMs) }}</span>
+              <Pill size="sm" :tone="kindTone(row.kind)">{{ kindLabel(row.kind) }}</Pill>
+              <span class="arb__event-winner">
+                {{ row.winner }}<template v-if="row.winnerRoom"> ({{ row.winnerRoom }})</template>
+              </span>
+              <span class="arb__event-reason">{{ reasonLabel(row.reason) }}</span>
+              <span v-if="row.margin !== '—'" class="mono arb__event-margin">{{ row.margin }}</span>
+            </div>
+            <div v-if="row.claims.length" class="arb__event-claims">
+              <span
+                v-for="(cl, clIdx) in row.claims"
+                :key="`${row.key}-${cl.device}-${clIdx}`"
+                class="mono arb__claim-chip"
+                :class="cl.active ? 'arb__claim-chip--active' : 'arb__claim-chip--passive'"
+              >
+                {{ cl.device }}<template v-if="cl.room">({{ cl.room }})</template>
+                · {{ cl.active ? t('arbClaimActive') : t('arbClaimPassive') }}
+                · {{ cl.rms }}
+              </span>
+            </div>
           </li>
         </ul>
         <p v-if="recentArbitrations.length" class="arb__events-note">{{ t('arbRoomLabelNote') }}</p>
@@ -406,13 +451,43 @@ async function save(): Promise<void> {
 
 .arb__event {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-2);
+  flex-direction: column;
+  gap: 0.25rem;
   padding: var(--sp-1) var(--sp-2);
   border-radius: var(--r-sm);
   background: var(--surface-2);
   font-size: var(--fs-xs);
+}
+
+.arb__event-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.arb__event-claims {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.arb__claim-chip {
+  padding: 0.08rem 0.4rem;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-1);
+  color: var(--ink-2);
+  font-size: 0.7rem;
+}
+
+.arb__claim-chip--active {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+.arb__claim-chip--passive {
+  color: var(--muted);
 }
 
 .arb__event-time {

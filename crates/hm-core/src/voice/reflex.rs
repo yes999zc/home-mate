@@ -266,7 +266,10 @@ impl VoicePipeline {
                 let local = self
                     .arbiter
                     .passive_presence_for(device)
-                    .unwrap_or_else(|| self.build_claim(device, id::now_ms() as i64, None, ""));
+                    .unwrap_or_else(|| {
+                        self.build_claim(device, id::now_ms() as i64, None, "")
+                            .with_passive_wake_capable(Some(true))
+                    });
                 let all = if self.arbiter.peer_count() > 0
                     || self.hub.online_household_acoustic_device_count() > 1
                 {
@@ -497,10 +500,20 @@ impl VoicePipeline {
         tokio::spawn(async move {
             let me = claim.device.clone();
             let id = pipe.arbiter.begin(claim.clone());
+            let mic_gain_offset_db = crate::config::ConfigService::new(pipe.store.clone())
+                .unit_acoustic_profile(&me)
+                .ok()
+                .map(|p| p.mic_gain_offset_db)
+                .unwrap_or(0.0);
+            let raw_rms_dbfs = rms_dbfs
+                .and_then(crate::gateway::valid_db)
+                .or_else(|| claim.rms_dbfs.map(|db| db - mic_gain_offset_db));
             pipe.note(
                 "wake_claim",
                 json!({ "device": me, "word": claim.word, "heard_ms": claim.heard_ms,
-                        "rms_dbfs": claim.rms_dbfs, "lag_ms": lag_ms, "room": claim.room,
+                        "rms_dbfs": claim.rms_dbfs, "raw_rms_dbfs": raw_rms_dbfs,
+                        "mic_gain_offset_db": mic_gain_offset_db,
+                        "lag_ms": lag_ms, "room": claim.room,
                         "mode": if enforce { "enforce" } else { "observe" },
                         "peers": pipe.arbiter.peer_count() }),
             );

@@ -1213,3 +1213,204 @@ async fn two_passive_nodes_stronger_than_active_node_produce_unique_final_winner
     );
     let _ = (link_b, link_c);
 }
+
+#[tokio::test]
+async fn idle_kws_only_peer_never_vetoes_active_room_via_passive_presence() {
+    // Reproduces the live children's-room (`dot2-d`) vs master-bedroom (`dot2-c`)
+    // dual-silence incident when `proactive_asr_wake = false`:
+    // dot2-c has loud NearEndPresence (-14 dBFS) while idle with proactive_asr_wake=false;
+    // dot2-d fires active KWS ("你好小瑞", -33 dBFS). dot2-c MUST NOT advertise passive
+    // presence and dot2-d MUST win cleanly.
+    let ((state_a, link_a, _), (state_b, link_b, _), (state_c, link_c, _)) =
+        mesh_three_cores().await;
+    for (st, dev) in [
+        (&state_a, "dot2-a"),
+        (&state_b, "dot2-b"),
+        (&state_c, "dot2-c"),
+    ] {
+        let fw = hm_core::voice::FollowWindowPatch {
+            idle_asr_enabled: Some(false),
+            ..Default::default()
+        };
+        st.voice
+            .set_mode_with_follow_window(
+                dev, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, fw, "test",
+            )
+            .unwrap();
+    }
+    let now = hm_core::id::now_ms();
+    link_c
+        .send(&GatewayFrame::NearEndPresence {
+            device: "dot2-c".into(),
+            ts_ms: now,
+            duration_ms: 400,
+            rms_dbfs: Some(-14.0),
+            noise_floor_dbfs: Some(-55.0),
+            snr_db: Some(35.0),
+            clipped: false,
+            echo_health: Some("healthy".into()),
+            profile_version: Some("dot2-array-postaec-v1".into()),
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    link_a
+        .send(&GatewayFrame::Keyword {
+            origin: InputOrigin::Legacy,
+            device: "dot2-a".into(),
+            ts: now,
+            seq: 1,
+            keyword: "你好小瑞".into(),
+            fed_ms: Some(900),
+            self_heard: false,
+            rms_dbfs: Some(-33.0),
+            lag_ms: Some(10),
+            bundle_id: None,
+            kws_generation: None,
+            kws_tier: None,
+            wake_dur_ms: None,
+            max_gap_ms: None,
+            l2_passed: None,
+        })
+        .await;
+
+    let log_a = wait_for_event(&state_a, Duration::from_secs(3), |e| {
+        e["kind"] == "keyword_wake"
+    })
+    .await;
+    assert!(
+        log_a.iter().any(|e| e["kind"] == "keyword_wake"),
+        "active KWS node dot2-a must wake when idle peer has proactive_asr_wake=false: {log_a:?}"
+    );
+    assert!(
+        !log_a.iter().any(|e| e["kind"] == "arbitration_lost"),
+        "active KWS node dot2-a must not lose to an idle KWS-only peer: {log_a:?}"
+    );
+    assert!(
+        !state_c
+            .voice
+            .arbiter_won_recently_for_test("dot2-c", Duration::from_secs(5)),
+        "idle KWS-only dot2-c must not record a passive win"
+    );
+    let _ = (link_b, link_c);
+}
+
+#[tokio::test]
+async fn legacy_peer_unverified_passive_presence_does_not_veto_active_kws() {
+    // Mixed-version fleet regression test: a legacy v0.5.0 peer stub answers
+    // `state: "passive_presence"` with `word: ""`, `-16.53 dBFS`, and NO
+    // `passive_wake_capable` field. Our v0.5.1 node firing active KWS at `-33 dBFS`
+    // must NOT be vetoed into dual silence by the legacy unproven passive claim.
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer_addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut stream) = conn else { continue };
+            let mut raw = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut buf = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if raw.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                buf.extend_from_slice(line.as_bytes());
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+            let want = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = vec![0u8; want];
+            if want > 0 {
+                let _ = raw.read_exact(&mut body);
+            }
+            if head.starts_with("post /api/v0/fleet/wake") {
+                let now = hm_core::id::now_ms() as i64;
+                let answer = json!({
+                    "state": "passive_presence",
+                    "claim": {
+                        "device": "dot2-c",
+                        "heard_ms": now - 50,
+                        "rms_dbfs": -16.53,
+                        "calibrated": true,
+                        "room": "主卧",
+                        "word": "",
+                        "snr_db": 33.7,
+                        "clipped": false,
+                        "echo_health": "healthy",
+                        "profile_version": "dot2-array-postaec-v1"
+                    },
+                    "server_time_ms": now
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    answer.len(),
+                    answer
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    let (state, link, _unused_peer, _addr) =
+        house(Value::Null, WakeArbitration::Enforce, true).await;
+    // Point fleet peer to our legacy passive_presence stub.
+    state
+        .fleet
+        .upsert(
+            "dot2-c",
+            &format!("http://{peer_addr}"),
+            Some("hm1_test_token"),
+            false,
+        )
+        .unwrap();
+
+    hit(&link).await;
+    let log = wait_for_event(&state, Duration::from_secs(3), |e| {
+        e["kind"] == "keyword_wake"
+    })
+    .await;
+    assert!(
+        log.iter().any(|e| e["kind"] == "keyword_wake"),
+        "active KWS must win over legacy unproven passive_presence peer: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|e| e["kind"] == "arbitration_lost"),
+        "legacy unproven passive_presence peer must not cause arbitration_lost: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn fleet_wake_rejects_out_of_range_rms_and_oversized_device() {
+    let (_state, _link, _peer, addr) = house(Value::Null, WakeArbitration::Enforce, false).await;
+    let bad_rms = json!({
+        "device": "dot2-e",
+        "heard_ms": hm_core::id::now_ms(),
+        "rms_dbfs": 500.0,
+        "word": "你好小瑞",
+    });
+    let resp_rms = post_json(addr, "/api/v0/fleet/wake", bad_rms.to_string()).await;
+    assert!(
+        resp_rms.contains("400"),
+        "out-of-range rms_dbfs must return 400 Bad Request: {resp_rms}"
+    );
+
+    let huge_dev = json!({
+        "device": "x".repeat(200),
+        "heard_ms": hm_core::id::now_ms(),
+        "rms_dbfs": -20.0,
+    });
+    let resp_dev = post_json(addr, "/api/v0/fleet/wake", huge_dev.to_string()).await;
+    assert!(
+        resp_dev.contains("400"),
+        "oversized device id must return 400 Bad Request: {resp_dev}"
+    );
+}

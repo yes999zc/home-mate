@@ -112,6 +112,12 @@ pub struct Claim {
     /// on the first packet without waiting for a prior RTT round (#76 / #171).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at_ms: Option<i64>,
+    /// Whether a passive `NearEndPresence` claim (`word == ""`) is actually
+    /// capable of waking on this utterance (e.g. `proactive_asr_wake == true`
+    /// or active room voice session). `Some(false)` marks a non-wake-capable
+    /// passive claim that must never veto an active KWS wake into dual silence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive_wake_capable: Option<bool>,
 }
 
 impl Claim {
@@ -130,6 +136,7 @@ impl Claim {
             session_sticky: false,
             clock_error_ms: None,
             sent_at_ms: None,
+            passive_wake_capable: None,
         }
     }
 
@@ -178,6 +185,11 @@ impl Claim {
 
     pub fn with_clock_error_ms(mut self, clock_error_ms: Option<u64>) -> Self {
         self.clock_error_ms = clock_error_ms;
+        self
+    }
+
+    pub fn with_passive_wake_capable(mut self, capable: Option<bool>) -> Self {
+        self.passive_wake_capable = capable;
         self
     }
 }
@@ -277,6 +289,20 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
             .then_with(|| a.device.cmp(&b.device))
     });
 
+    // Drop non-wake-capable passive claims (`word == ""` and
+    // `passive_wake_capable == Some(false)`) whenever at least one wake-capable
+    // claim exists, so an idle speaker with `proactive_asr_wake = false` (or a
+    // legacy peer whose passive capability is unverified) can never veto an
+    // active KWS wake into household-wide dual silence.
+    let wake_capable: Vec<&Claim> = group
+        .iter()
+        .copied()
+        .filter(|c| !(c.word.trim().is_empty() && c.passive_wake_capable == Some(false)))
+        .collect();
+    if !wake_capable.is_empty() {
+        group = wake_capable;
+    }
+
     if group.len() == 1 {
         return Some(Decision {
             winner: group[0].clone(),
@@ -297,6 +323,15 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
     //    acoustics cannot separate them, arrival time decides; when even that
     //    is identical, a fixed order does and the record says `tie_break`.
     //    A claim without a level never wins on loudness (it cannot prove one).
+    let margin_vs = |w: &Claim, r: &Claim| -> (Option<i64>, Option<f32>) {
+        (
+            Some(r.heard_ms - w.heard_ms),
+            match (w.rms_dbfs, r.rms_dbfs) {
+                (Some(a), Some(b)) => Some(a - b),
+                _ => None,
+            },
+        )
+    };
     let margin_of = |w: &Claim| -> (Option<i64>, Option<f32>) {
         let other = group
             .iter()
@@ -304,13 +339,7 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
             .filter(|c| c.device != w.device)
             .min_by_key(|c| c.heard_ms);
         match other {
-            Some(r) => (
-                Some(r.heard_ms - w.heard_ms),
-                match (w.rms_dbfs, r.rms_dbfs) {
-                    (Some(a), Some(b)) => Some(a - b),
-                    _ => None,
-                },
-            ),
+            Some(r) => margin_vs(w, r),
             None => (None, None),
         }
     };
@@ -344,11 +373,20 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
             }
         }
         if let Some(snr) = c.snr_db {
-            if !snr.is_finite() || snr < MIN_SNR_DB {
+            if !snr.is_finite() || snr < MIN_SNR_DB || snr > 120.0 {
                 return None;
             }
         }
-        c.rms_dbfs.filter(|db| db.is_finite() && *db >= -200.0)
+        c.rms_dbfs
+            .filter(|db| db.is_finite() && (-200.0..=30.0).contains(db))
+    };
+
+    let effective_level = |c: &Claim, raw: f32| -> f32 {
+        raw + if c.session_sticky {
+            crate::sovereignty::SESSION_STICKY_BONUS_DB
+        } else {
+            0.0
+        }
     };
 
     let mut levels: Vec<(&Claim, f32, f32)> = if profile_mismatch {
@@ -357,75 +395,205 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
         group
             .iter()
             .copied()
-            .filter_map(|c| {
-                loudness_eligible(c).map(|db| {
-                    let bonus = if c.session_sticky {
-                        crate::sovereignty::SESSION_STICKY_BONUS_DB
-                    } else {
-                        0.0
-                    };
-                    (c, db, db + bonus)
-                })
-            })
+            .filter_map(|c| loudness_eligible(c).map(|db| (c, db, effective_level(c, db))))
             .collect()
     };
 
+    let is_passive = |c: &Claim| c.word.trim().is_empty();
+    let valid_rms = |c: &Claim| -> Option<f32> {
+        c.rms_dbfs
+            .filter(|db| db.is_finite() && (-200.0..=30.0).contains(db))
+    };
     let max_active_raw = group
         .iter()
-        .filter(|c| !c.word.trim().is_empty())
-        .filter_map(|c| c.rms_dbfs.filter(|db| db.is_finite()))
+        .filter(|c| !is_passive(c))
+        .filter_map(|c| valid_rms(c))
         .fold(None::<f32>, |acc, db| Some(acc.map_or(db, |a| a.max(db))));
+    // A passive claim (`word == ""`) may only outcompete active KWS claims on
+    // loudness if its raw level clears `MIN_LOUDNESS_EVIDENCE_DBFS` and beats
+    // every active claim's raw level by at least `LOUDER_DB` (never via the
+    // +4 dB `session_sticky` bonus). A passive claim failing that bar must not
+    // hijack `levels[0]` / Step 3 `top`, suppress active-vs-active loudness
+    // separation, or steal via `sticky_only` narrowing.
+    let passive_blocked_by_active = |c: &Claim, raw: f32| -> bool {
+        is_passive(c)
+            && max_active_raw
+                .is_some_and(|act| raw < MIN_LOUDNESS_EVIDENCE_DBFS || raw < act + LOUDER_DB)
+    };
+
+    let blocked_passive_claim = |c: &Claim| -> bool {
+        loudness_eligible(c).is_some_and(|raw| passive_blocked_by_active(c, raw))
+    };
+    let all_others_blocked_passive = |loudest_dev: &str| -> bool {
+        group
+            .iter()
+            .all(|c| c.device == loudest_dev || blocked_passive_claim(c))
+    };
+
     if levels.len() >= 2 {
         levels.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-        let (loudest, loudest_raw, loudest_eff) = levels[0];
-        let (_, second_raw, second_eff) = levels[1];
-        // Require the loudest claim to clear MIN_LOUDNESS_EVIDENCE_DBFS and
-        // beat the runner-up by at least LOUDER_DB. A passive presence claim
-        // (`word == ""`) may only win on loudness if it also beats every active
-        // wake claim (`word != ""`) in the group by at least LOUDER_DB.
-        let passive_blocked = loudest.word.trim().is_empty()
-            && max_active_raw.is_some_and(|act| loudest_raw < act + LOUDER_DB);
-        if !passive_blocked
-            && loudest_raw >= MIN_LOUDNESS_EVIDENCE_DBFS
-            && loudest_eff - second_eff >= LOUDER_DB
-        {
-            let best_other_raw = levels[1..]
+        let contending: Vec<(&Claim, f32, f32)> = levels
+            .iter()
+            .copied()
+            .filter(|(c, raw, _)| !passive_blocked_by_active(c, *raw))
+            .collect();
+        let pair = if contending.len() >= 2 {
+            Some((contending[0], contending[1], contending.as_slice(), false))
+        } else if contending.len() == 1 && all_others_blocked_passive(&contending[0].0.device) {
+            let loudest = contending[0];
+            // Only compare a lone contending (active) claim against blocked passive
+            // peers when NO other non-blocked claim lacks loudness evidence, and
+            // rank/compare blocked passive peers by RAW level so a blocked passive
+            // claim's +4 dB `session_sticky` bonus never suppresses `Why::Louder`
+            // or overrides a louder non-sticky passive runner-up.
+            levels
                 .iter()
-                .map(|(_, raw, _)| *raw)
-                .fold(f32::NEG_INFINITY, f32::max);
-            let sticky_decided =
-                loudest.session_sticky && (loudest_raw - best_other_raw) < LOUDER_DB;
-            let why = if sticky_decided {
-                Why::SessionSticky
-            } else if levels.iter().any(|(c, _, _)| !c.calibrated) {
-                Why::LouderUncalibrated
+                .copied()
+                .filter(|(c, _, _)| c.device != loudest.0.device)
+                .max_by(|a, b| {
+                    a.1.total_cmp(&b.1)
+                        .then_with(|| b.0.heard_ms.cmp(&a.0.heard_ms))
+                        .then_with(|| b.0.device.cmp(&a.0.device))
+                })
+                .map(|runner_up| (loudest, runner_up, levels.as_slice(), true))
+        } else {
+            None
+        };
+        if let Some((
+            (loudest, loudest_raw, loudest_eff),
+            (runner_up, second_raw, second_eff),
+            pool,
+            runner_up_is_blocked_passive,
+        )) = pair
+        {
+            let runner_up_cmp = if runner_up_is_blocked_passive {
+                second_raw
             } else {
-                Why::Louder
+                second_eff
             };
-            let _ = second_raw;
-            let (m_ms, m_db) = margin_of(loudest);
-            return Some(Decision {
-                winner: loudest.clone(),
-                why,
-                margin_ms: m_ms,
-                margin_db: m_db,
-                considered: group.len(),
-            });
+            if loudest_raw >= MIN_LOUDNESS_EVIDENCE_DBFS && loudest_eff - runner_up_cmp >= LOUDER_DB
+            {
+                let best_other_raw = pool
+                    .iter()
+                    .filter(|(c, _, _)| c.device != loudest.device)
+                    .map(|(_, raw, _)| *raw)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let sticky_decided =
+                    loudest.session_sticky && (loudest_raw - best_other_raw) < LOUDER_DB;
+                let why = if sticky_decided {
+                    Why::SessionSticky
+                } else if pool.iter().any(|(c, _, _)| !c.calibrated) {
+                    Why::LouderUncalibrated
+                } else {
+                    Why::Louder
+                };
+                let (m_ms, m_db) = margin_vs(loudest, runner_up);
+                return Some(Decision {
+                    winner: loudest.clone(),
+                    why,
+                    margin_ms: m_ms,
+                    margin_db: m_db,
+                    considered: group.len(),
+                });
+            }
         }
     }
 
-    let mut incomplete_evidence = profile_mismatch || levels.len() < 2;
+    let contending_levels: Vec<(&Claim, f32, f32)> = levels
+        .iter()
+        .copied()
+        .filter(|(c, raw, _)| !passive_blocked_by_active(c, *raw))
+        .collect();
+    let sole_contender_vs_blocked_passives =
+        contending_levels.len() == 1 && all_others_blocked_passive(&contending_levels[0].0.device);
+    let mut incomplete_evidence = profile_mismatch
+        || levels.len() < 2
+        || (contending_levels.len() < 2 && !sole_contender_vs_blocked_passives);
 
     // 3. The loudest two measured claims are within LOUDER_DB (or below
     //    MIN_LOUDNESS_EVIDENCE_DBFS), or peers lack comparable level evidence.
-    //    When all peers have comparable level evidence, arrival time only
-    //    orders the claims that are still plausible rooms (>= MIN_LOUDNESS_EVIDENCE_DBFS
-    //    and within LOUDER_DB of the loudest). When acoustic evidence is
-    //    incomplete, everyone in the group competes on arrival time.
-    let mut tier: Vec<&Claim> = if incomplete_evidence {
-        group.clone()
+    //    When heterogeneous hardware profiles mix in the same round (e.g.
+    //    Dot2 + LX06), prune claims that are clearly dominated (>= LOUDER_DB)
+    //    by a SAME-profile peer before falling back to cross-profile arrival
+    //    time, so one mixed-model peer never lets a quiet far-room Dot2 beat a
+    //    loud near-room Dot2.
+    let mut tier: Vec<&Claim> = if profile_mismatch {
+        let mut dominated: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for pv in &distinct_profiles {
+            let pv_max_active_raw = group
+                .iter()
+                .filter(|c| {
+                    c.profile_version
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|p| p == *pv)
+                        && !is_passive(c)
+                })
+                .filter_map(|c| valid_rms(c))
+                .fold(None::<f32>, |acc, db| Some(acc.map_or(db, |a| a.max(db))));
+            let pv_passive_blocked = |c: &Claim, raw: f32| -> bool {
+                is_passive(c)
+                    && pv_max_active_raw.is_some_and(|act| {
+                        raw < MIN_LOUDNESS_EVIDENCE_DBFS || raw < act + LOUDER_DB
+                    })
+            };
+            let mut sub: Vec<(&Claim, f32, f32)> = group
+                .iter()
+                .copied()
+                .filter(|c| {
+                    c.profile_version
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|p| p == *pv)
+                })
+                .filter_map(|c| loudness_eligible(c).map(|db| (c, db, effective_level(c, db))))
+                .collect();
+            for &(c, raw, _) in &sub {
+                if pv_passive_blocked(c, raw) {
+                    dominated.insert(c.device.as_str());
+                }
+            }
+            sub.retain(|(c, raw, _)| !pv_passive_blocked(c, *raw));
+            if sub.len() < 2 {
+                continue;
+            }
+            sub.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+            for (i, &(dom, dom_raw, dom_eff)) in sub.iter().enumerate() {
+                if dom_raw < MIN_LOUDNESS_EVIDENCE_DBFS || dominated.contains(dom.device.as_str()) {
+                    continue;
+                }
+                for &(other, other_raw, other_eff) in &sub[i + 1..] {
+                    let passive_dominance_blocked =
+                        is_passive(dom) && !is_passive(other) && dom_raw < other_raw + LOUDER_DB;
+                    if !passive_dominance_blocked && dom_eff - other_eff >= LOUDER_DB {
+                        dominated.insert(other.device.as_str());
+                    }
+                }
+            }
+        }
+        let survivors: Vec<&Claim> = group
+            .iter()
+            .copied()
+            .filter(|c| !dominated.contains(c.device.as_str()))
+            .collect();
+        if survivors.is_empty() {
+            group.clone()
+        } else {
+            survivors
+        }
+    } else if incomplete_evidence {
+        let non_blocked: Vec<&Claim> = group
+            .iter()
+            .copied()
+            .filter(|c| loudness_eligible(c).is_none_or(|raw| !passive_blocked_by_active(c, raw)))
+            .collect();
+        if non_blocked.is_empty() {
+            group.clone()
+        } else {
+            non_blocked
+        }
     } else {
-        match levels
+        match contending_levels
             .iter()
             .filter(|(_, raw, _)| *raw >= MIN_LOUDNESS_EVIDENCE_DBFS)
             .map(|(_, _, eff)| *eff)
@@ -438,22 +606,52 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
                 .copied()
                 .filter(|c| {
                     loudness_eligible(c).is_some_and(|raw| {
-                        let eff = raw
-                            + if c.session_sticky {
-                                crate::sovereignty::SESSION_STICKY_BONUS_DB
-                            } else {
-                                0.0
-                            };
-                        raw >= MIN_LOUDNESS_EVIDENCE_DBFS && top - eff < LOUDER_DB
+                        !passive_blocked_by_active(c, raw)
+                            && raw >= MIN_LOUDNESS_EVIDENCE_DBFS
+                            && top - effective_level(c, raw) < LOUDER_DB
                     })
                 })
                 .collect(),
-            None => group.clone(),
+            None => {
+                let non_blocked: Vec<&Claim> = group
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        loudness_eligible(c).is_none_or(|raw| !passive_blocked_by_active(c, raw))
+                    })
+                    .collect();
+                if non_blocked.is_empty() {
+                    group.clone()
+                } else {
+                    non_blocked
+                }
+            }
         }
     };
     let mut sticky_tier_narrowed = false;
     let sticky_only: Vec<&Claim> = tier.iter().copied().filter(|c| c.session_sticky).collect();
-    if !sticky_only.is_empty() && sticky_only.len() < tier.len() {
+    let tier_has_active_kws = tier.iter().any(|c| !is_passive(c));
+    let sticky_has_active_kws = sticky_only.iter().any(|c| !is_passive(c));
+    let sticky_beats_tier_active_raw =
+        if !profile_mismatch && tier_has_active_kws && !sticky_has_active_kws {
+            let best_sticky_raw = sticky_only
+                .iter()
+                .filter_map(|c| loudness_eligible(c))
+                .fold(f32::NEG_INFINITY, f32::max);
+            let best_tier_active_raw = tier
+                .iter()
+                .filter(|c| !is_passive(c))
+                .filter_map(|c| valid_rms(c))
+                .fold(None::<f32>, |acc, db| Some(acc.map_or(db, |a| a.max(db))));
+            best_sticky_raw >= MIN_LOUDNESS_EVIDENCE_DBFS
+                && best_tier_active_raw.is_some_and(|act| best_sticky_raw >= act + LOUDER_DB)
+        } else {
+            false
+        };
+    if !sticky_only.is_empty()
+        && sticky_only.len() < tier.len()
+        && (!tier_has_active_kws || sticky_has_active_kws || sticky_beats_tier_active_raw)
+    {
         tier = sticky_only;
         sticky_tier_narrowed = true;
     }
@@ -475,7 +673,7 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
             .filter(|c| {
                 !c.word.trim().is_empty()
                     && c.rms_dbfs
-                        .filter(|v| v.is_finite())
+                        .filter(|v| v.is_finite() && (-200.0..=30.0).contains(v))
                         .is_none_or(|act| max_tier_raw < act + LOUDER_DB)
             })
             .collect();
@@ -693,6 +891,17 @@ impl Arbiter {
                 };
             }
             return;
+        }
+        while recent.len() >= MAX_ARBITER_DEVICES {
+            let Some(oldest_idx) = recent
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.seen)
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            recent.swap_remove(oldest_idx);
         }
         recent.push(ForeignEntry {
             raw_heard_ms,
@@ -950,8 +1159,10 @@ impl Arbiter {
     /// Record a fresh event-driven `NearEndPresence` claim so this node can
     /// enter peer contention passively when queried by a peer even without KWS.
     /// Within the same `COALESCE_MS` utterance window, preserves the utterance's
-    /// vocal peak `rms_dbfs` and `snr_db` so a softer trailing syllable never
-    /// downgrades the wake peak.
+    /// vocal peak `rms_dbfs` and `snr_db` WITHOUT ratcheting its original
+    /// `heard_ms` or liveness timestamp forward — so a stale peak expires
+    /// cleanly after `COALESCE_MS` instead of persisting indefinitely on
+    /// quieter follow-up frames.
     pub fn record_passive_presence(&self, mut claim: Claim) {
         if !Self::claim_in_household_domain(&claim) {
             return;
@@ -959,16 +1170,31 @@ impl Arbiter {
         let device = claim.device.clone();
         let coalesce = Duration::from_millis(COALESCE_MS as u64);
         let mut st = crate::lock_or_recover(&self.state, "arbitration.state");
-        if let Some((prev, seen)) = st.passive_presence.get(&device) {
-            if seen.elapsed() <= coalesce && (claim.heard_ms - prev.heard_ms).abs() <= COALESCE_MS {
+        if let Some((prev, prev_seen)) = st.passive_presence.get_mut(&device) {
+            if prev_seen.elapsed() <= coalesce
+                && (claim.heard_ms - prev.heard_ms).abs() <= COALESCE_MS
+            {
                 if let (Some(p_rms), Some(c_rms)) = (prev.rms_dbfs, claim.rms_dbfs) {
-                    if p_rms > c_rms {
-                        claim.rms_dbfs = Some(p_rms);
-                        claim.snr_db = match (prev.snr_db, claim.snr_db) {
-                            (Some(a), Some(b)) => Some(a.max(b)),
-                            (a, b) => a.or(b),
-                        };
+                    if p_rms >= c_rms {
+                        // Retain the earlier peak AND its original timestamp/Instant
+                        // (no ratchet on equal or quieter follow-up frames), while
+                        // preserving sticky clipping; propagate to compatible open sibling rounds.
+                        prev.clipped |= claim.clipped;
+                        let retained = prev.clone();
+                        for other in st.rounds.values_mut() {
+                            if other.claim.device != retained.device
+                                && other.started.elapsed() <= coalesce
+                                && (other.claim.heard_ms - retained.heard_ms).abs() <= COALESCE_MS
+                            {
+                                Self::merge_foreign_claim(&mut other.foreign, retained.clone());
+                            }
+                        }
+                        Self::prune_device_maps_locked(&mut st);
+                        return;
                     }
+                    // New strictly louder peak within the same window: preserve
+                    // sticky clipping flag so a clipped peak cannot be cleared.
+                    claim.clipped |= prev.clipped;
                 }
             }
         }
@@ -1231,6 +1457,17 @@ impl Arbiter {
                 }
                 if let Some(v) = reply.claim {
                     if let Ok(mut c) = serde_json::from_value::<Claim>(v) {
+                        // A legacy peer (pre-v0.5.1) replying with `state: "passive_presence"`
+                        // does not attest `passive_wake_capable: Some(true)` and may have
+                        // `proactive_asr_wake = false`; mark it non-wake-capable so it
+                        // cannot veto an active KWS wake into dual silence in mixed-version
+                        // fleets.
+                        if reply.state.as_deref() == Some("passive_presence")
+                            && c.word.trim().is_empty()
+                            && c.passive_wake_capable.is_none()
+                        {
+                            c.passive_wake_capable = Some(false);
+                        }
                         let raw_heard_ms = c.heard_ms;
                         if let Some(server_time_ms) = reply.server_time_ms {
                             Self::record_peer_clock_locked(
@@ -1833,5 +2070,474 @@ mod stale_claim_tests {
         assert_eq!(reply["state"], "passive_presence");
         assert_eq!(reply["claim"]["device"], "dot2-b");
         assert!(arbiter.won_recently("dot2-b", Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn non_wake_capable_passive_claim_never_vetoes_active_kws() {
+        // Reproduces live dot2-d (-32.99 dBFS active KWS) vs dot2-c (-16.53 dBFS
+        // non-wake-capable passive presence): dot2-d must win cleanly as Solo,
+        // never losing into dual silence.
+        let active_d = c("dot2-d", 10_000, Some(-32.99)).with_word("你好小瑞");
+        let passive_c = c("dot2-c", 9_950, Some(-16.53)).with_passive_wake_capable(Some(false));
+        let dec = decide(&[active_d.clone(), passive_c.clone()], &[]).unwrap();
+        assert_eq!(dec.winner.device, "dot2-d");
+        assert_eq!(dec.why, Why::Solo);
+
+        // In a 3-node round with 2 active KWS claims and 1 non-wake-capable
+        // passive claim, the passive claim must not corrupt the active comparison.
+        let active_b = c("dot2-b", 9_900, Some(-42.0)).with_word("你好小瑞");
+        let dec3 = decide(&[active_d, active_b, passive_c], &[]).unwrap();
+        assert_eq!(dec3.winner.device, "dot2-d");
+        assert_eq!(dec3.why, Why::Louder);
+        assert!((dec3.margin_db.unwrap() - 9.01).abs() < 0.05);
+    }
+
+    #[test]
+    fn loudness_margin_compares_against_loudness_runner_up_not_earliest_peer() {
+        // Reproduces live 3-claim round: dot2-c (-14.25, t=58414), dot2-d (-32.40, t=58366),
+        // dot2a (-50.87, t=56895). Runner-up is dot2-d (+18.15 dB), NOT earliest dot2a (+36.62 dB).
+        let claims = [
+            c("dot2-c", 58_414, Some(-14.25)).with_word("你好小瑞"),
+            c("dot2-d", 58_366, Some(-32.40)).with_word("你好小瑞"),
+            c("dot2a", 56_895, Some(-50.87)).with_word("你好小瑞"),
+        ];
+        let dec = decide(&claims, &[]).unwrap();
+        assert_eq!(dec.winner.device, "dot2-c");
+        assert_eq!(dec.why, Why::Louder);
+        assert_eq!(dec.margin_ms, Some(-48));
+        assert!(
+            (dec.margin_db.unwrap() - 18.15).abs() < 0.05,
+            "margin_db must be vs runner-up dot2-d (~18.15 dB), got {:?}",
+            dec.margin_db
+        );
+    }
+
+    #[test]
+    fn mixed_profile_prunes_same_profile_losers_instead_of_poisoning_all_peers() {
+        // 2 Dot2 peers (`dot2-array-postaec-v1`) + 1 LX06 peer (`lx06-array-v1`):
+        // loud dot2-d (-15 dBFS, t=1050) dominates far-room dot2-c (-35 dBFS, t=1000)
+        // within their shared profile, so dot2-c cannot steal the win by arrival time.
+        let dot2_d = c("dot2-d", 1050, Some(-15.0))
+            .with_word("你好小智")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dot2_c = c("dot2-c", 1000, Some(-35.0))
+            .with_word("你好小智")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let lx06_passive =
+            c("lx06", 900, Some(-40.0)).with_profile_version(Some("lx06-array-v1".into()));
+
+        let dec = decide(&[dot2_c.clone(), dot2_d.clone(), lx06_passive], &[]).unwrap();
+        assert_eq!(
+            dec.winner.device, "dot2-d",
+            "same-profile dominance must eliminate quiet dot2-c and active KWS beats passive lx06"
+        );
+
+        // Even when lx06 also fires active KWS later (t=1080), dot2-d (t=1050) beats lx06
+        // and dominated dot2-c (t=1000) stays excluded.
+        let lx06_active = c("lx06", 1080, Some(-42.0))
+            .with_word("你好小智")
+            .with_profile_version(Some("lx06-array-v1".into()));
+        let dec2 = decide(&[dot2_c, dot2_d, lx06_active], &[]).unwrap();
+        assert_eq!(dec2.winner.device, "dot2-d");
+        assert_eq!(dec2.why, Why::IncompleteFallback);
+    }
+
+    #[test]
+    fn passive_presence_peak_does_not_ratchet_timestamp_forward() {
+        let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let arbiter = Arbiter::new(store);
+        let t0 = 100_000i64;
+        arbiter.record_passive_presence(
+            Claim::new("dot2-c", t0, Some(-16.53))
+                .with_snr_db(Some(33.7))
+                .with_calibrated(true),
+        );
+        // Equal-level AND quieter follow-up frames at +1s and +2s must retain -16.53 dBFS
+        // anchored at t0 (NEVER advancing heard_ms to t0+1000 or t0+2000).
+        for (delta, rms) in [(1_000i64, -16.53f32), (2_000, -35.0)] {
+            arbiter.record_passive_presence(
+                Claim::new("dot2-c", t0 + delta, Some(rms))
+                    .with_snr_db(Some(14.0))
+                    .with_calibrated(true),
+            );
+            let p = arbiter.passive_presence_for("dot2-c").unwrap();
+            assert_eq!(p.rms_dbfs, Some(-16.53));
+            assert_eq!(
+                p.heard_ms, t0,
+                "equal or quieter follow-up must not ratchet peak heard_ms forward"
+            );
+        }
+        // Once heard_ms exceeds t0 + COALESCE_MS (2400 ms), the stale -16.53 peak
+        // expires cleanly and is replaced by the current -35.0 dBFS reading.
+        arbiter.record_passive_presence(
+            Claim::new("dot2-c", t0 + COALESCE_MS + 100, Some(-35.0))
+                .with_snr_db(Some(14.0))
+                .with_calibrated(true),
+        );
+        let p_after = arbiter.passive_presence_for("dot2-c").unwrap();
+        assert_eq!(p_after.rms_dbfs, Some(-35.0));
+        assert_eq!(p_after.heard_ms, t0 + COALESCE_MS + 100);
+    }
+
+    #[test]
+    fn recent_foreign_is_bounded_and_absurd_loudness_is_excluded() {
+        let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let arbiter = Arbiter::new(store);
+        let now = 200_000i64;
+        for i in 0..100 {
+            let _ = arbiter.inbound(
+                Claim::new(format!("peer-{i:03}"), now + i, Some(-25.0)).with_calibrated(true),
+            );
+        }
+        assert!(
+            arbiter.recent_foreign_claims("dot2-d").len() <= MAX_ARBITER_DEVICES,
+            "recent_foreign must be capped at {MAX_ARBITER_DEVICES}"
+        );
+
+        // Spoofed +500 dBFS claim must be excluded from loudness comparison.
+        let spoof = c("spoof-peer", 1000, Some(500.0)).with_word("你好小瑞");
+        let real = c("dot2-d", 1050, Some(-25.0)).with_word("你好小瑞");
+        let dec = decide(&[spoof, real], &[]).unwrap();
+        assert_eq!(dec.why, Why::IncompleteFallback);
+
+        // Spoofed +500 dBFS active claim must also not poison max_active_raw
+        // when two legitimate calibrated peers compete on loudness.
+        let spoof2 = c("spoof-peer", 1000, Some(500.0)).with_word("你好小瑞");
+        let passive_loud = c("dot2-c", 1020, Some(-15.0)).with_passive_wake_capable(Some(true));
+        let passive_quiet = c("dot2-d", 1030, Some(-35.0)).with_passive_wake_capable(Some(true));
+        let dec2 = decide(&[spoof2, passive_loud, passive_quiet], &[]).unwrap();
+        assert_eq!(dec2.winner.device, "dot2-c");
+        assert_eq!(dec2.why, Why::Louder);
+    }
+
+    #[test]
+    fn passive_sticky_never_steals_from_active_kws_homogeneous_or_mixed_profile() {
+        // Homogeneous profile: passive session_sticky room (-20 dBFS, eff -16) must NOT
+        // steal the win from an active KWS room (-18 dBFS) when passive raw < active + 3 dB.
+        let sticky_passive = c("dot2-c", 1000, Some(-20.0))
+            .with_session_sticky(true)
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let active_d = c("dot2-d", 1050, Some(-18.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dec = decide(&[sticky_passive.clone(), active_d.clone()], &[]).unwrap();
+        assert_eq!(
+            dec.winner.device, "dot2-d",
+            "quieter passive session_sticky must not steal from active KWS in homogeneous round"
+        );
+
+        // Mixed profile (Dot2 + LX06): adding lx06 must NEVER let sticky passive dot2-c
+        // steal the win from active KWS dot2-d.
+        let lx06_active = c("lx06", 1080, Some(-40.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("lx06-array-v1".into()));
+        let dec_mixed = decide(&[sticky_passive, active_d, lx06_active], &[]).unwrap();
+        assert_eq!(
+            dec_mixed.winner.device, "dot2-d",
+            "mixed profile must not allow passive session_sticky to steal from active KWS"
+        );
+    }
+
+    #[test]
+    fn passive_sticky_with_second_passive_never_steals_from_active_kws_homogeneous() {
+        // Blocker #1: 3-room homogeneous round where passive sticky dot2-c
+        // (raw -20.0, eff -16.0) + passive dot2-b (-18.5) compete with active KWS
+        // dot2-d (-19.5). Neither passive room clears active + LOUDER_DB (-16.5),
+        // so dot2-c must not hijack Step 3 `top` or steal via `sticky_only`.
+        let dot2_c = c("dot2-c", 1000, Some(-20.0))
+            .with_session_sticky(true)
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dot2_b = c("dot2-b", 1010, Some(-18.5))
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dot2_d = c("dot2-d", 1050, Some(-19.5))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+
+        for perm in [
+            [dot2_c.clone(), dot2_b.clone(), dot2_d.clone()],
+            [dot2_d.clone(), dot2_c.clone(), dot2_b.clone()],
+            [dot2_b.clone(), dot2_d.clone(), dot2_c.clone()],
+        ] {
+            let dec = decide(&perm, &[]).unwrap();
+            assert_eq!(
+                dec.winner.device, "dot2-d",
+                "active KWS dot2-d must win over blocked passive sticky dot2-c and passive dot2-b"
+            );
+            assert_ne!(dec.why, Why::SessionSticky);
+        }
+
+        // Sub-floor passive sticky (-55.0 dBFS < -50.0 floor) must also never steal
+        // from an active KWS claim (-60.0 dBFS), even though -55 >= -60 + 3.
+        let subfloor_sticky = c("dot2-c", 1000, Some(-55.0))
+            .with_session_sticky(true)
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let subfloor_active = c("dot2-d", 1050, Some(-60.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dec_sub = decide(&[subfloor_sticky, subfloor_active], &[]).unwrap();
+        assert_eq!(dec_sub.winner.device, "dot2-d");
+    }
+
+    #[test]
+    fn blocked_passive_sticky_preserves_active_vs_active_loudness_separation() {
+        // Blocker #2: 3-room homogeneous round where passive sticky dot2-c
+        // (raw -20.0, eff -16.0) cannot beat active dot2-d (-19.0, t=1050),
+        // while dot2-d is 3.5 dB louder than far-room active dot2-e (-22.5, t=1000).
+        // Blocked passive dot2-c must not hijack Step 2/3 and let far-room dot2-e
+        // beat near-room dot2-d on arrival time.
+        let dot2_c = c("dot2-c", 1020, Some(-20.0))
+            .with_session_sticky(true)
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dot2_d = c("dot2-d", 1050, Some(-19.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dot2_e = c("dot2-e", 1000, Some(-22.5))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+
+        let dec = decide(&[dot2_c.clone(), dot2_d.clone(), dot2_e], &[]).unwrap();
+        assert_eq!(
+            dec.winner.device, "dot2-d",
+            "near-room active dot2-d (-19.0) must beat far-room active dot2-e (-22.5) by loudness"
+        );
+        assert_eq!(dec.why, Why::Louder);
+        assert!(
+            (dec.margin_db.unwrap() - 3.5).abs() < 0.05,
+            "margin_db should reflect dot2-d vs dot2-e (~3.5 dB), got {:?}",
+            dec.margin_db
+        );
+
+        // When two active claims are within LOUDER_DB (-19.0 vs -21.0), arrival time
+        // decides between them, while a 4th far-room active claim (-24.0, earlier)
+        // is still excluded by Step 3 tiering despite blocked passive sticky dot2-c.
+        let dot2_e_close = c("dot2-e", 1000, Some(-21.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dot2_f_far = c("dot2-f", 900, Some(-24.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dec2 = decide(&[dot2_c, dot2_d, dot2_e_close, dot2_f_far], &[]).unwrap();
+        assert_eq!(dec2.winner.device, "dot2-e");
+        assert_eq!(dec2.why, Why::First);
+    }
+
+    #[test]
+    fn mixed_profile_pruning_evaluates_all_eligible_dominators_past_blocked_or_subfloor_sticky() {
+        // Blocker #3a: passive session_sticky dot2-c (raw -25.0, eff -21.0) sorts
+        // ahead of active dot2-d (-22.0, t=1040) and far-room active dot2-e (-26.0,
+        // t=1000) within `dot2-array-postaec-v1` alongside `lx06-array-v1`.
+        // Even though passive dot2-c is blocked from dominating active claims,
+        // active dot2-d (-22.0) must still dominate active dot2-e (-26.0).
+        let dot2_c_passive = c("dot2-c", 1020, Some(-25.0))
+            .with_session_sticky(true)
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dot2_d_active = c("dot2-d", 1040, Some(-22.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dot2_e_far = c("dot2-e", 1000, Some(-26.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let lx06_active = c("lx06", 1080, Some(-40.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("lx06-array-v1".into()));
+
+        let dec_3a = decide(
+            &[
+                dot2_c_passive,
+                dot2_d_active,
+                dot2_e_far,
+                lx06_active.clone(),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            dec_3a.winner.device, "dot2-d",
+            "active dot2-d must dominate far-room active dot2-e even when passive sticky dot2-c is sub[0]"
+        );
+        assert_eq!(dec_3a.why, Why::IncompleteFallback);
+
+        // Blocker #3b: sticky dot2-c has raw -51.0 (< MIN_LOUDNESS_EVIDENCE_DBFS = -50.0)
+        // so eff -47.0 sorts as sub[0], ahead of active dot2-d (-48.0, t=1040) and
+        // far-room active dot2-e (-60.0, t=1000). Skipping sub-floor sub[0] must NOT
+        // abort pruning for the rest of the profile group: dot2-d (-48.0 >= -50.0)
+        // must still dominate dot2-e (-60.0).
+        let dot2_c_subfloor_sticky = c("dot2-c", 1020, Some(-51.0))
+            .with_session_sticky(true)
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dot2_d_above_floor = c("dot2-d", 1040, Some(-48.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dot2_e_quiet = c("dot2-e", 1000, Some(-60.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+
+        let dec_3b = decide(
+            &[
+                dot2_c_subfloor_sticky.clone(),
+                dot2_d_above_floor,
+                dot2_e_quiet.clone(),
+                lx06_active.clone(),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            dec_3b.winner.device, "dot2-d",
+            "sub-floor sticky sub[0] (-51.0) must not abort same-profile pruning by dot2-d (-48.0)"
+        );
+        assert_eq!(dec_3b.why, Why::IncompleteFallback);
+
+        // Negative check for #3b: without dot2-d (-48.0), sub-floor sticky dot2-c (-51.0)
+        // itself must NOT dominate dot2-e (-60.0) since dot2-c < MIN_LOUDNESS_EVIDENCE_DBFS.
+        let dec_3b_neg = decide(&[dot2_c_subfloor_sticky, dot2_e_quiet, lx06_active], &[]).unwrap();
+        assert_eq!(
+            dec_3b_neg.winner.device, "dot2-e",
+            "sub-floor sticky claim (-51.0) cannot dominate dot2-e (-60.0)"
+        );
+    }
+
+    #[test]
+    fn blocked_passive_never_defeats_ineligible_active_peer_or_suppresses_louder() {
+        // Bug #1a: dot2-e is louder (-9.62) and earlier (t=1000) active KWS with low SNR
+        // (5.52 < MIN_SNR_DB), dot2-d is active KWS (-20.0, snr=18.0, t=1050), and dot2-b
+        // is a quiet blocked passive room (-36.33, snr=17.08, t=664). Adding blocked
+        // passive dot2-b must NEVER let dot2-d win Step 2 `Why::Louder` over dot2-e!
+        let dot2_e = c("dot2-e", 1000, Some(-9.62))
+            .with_snr_db(Some(5.52))
+            .with_word("你好小智")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dot2_d = c("dot2-d", 1050, Some(-20.0))
+            .with_snr_db(Some(18.0))
+            .with_word("你好小智")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dot2_b_far = c("dot2-b", 664, Some(-36.33))
+            .with_snr_db(Some(17.08))
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+
+        let dec_far = decide(&[dot2_e.clone(), dot2_d.clone(), dot2_b_far], &[]).unwrap();
+        assert_eq!(
+            dec_far.winner.device, "dot2-e",
+            "blocked passive peer must not let dot2-d defeat low-SNR active dot2-e via Step 2"
+        );
+        assert_eq!(dec_far.why, Why::IncompleteFallback);
+
+        // Bug #1b: even when blocked passive dot2-b is only 2 dB quieter than dot2-d (-22.0),
+        // Step 3 must still treat evidence as incomplete and keep dot2-e in tier.
+        let dot2_b_close = c("dot2-b", 664, Some(-22.0))
+            .with_snr_db(Some(17.08))
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dec_close = decide(&[dot2_e, dot2_d, dot2_b_close], &[]).unwrap();
+        assert_eq!(
+            dec_close.winner.device, "dot2-e",
+            "blocked passive peer must not cause Step 3 to drop loudness-ineligible active dot2-e"
+        );
+        assert_eq!(dec_close.why, Why::IncompleteFallback);
+
+        // Bug #2: when a lone active KWS claim (-19.0, t=1050) beats blocked passive sticky
+        // dot2-c (raw -25.0, eff -21.0, t=1000) and blocked passive dot2-b (raw -23.0, t=1010)
+        // by >= LOUDER_DB in raw level, dot2-d must win `Why::Louder` against loudest raw
+        // runner-up dot2-b (+4.0 dB), not fall back to `Why::First` with negative margin_ms.
+        let active_only = c("dot2-d", 1050, Some(-19.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let passive_sticky = c("dot2-c", 1000, Some(-25.0))
+            .with_session_sticky(true)
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let passive_louder_raw = c("dot2-b", 1010, Some(-23.0))
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+
+        let dec_louder = decide(
+            &[
+                passive_sticky.clone(),
+                passive_louder_raw,
+                active_only.clone(),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(dec_louder.winner.device, "dot2-d");
+        assert_eq!(dec_louder.why, Why::Louder);
+        assert!(
+            (dec_louder.margin_db.unwrap() - 4.0).abs() < 0.05,
+            "margin_db must compare against loudest raw blocked passive dot2-b (+4.0 dB), got {:?}",
+            dec_louder.margin_db
+        );
+
+        let dec_louder_2 = decide(&[passive_sticky, active_only], &[]).unwrap();
+        assert_eq!(dec_louder_2.winner.device, "dot2-d");
+        assert_eq!(dec_louder_2.why, Why::Louder);
+        assert!((dec_louder_2.margin_db.unwrap() - 6.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn mixed_profile_blocked_passive_sticky_cannot_hijack_or_eliminate_louder_passive() {
+        // Bug #3a: in mixed profiles (Dot2 + LX06), loud non-sticky passive dot2-b (-16.0)
+        // beats active dot2-d (-22.0) by 6 dB, while passive sticky dot2-c (raw -20.0,
+        // eff -16.0) fails `raw >= -22.0 + 3.0`. Blocked passive dot2-c must NOT survive
+        // and steal `Why::SessionSticky` from dot2-b.
+        let dot2_b_loud = c("dot2-b", 1050, Some(-16.0))
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dot2_c_blocked_sticky = c("dot2-c", 1000, Some(-20.0))
+            .with_session_sticky(true)
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dot2_d_active = c("dot2-d", 1040, Some(-22.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let lx06_passive = c("lx06", 1080, Some(-40.0))
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("lx06-array-v1".into()));
+
+        let dec_3a = decide(
+            &[
+                dot2_b_loud,
+                dot2_c_blocked_sticky.clone(),
+                dot2_d_active.clone(),
+                lx06_passive.clone(),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            dec_3a.winner.device, "dot2-b",
+            "loud non-sticky passive dot2-b (-16.0) must win, not blocked passive sticky dot2-c (-20.0)"
+        );
+        assert_ne!(dec_3a.why, Why::SessionSticky);
+
+        // Bug #3b (cycle guard): dot2-b (-19.0) clears active dot2-d (-22.0) by exact 3.0 dB,
+        // while blocked passive sticky dot2-c (raw -20.0, eff -16.0) is 3.0 dB higher in eff
+        // than dot2-b. Blocked dot2-c must NOT eliminate dot2-b and then inherit the win after
+        // dot2-b eliminates dot2-d!
+        let dot2_b_exact = c("dot2-b", 1020, Some(-19.0))
+            .with_passive_wake_capable(Some(true))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let dec_3b = decide(
+            &[
+                dot2_c_blocked_sticky,
+                dot2_b_exact,
+                dot2_d_active,
+                lx06_passive,
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            dec_3b.winner.device, "dot2-b",
+            "blocked passive sticky dot2-c must not eliminate dot2-b (-19.0) and steal win"
+        );
+        assert_ne!(dec_3b.why, Why::SessionSticky);
     }
 }

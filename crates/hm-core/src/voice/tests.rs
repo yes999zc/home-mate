@@ -1931,4 +1931,92 @@ pub(in crate::voice) mod phase3_event_pump_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
+
+    #[tokio::test]
+    async fn mic_levels_preserve_sticky_clip_and_avoid_peak_ratchet() {
+        let pipe = test_pipeline(DeviceHub::new());
+        let dev = "dot2-c";
+        pipe.states.lock().unwrap().entry(dev.into()).or_default();
+        let now = id::now_ms();
+
+        pipe.handle(crate::gateway::DeviceEvent::NearEndPresence {
+            device: dev.into(),
+            ts_ms: now,
+            duration_ms: 400,
+            rms_dbfs: Some(-8.0),
+            noise_floor_dbfs: Some(-55.0),
+            snr_db: Some(40.0),
+            clipped: true,
+            echo_health: Some("healthy".into()),
+            profile_version: Some("dot2-array-postaec-v1".into()),
+        })
+        .await;
+        let first_snap = pipe.fresh_mic_level(dev).expect("first snap");
+        assert_eq!(first_snap.rms_dbfs, Some(-8.0));
+        assert!(first_snap.clipped);
+
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        pipe.handle(crate::gateway::DeviceEvent::NearEndPresence {
+            device: dev.into(),
+            ts_ms: id::now_ms(),
+            duration_ms: 480,
+            rms_dbfs: Some(-30.0),
+            noise_floor_dbfs: Some(-55.0),
+            snr_db: Some(20.0),
+            clipped: false,
+            echo_health: Some("healthy".into()),
+            profile_version: Some("dot2-array-postaec-v1".into()),
+        })
+        .await;
+        let second_snap = pipe.fresh_mic_level(dev).expect("second snap");
+        assert_eq!(second_snap.rms_dbfs, Some(-8.0));
+        assert!(
+            second_snap.clipped,
+            "quieter non-clipped follow-up must not clear sticky clipped flag on peak"
+        );
+        assert_eq!(
+            second_snap.at_ms, first_snap.at_ms,
+            "quieter follow-up must not ratchet peak at_ms forward"
+        );
+
+        // Equal-level follow-up must also not ratchet peak at_ms forward.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        pipe.handle(crate::gateway::DeviceEvent::NearEndPresence {
+            device: dev.into(),
+            ts_ms: id::now_ms(),
+            duration_ms: 560,
+            rms_dbfs: Some(-8.0),
+            noise_floor_dbfs: Some(-55.0),
+            snr_db: Some(40.0),
+            clipped: false,
+            echo_health: Some("healthy".into()),
+            profile_version: Some("dot2-array-postaec-v1".into()),
+        })
+        .await;
+        let equal_snap = pipe.fresh_mic_level(dev).expect("equal snap");
+        assert_eq!(
+            equal_snap.at_ms, first_snap.at_ms,
+            "equal-level follow-up must not ratchet peak at_ms forward"
+        );
+        assert!(equal_snap.clipped);
+
+        // Idle device with proactive_asr_wake = false must never hold passive_presence.
+        pipe.settings.lock().unwrap().proactive_asr_wake = false;
+        pipe.handle(crate::gateway::DeviceEvent::NearEndPresence {
+            device: dev.into(),
+            ts_ms: id::now_ms(),
+            duration_ms: 400,
+            rms_dbfs: Some(-18.0),
+            noise_floor_dbfs: Some(-55.0),
+            snr_db: Some(32.0),
+            clipped: false,
+            echo_health: Some("healthy".into()),
+            profile_version: Some("dot2-array-postaec-v1".into()),
+        })
+        .await;
+        assert!(
+            pipe.arbiter.passive_presence_for(dev).is_none(),
+            "idle device with proactive_asr_wake=false must never hold passive_presence"
+        );
+    }
 }

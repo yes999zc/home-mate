@@ -166,7 +166,9 @@ export default {
   bargeSave: 'Save switch',
   arbTitle: 'Multi-room anti-collision',
   arbHint:
-    'When multiple speakers share the same wake word, one phrase can be heard in several rooms. This decides who answers: the one that heard it first; if two heard it at nearly the same time (within 150 ms), the louder one answers; otherwise a fixed order breaks the tie.',
+    'When multiple speakers share the same wake word, one phrase can be heard in several rooms. This decides who answers: within the same utterance, the speaker whose calibrated loudness leads by at least 3 dB (and ≥ -50 dBFS, with a +4 dB continuity bonus for an active room) wins; when acoustics cannot separate them or hardware profiles differ, earliest arrival decides; otherwise a fixed order breaks the tie.',
+  arbClaimActive: 'KWS',
+  arbClaimPassive: 'passive',
   arbOff: 'Off: every speaker answers for itself',
   arbOffNote: 'Each speaker responds independently. Multiple speakers may answer if they hear the wake word together.',
   arbObserve: 'Observe only: answer as usual, record who should have won',

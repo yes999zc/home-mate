@@ -1458,8 +1458,28 @@ pub(in crate::api) async fn fleet_wake(
     State(state): State<Arc<AppState>>,
     Json(claim): Json<crate::arbitration::Claim>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if claim.device.trim().is_empty() {
-        return Err(bad_request("claim has no device"));
+    if claim.device.trim().is_empty() || claim.device.len() > 128 {
+        return Err(bad_request("claim device must be 1..=128 bytes"));
+    }
+    if claim.room.len() > 128
+        || claim.word.len() > 128
+        || claim
+            .profile_version
+            .as_deref()
+            .is_some_and(|s| s.len() > 128)
+        || claim.echo_health.as_deref().is_some_and(|s| s.len() > 64)
+    {
+        return Err(bad_request("claim metadata field exceeds length limit"));
+    }
+    if let Some(rms) = claim.rms_dbfs {
+        if !rms.is_finite() || !(-200.0..=30.0).contains(&rms) {
+            return Err(bad_request("claim rms_dbfs out of valid range (-200..=30)"));
+        }
+    }
+    if let Some(snr) = claim.snr_db {
+        if !snr.is_finite() || !(-120.0..=120.0).contains(&snr) {
+            return Err(bad_request("claim snr_db out of valid range (-120..=120)"));
+        }
     }
     Ok(Json(state.voice.arbiter.inbound(claim)))
 }
@@ -1477,11 +1497,11 @@ pub(in crate::api) async fn fleet_cue(
     State(state): State<Arc<AppState>>,
     Json(body): Json<FleetCueBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if body.device.trim().is_empty() {
-        return Err(bad_request("cue has no device"));
+    if body.device.trim().is_empty() || body.device.len() > 128 {
+        return Err(bad_request("cue device must be 1..=128 bytes"));
     }
-    if body.phrase.trim().is_empty() {
-        return Err(bad_request("cue has no phrase"));
+    if body.phrase.trim().is_empty() || body.phrase.len() > 256 {
+        return Err(bad_request("cue phrase must be 1..=256 bytes"));
     }
     let at_ms = if body.at_ms == 0 {
         crate::id::now_ms()
@@ -1497,8 +1517,11 @@ pub(in crate::api) async fn fleet_playback(
     State(state): State<Arc<AppState>>,
     Json(mut notice): Json<crate::sovereignty::FleetPlaybackNotice>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if notice.device.trim().is_empty() {
-        return Err(bad_request("playback notice has no device"));
+    if notice.device.trim().is_empty() || notice.device.len() > 128 {
+        return Err(bad_request("playback notice device must be 1..=128 bytes"));
+    }
+    if notice.room.len() > 128 || notice.channel.len() > 64 || notice.text_preview.len() > 512 {
+        return Err(bad_request("playback notice field exceeds length limit"));
     }
     notice.at_ms = crate::id::now_ms();
     notice.ttl_ms = if notice.ttl_ms == 0 {
@@ -1518,8 +1541,11 @@ pub(in crate::api) async fn fleet_owner(
     State(state): State<Arc<AppState>>,
     Json(mut notice): Json<crate::sovereignty::FleetOwnerNotice>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if notice.owner_device.trim().is_empty() {
-        return Err(bad_request("owner notice has no owner_device"));
+    if notice.owner_device.trim().is_empty() || notice.owner_device.len() > 128 {
+        return Err(bad_request("owner_device must be 1..=128 bytes"));
+    }
+    if notice.room.len() > 128 || notice.boot_id.len() > 128 {
+        return Err(bad_request("owner notice field exceeds length limit"));
     }
     if notice.epoch == 0 {
         return Err(bad_request("owner notice epoch must be >= 1"));

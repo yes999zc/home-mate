@@ -7,6 +7,7 @@ import NumberField from '../src/components/NumberField.vue'
 import TextInput from '../src/components/TextInput.vue'
 import InterruptStylePanel from '../src/components/interaction/InterruptStylePanel.vue'
 import DuplexCard from '../src/components/interaction/DuplexCard.vue'
+import ArbitrationCard from '../src/components/interaction/ArbitrationCard.vue'
 import AuthCard from '../src/components/settings/AuthCard.vue'
 import MaintenanceCard from '../src/components/settings/MaintenanceCard.vue'
 import ChatCard from '../src/components/diagnostics/ChatCard.vue'
@@ -989,6 +990,78 @@ Object.assign(globalThis, {
     const wizTtsPut = calls.find((c) => c.path === '/api/v0/config/services/tts' && c.method === 'PUT')
     assert.equal(wizTtsPut?.body?.provider, 'omni')
     wizTtsApp.unmount()
+  }
+
+  // ── ArbitrationCard per-claim chips (active KWS vs passive, rooms, rms_dbfs & missing rms) ──
+  {
+    locale.value = 'en'
+    setAuthToken('hm1_active_token')
+    calls = []
+    handler = (path, method) => {
+      if (path.startsWith('/api/v0/fleet') && method === 'GET') {
+        return {
+          nodes: [
+            { id: 'dot2-c', url: 'http://127.0.0.1:8930', last_ok_ms: Date.now(), last_error: '' },
+          ],
+        }
+      }
+      if (path.startsWith('/api/v0/voice/events') && method === 'GET') {
+        return {
+          events: [
+            {
+              ts_ms: 1_760_000_000_000,
+              seq: 42,
+              kind: 'arbitration_won',
+              device: 'dot2-d',
+              decision: {
+                winner: 'dot2-d',
+                winner_room: 'Kids Room',
+                why: 'louder',
+                margin_ms: -48,
+                margin_db: 18.2,
+              },
+              claims: [
+                { device: 'dot2-d', room: 'Kids Room', word: '你好小瑞', rms_dbfs: -14.25 },
+                { device: 'dot2-c', room: 'Bedroom', word: '', rms_dbfs: -32.4 },
+                { device: 'dot2a', room: '', word: '你好小瑞', rms_dbfs: null },
+              ],
+            },
+          ],
+        }
+      }
+      return {}
+    }
+
+    const arbRoot = node('root')
+    const arbApp = renderer.createApp(ArbitrationCard, {
+      mode: {
+        default_duplex: 'half',
+        wake_words: ['你好小瑞'],
+        devices: [],
+        wake_arbitration: { mode: 'enforce', peers: 1 },
+      } as any,
+      device: { device: 'dot2-d' } as any,
+      refresh: async () => {},
+    })
+    arbApp.mount(arbRoot)
+    await flush()
+
+    const chips = all(arbRoot).filter(
+      (n) => n.tag === 'span' && String(n.props.class ?? '').includes('arb__claim-chip'),
+    )
+    assert.equal(chips.length, 3, 'ArbitrationCard must render one chip per claim')
+    assert.ok(String(chips[0].props.class).includes('arb__claim-chip--active'))
+    assert.ok(text(chips[0]).includes('dot2-d(Kids Room)'))
+    assert.ok(text(chips[0]).includes('KWS'))
+    assert.ok(text(chips[0]).includes('-14.3 dBFS') || text(chips[0]).includes('-14.2 dBFS'))
+    assert.ok(String(chips[1].props.class).includes('arb__claim-chip--passive'))
+    assert.ok(text(chips[1]).includes('dot2-c(Bedroom)'))
+    assert.ok(text(chips[1]).includes('passive'))
+    assert.ok(text(chips[1]).includes('-32.4 dBFS'))
+    assert.ok(String(chips[2].props.class).includes('arb__claim-chip--active'))
+    assert.ok(text(chips[2]).includes('dot2a'))
+    assert.ok(text(chips[2]).includes('—'), 'missing rms_dbfs must render em-dash fallback')
+    arbApp.unmount()
   }
 }
 

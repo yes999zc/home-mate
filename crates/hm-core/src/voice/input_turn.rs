@@ -411,7 +411,6 @@ impl VoicePipeline {
                 {
                     st.mic_last_close_ms = Some(id::now_ms());
                 }
-                self.arbiter.refresh_passive_presence(device);
                 self.note(
                     "mic_segment_closed",
                     json!({ "device": device, "blocks": seg.blocks, "duration_ms": duration_ms,
@@ -479,9 +478,13 @@ impl VoicePipeline {
                 let reservation = {
                     let mut states = crate::lock_or_recover(&self.states, "voice.states");
                     let Some(st) = states.get_mut(device) else {
+                        drop(states);
+                        self.clear_passive_presence_if_idle(device);
                         return;
                     };
                     let Some(input) = st.input.as_ref() else {
+                        drop(states);
+                        self.clear_passive_presence_if_idle(device);
                         return;
                     };
                     if input.recognizing {
@@ -490,6 +493,8 @@ impl VoicePipeline {
                     if !input.valid(st) || !input.admitted() || !input.confirmed {
                         st.mic_counters.asr_skipped += 1;
                         st.revoke_input("rejected");
+                        drop(states);
+                        self.clear_passive_presence_if_idle(device);
                         self.note(
                             "mic_asr_skipped",
                             json!({"device":device,"why":"no valid capture-time input lease"}),
@@ -507,6 +512,7 @@ impl VoicePipeline {
                     st.mic_counters.asr_inflight += 1;
                     reservation
                 };
+                self.arbiter.refresh_passive_presence(device);
                 let wake_sliced = wake_slice == crate::mic::WakeSliceOutcome::CommandSliced;
                 // #216: prepend the 160 ms (2 blocks) pre-onset lead-in PCM (or
                 // 160 ms leading silence pad if no pre-onset blocks were buffered)

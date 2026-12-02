@@ -2361,21 +2361,44 @@ impl VoicePipeline {
                     }
                     if speech_present {
                         if let Some(db) = rms_dbfs.and_then(crate::gateway::valid_db) {
-                            entry.rms_dbfs = Some(if holds_fresh_speech {
-                                entry.rms_dbfs.map_or(db, |prev| prev.max(db))
+                            let is_new_peak =
+                                !holds_fresh_speech || entry.rms_dbfs.is_none_or(|prev| db > prev);
+                            if is_new_peak {
+                                entry.rms_dbfs = Some(db);
+                                if let Some(snr) = snr_db.filter(|v| v.is_finite()) {
+                                    entry.snr_db = Some(if holds_fresh_speech {
+                                        entry.snr_db.map_or(snr, |prev| prev.max(snr))
+                                    } else {
+                                        snr
+                                    });
+                                }
+                                // Keep `clipped` sticky within the fresh speech window so a
+                                // softer non-clipped frame never clears a clipped peak.
+                                entry.clipped = if holds_fresh_speech {
+                                    entry.clipped || clipped
+                                } else {
+                                    clipped
+                                };
+                                entry.at_ms = now;
                             } else {
-                                db
-                            });
+                                // Quieter follow-up speech frame inside the fresh window:
+                                // keep the earlier peak AND its original `at_ms` so the peak
+                                // expires after COALESCE_MS instead of ratcheting forever.
+                                if clipped {
+                                    entry.clipped = true;
+                                }
+                                if let Some(snr) = snr_db.filter(|v| v.is_finite()) {
+                                    entry.snr_db =
+                                        Some(entry.snr_db.map_or(snr, |prev| prev.max(snr)));
+                                }
+                            }
+                        } else if !holds_fresh_speech {
+                            if let Some(snr) = snr_db.filter(|v| v.is_finite()) {
+                                entry.snr_db = Some(snr);
+                            }
+                            entry.clipped = clipped;
+                            entry.at_ms = now;
                         }
-                        if let Some(snr) = snr_db.filter(|v| v.is_finite()) {
-                            entry.snr_db = Some(if holds_fresh_speech {
-                                entry.snr_db.map_or(snr, |prev| prev.max(snr))
-                            } else {
-                                snr
-                            });
-                        }
-                        entry.clipped = clipped;
-                        entry.at_ms = now;
                     } else if !holds_fresh_speech {
                         if let Some(db) = rms_dbfs.and_then(crate::gateway::valid_db) {
                             entry.rms_dbfs = Some(db);
@@ -2395,13 +2418,32 @@ impl VoicePipeline {
                 }
                 // Wave 2 (#73 §3): event-driven passive contention for fresh
                 // `NearEndPresence` without requiring a local KWS hit.
-                // Ignore trailing `just_ended` quiet blocks (`snr_db < MIN_SNR_DB`)
-                // so post-speech silence never clobbers the utterance's speech peak.
-                if speech_present && self.device_in_household_acoustic_domain(&device) {
+                // Only record passive presence when this device can actually
+                // wake or consume speech passively (`proactive_asr_wake == true`
+                // or an active room voice window); otherwise an idle KWS-only
+                // speaker would veto a neighbour's active KWS wake while staying
+                // silent itself (dual silence).
+                let passive_wake_capable = {
+                    let proactive = crate::lock_or_recover(&self.settings, "voice.settings")
+                        .effective_for(&device)
+                        .proactive_asr_wake;
+                    if proactive {
+                        true
+                    } else {
+                        let room = self.room_of(&device);
+                        self.sovereignty
+                            .has_active_voice_window(&room, &device, now)
+                    }
+                };
+                if !passive_wake_capable {
+                    self.arbiter.clear_passive_presence(&device);
+                } else if speech_present && self.device_in_household_acoustic_domain(&device) {
                     if let Some(db) = rms_dbfs.and_then(crate::gateway::valid_db) {
                         if db >= crate::arbitration::MIN_LOUDNESS_EVIDENCE_DBFS && !clipped {
                             let heard_ms = if ts_ms == 0 { now } else { ts_ms } as i64;
-                            let claim = self.build_claim(&device, heard_ms, Some(db), "");
+                            let claim = self
+                                .build_claim(&device, heard_ms, Some(db), "")
+                                .with_passive_wake_capable(Some(true));
                             self.arbiter.record_passive_presence(claim);
                         }
                     }

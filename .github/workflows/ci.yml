@@ -41,6 +41,7 @@ jobs:
           python3 tools/line_gate.py --self-test
           python3 tools/line_gate.py
           python3 tools/size_gate.py --self-test
+          python3 -m unittest discover -s tools -p 'test_calibrate_mic_offset.py' -v
       - name: Rust format, slim check, clippy & tests
         run: |
           cargo fmt --all -- --check
