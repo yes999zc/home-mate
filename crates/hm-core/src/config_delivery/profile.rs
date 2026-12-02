@@ -95,7 +95,7 @@ pub(super) fn generate(delivery: &ConfigDelivery, principal: &str) -> Result<Val
         "target_assurance":{"enrolled_core_node_id":"dot2-d","physical_device_identity":"not_verified"},
         "package":package,"preflight":preflight,
         "preserved":["services","credentials","custom_wake","unit_acoustics","voice_interaction","led","personal_and_learning_data"],
-        "wake_policy":{"action":"preserve","recommended_default":"你好小智","gateway_effective_state":"not_verified"},
+        "wake_policy":{"action":"preserve","recommended_default":"你好小瑞","gateway_effective_state":"not_verified"},
         "unavailable":[
             {"issue":108,"paths":["mode.*","privacy.idle_asr_enabled","device_led_configs.*","open_sockets"]},
             {"issue":109,"paths":["fleet.distribution","full_configuration_delivery"]},
@@ -157,7 +157,7 @@ pub(super) fn generate_family(delivery: &ConfigDelivery, principal: &str) -> Res
                 .filter(|arr| !arr.is_empty())
                 .map(Value::Array)
         })
-        .unwrap_or_else(|| json!(["你好小智"]));
+        .unwrap_or_else(|| json!(["你好小瑞"]));
 
     let led_timezone = resolved
         .and_then(|m| m.get("node.led.timezone"))

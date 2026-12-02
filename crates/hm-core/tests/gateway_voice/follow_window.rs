@@ -10,7 +10,7 @@ async fn a_failed_bare_wake_ack_is_not_reported_as_heard() {
     let (base, state, gw) = spawn_mic_app_stream_asr(
         llm,
         Arc::new(FakeAsr {
-            reply: "你好，高达".into(),
+            reply: "你好，小瑞".into(),
         }),
     )
     .await;
@@ -50,7 +50,7 @@ async fn a_failed_bare_wake_ack_is_not_reported_as_heard() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 1,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,
@@ -164,7 +164,7 @@ async fn media_takeover_acks_without_waiting_for_asr() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 2,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,
@@ -717,7 +717,7 @@ async fn asr_wake_fallback_off_still_transcribes_after_a_keyword_wake() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 1,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,
@@ -1215,7 +1215,7 @@ async fn a_transcript_wake_in_media_pauses_the_session_and_keeps_the_queue() {
     assert_eq!(state.music.sessions_json()["dot2-d"]["state"], "playing");
 
     // The wake comes in as a TRANSCRIPT (no spotter hit at all).
-    explicit_request(&state, &gw, 2, "你好高达").await;
+    explicit_request(&state, &gw, 2, "你好小瑞").await;
     let stopped = stops_within(&gw, Duration::from_millis(600)).await;
     assert!(
         stopped.contains(&media_id),
@@ -1361,7 +1361,7 @@ async fn a_retreat_keyword_closes_an_idle_device_and_says_so() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 2,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,
@@ -1613,7 +1613,7 @@ async fn disabled_follow_window_still_admits_keyword_first_question_then_closes(
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 1,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,
@@ -1675,7 +1675,7 @@ async fn disabled_follow_window_stop_during_thinking_does_not_leave_a_running_wi
         delay_ms: 5_000,
         chunks: vec!["晚了".into()],
     }]);
-    let (base, state, gw) = spawn_mic_app(llm, "你好高达").await;
+    let (base, state, gw) = spawn_mic_app(llm, "你好小瑞").await;
     assert_eq!(
         reqwest::Client::new()
             .put(format!("{base}/api/v0/mode/dot2-d"))
@@ -1700,7 +1700,7 @@ async fn disabled_follow_window_resumed_answer_closes_after_playback() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["山谷里有一只小猫。".into()],
     }]);
-    let (base, state, gw) = spawn_mic_app(llm, "你好高达").await;
+    let (base, state, gw) = spawn_mic_app(llm, "你好小瑞").await;
     explicit_request(&state, &gw, 1, "讲个故事").await;
     let (first, _) = gw.until_play("voice").await;
     gw.confirm_play(&first).await;
@@ -1724,7 +1724,7 @@ async fn disabled_follow_window_resumed_answer_closes_after_playback() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 1,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,
@@ -1762,7 +1762,7 @@ async fn disabled_follow_window_disconnect_during_thinking_closes() {
         delay_ms: 5_000,
         chunks: vec!["晚了".into()],
     }]);
-    let (base, state, gw) = spawn_mic_app(llm, "你好高达").await;
+    let (base, state, gw) = spawn_mic_app(llm, "你好小瑞").await;
     assert_eq!(
         reqwest::Client::new()
             .put(format!("{base}/api/v0/mode/dot2-d"))

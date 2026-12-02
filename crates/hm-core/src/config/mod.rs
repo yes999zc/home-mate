@@ -1389,7 +1389,7 @@ mod reflex_tests {
     fn the_default_table_compiles_to_the_device_file() {
         let file = compile_keywords(&ReflexConfig::default()).unwrap();
         let expected = concat!(
-            "n ǐ h ǎo g āo d á @你好高达\n",
+            "n ǐ h ǎo x iǎo r uì @你好小瑞\n",
             "z àn t íng b ō f àng @暂停播放\n",
             "j ì x ù b ō f àng @继续播放\n",
             "x ià y ì sh ǒu @下一首\n",
@@ -1513,6 +1513,7 @@ mod token_tests {
     /// hand-typed 退下 once silenced the whole file by splitting `uì`.
     #[test]
     fn the_shipped_words_generate_their_measured_tokens() {
+        assert_eq!(reflex_tokens("你好小瑞").unwrap(), "n ǐ h ǎo x iǎo r uì");
         assert_eq!(reflex_tokens("你好高达").unwrap(), "n ǐ h ǎo g āo d á");
         assert_eq!(reflex_tokens("暂停播放").unwrap(), "z àn t íng b ō f àng");
         assert_eq!(reflex_tokens("继续播放").unwrap(), "j ì x ù b ō f àng");

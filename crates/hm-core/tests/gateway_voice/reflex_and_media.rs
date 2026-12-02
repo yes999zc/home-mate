@@ -36,7 +36,7 @@ async fn keyword_ignored_when_interrupt_disabled() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 2,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,
@@ -94,7 +94,7 @@ async fn keyword_stops_media_playback_and_opens_the_window() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 2,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,
@@ -174,7 +174,7 @@ async fn a_wake_in_media_pauses_the_session_and_keeps_it() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 2,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,
@@ -241,7 +241,7 @@ async fn a_reflex_word_is_not_undone_by_its_own_transcript() {
         },
     ]);
     let asr = Arc::new(FakeAsr {
-        reply: "你好，高达，继续播放。".into(),
+        reply: "你好，小瑞，继续播放。".into(),
     });
     let (_base, state, gw, _music) = spawn_app_with_gateway_media_asr(llm, asr).await;
     explicit_request(&state, &gw, 1, "放第一名的歌").await;
@@ -368,7 +368,7 @@ async fn a_reflex_word_is_not_undone_by_its_own_transcript() {
     );
 }
 
-/// M3-3c: 「你好高达，暂停播放」 said in one breath while a song plays. The
+/// M3-3c: 「你好小瑞，暂停播放」 said in one breath while a song plays. The
 /// wake must NOT barge-stop (that would discard the session and its place);
 /// the pause intent owns the audio and keeps a resume point.
 #[tokio::test]
@@ -388,7 +388,7 @@ async fn a_wake_with_pause_keeps_the_media_session() {
         },
     ]);
     let asr = Arc::new(FakeAsr {
-        reply: "你好，高达，暂停播放。".into(),
+        reply: "你好，小瑞，暂停播放。".into(),
     });
     let (_base, state, gw, _music) = spawn_app_with_gateway_media_asr(llm, asr).await;
     explicit_request(&state, &gw, 1, "放第一名的歌").await;
@@ -901,7 +901,7 @@ async fn keyword_with_no_playback_wakes_and_opens_the_window() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 1,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,
@@ -1140,7 +1140,7 @@ async fn the_wake_word_still_interrupts_music_through_asr() {
             chunks: vec!["放上了。".into()],
         },
     ]);
-    let (_base, state, gw, _music) = spawn_media_mic_app(llm.clone(), "你好，高达").await;
+    let (_base, state, gw, _music) = spawn_media_mic_app(llm.clone(), "你好，小瑞").await;
 
     explicit_request(&state, &gw, 1, "放第一名的歌").await;
     let (media_id, _) = gw.until_media_play().await;
@@ -1255,7 +1255,7 @@ async fn kws_counters_carry_both_process_epochs() {
 /// half-duplex link has.
 #[tokio::test]
 async fn a_self_heard_hit_inside_our_own_answer_text_is_refused() {
-    let answer = "你可以对我说你好高达，我就会回答你。".to_string() + &"再讲一点。".repeat(200);
+    let answer = "你可以对我说你好小瑞，我就会回答你。".to_string() + &"再讲一点。".repeat(200);
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec![answer],
     }]);
@@ -1267,7 +1267,7 @@ async fn a_self_heard_hit_inside_our_own_answer_text_is_refused() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 2,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: true,
         rms_dbfs: None,
@@ -1310,7 +1310,7 @@ async fn a_suspected_hit_outside_our_own_text_still_interrupts() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 2,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: true,
         rms_dbfs: None,

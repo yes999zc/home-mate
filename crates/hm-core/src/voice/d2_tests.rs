@@ -884,7 +884,7 @@ async fn rc2_rc3_rc4_serial94_field_audit_regressions() {
     );
     p_media.on_keyword_at(
         dev,
-        "你好高达",
+        "你好小瑞",
         now + 200,
         Some(1200),
         true,
@@ -1020,7 +1020,7 @@ async fn d2_rc8_in_flight_background_or_prior_asr_does_not_starve_new_wake_or_sp
     };
 
     // 3) KWS "你好小智" fires while the wake segment is still open -> transfers wake_input_id to "session".
-    p.on_keyword(dev, "你好高达", id::now_ms(), Some(80), false, prov.clone());
+    p.on_keyword(dev, "你好小瑞", id::now_ms(), Some(80), false, prov.clone());
     {
         let states = p.states.lock().unwrap();
         let st = states.get(dev).unwrap();
@@ -1052,7 +1052,7 @@ async fn d2_rc8_in_flight_background_or_prior_asr_does_not_starve_new_wake_or_sp
         id::now_ms(),
         prov.clone(),
     );
-    p.on_keyword(dev, "你好高达", id::now_ms(), Some(90), false, prov.clone());
+    p.on_keyword(dev, "你好小瑞", id::now_ms(), Some(90), false, prov.clone());
     {
         let states = p.states.lock().unwrap();
         let st = states.get(dev).unwrap();

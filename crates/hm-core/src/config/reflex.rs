@@ -90,8 +90,8 @@ impl Default for ReflexConfig {
 pub fn default_reflex_words() -> Vec<ReflexWord> {
     vec![
         ReflexWord {
-            text: "你好高达".into(),
-            tokens: "n ǐ h ǎo g āo d á".into(),
+            text: "你好小瑞".into(),
+            tokens: "n ǐ h ǎo x iǎo r uì".into(),
             intent: ReflexIntent::Wake,
             enabled: true,
         },

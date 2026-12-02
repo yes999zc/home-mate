@@ -14,7 +14,7 @@ export default {
 
   cfgDot2dTitle: 'dot2-d persona package', cfgDot2dReview: 'Review dot2-d persona package', cfgDot2dDownload: 'Download persona-only JSON',
   cfgDot2dScope: 'Generates and preflights only a concise, warm family companion persona with on-demand English practice. It targets the enrolled Core node dot2-d; physical hardware identity is not verified here. This is a partial package, not the complete Luna configuration.',
-  cfgDot2dWake: 'Wake phrases stay unchanged, including custom phrases. 你好小智 is the recommended fallback; this package does not apply or verify a Gateway wake change.',
+  cfgDot2dWake: 'Wake phrases stay unchanged, including custom phrases. 你好小瑞 is the recommended fallback; this package does not apply or verify a Gateway wake change.',
   cfgDot2dPreserved: 'Existing services, voices, credentials, measured acoustics, interaction settings, LEDs and personal/learning data are preserved.',
   cfgDot2dPending: 'Finish or roll back the pending service configuration before reviewing this persona-only package.', cfgDot2dIdentity: 'The configured Core identity and enrollment must both be dot2-d. Display names and room labels do not grant target identity.',
   cfgDot2dUnavailable: 'These settings and effective-device checks remain unavailable in this package and are tracked separately:',

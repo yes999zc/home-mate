@@ -336,7 +336,7 @@ async fn p0_1_keyword_awaits_preceding_preroll_audio_drain_before_sampling_curso
         device: DOT2_ID.into(),
         ts: now + 640,
         seq,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: Some(640),
         self_heard: false,
         rms_dbfs: Some(-20.0),

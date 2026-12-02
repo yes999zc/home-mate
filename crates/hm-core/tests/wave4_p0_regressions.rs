@@ -445,7 +445,7 @@ async fn bug1_wake_slice_cursor_race_under_arbitration_admits_command() {
             device: DOT2_ID.into(),
             ts: hm_core::id::now_ms(),
             seq,
-            keyword: "你好高达".into(),
+            keyword: "你好小瑞".into(),
             fed_ms: Some(640),
             self_heard: false,
             rms_dbfs: Some(-14.0),
@@ -668,7 +668,7 @@ async fn bug3_adaptive_play_ahead_and_asr_wake_media_pause() {
     let llm = Arc::new(FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["好的。".into()],
     }]));
-    let asr = QueueAsr::new(&["你好高达"]);
+    let asr = QueueAsr::new(&["你好小瑞"]);
     let (_d, state, token) = boot_state("bug3", Some(llm), Some(Arc::new(InstantTts)), Some(asr));
     common::configure_music(&state.store, &fake_music, true, false, true, true);
 
@@ -1360,7 +1360,7 @@ async fn mg_p0_04_mobile_android_v2_isolated_from_household_acoustic_domain() {
             device: ANDROID_ID.into(),
             ts: hm_core::id::now_ms(),
             seq: 1,
-            keyword: "你好高达".into(),
+            keyword: "你好小瑞".into(),
             fed_ms: Some(500),
             self_heard: false,
             rms_dbfs: Some(-10.0),
@@ -1379,7 +1379,7 @@ async fn mg_p0_04_mobile_android_v2_isolated_from_household_acoustic_domain() {
             device: DOT2_ID.into(),
             ts: hm_core::id::now_ms(),
             seq: 1,
-            keyword: "你好高达".into(),
+            keyword: "你好小瑞".into(),
             fed_ms: Some(500),
             self_heard: false,
             rms_dbfs: Some(-28.0),
@@ -1441,7 +1441,7 @@ async fn mg_p0_04_mobile_android_v2_isolated_from_household_acoustic_domain() {
             room: "living".into(),
             channel: "voice".into(),
             active: true,
-            text_preview: "你好高达".into(),
+            text_preview: "你好小瑞".into(),
             at_ms: hm_core::id::now_ms(),
             ttl_ms: 5_000,
         });
@@ -1451,7 +1451,7 @@ async fn mg_p0_04_mobile_android_v2_isolated_from_household_acoustic_domain() {
             device: ANDROID_ID.into(),
             ts: hm_core::id::now_ms(),
             seq: 2,
-            keyword: "你好高达".into(),
+            keyword: "你好小瑞".into(),
             fed_ms: Some(500),
             self_heard: false,
             rms_dbfs: Some(-35.0),
@@ -1693,7 +1693,7 @@ async fn bug3_wake_ack_play_finished_refreshes_listening_window_and_renews_sover
             device: DOT2_ID.into(),
             ts: hm_core::id::now_ms(),
             seq,
-            keyword: "你好高达".into(),
+            keyword: "你好小瑞".into(),
             fed_ms: Some(400),
             self_heard: false,
             rms_dbfs: Some(-18.0),
@@ -1795,14 +1795,14 @@ async fn bug3_wake_ack_play_finished_refreshes_listening_window_and_renews_sover
 }
 
 /// Item 7 E2E: `asr_wake` combined with a non-wake reflex command (e.g.
-/// `"你好高达，下一首"`) while music is playing must NOT pre-pause media via
+/// `"你好小瑞，下一首"`) while music is playing must NOT pre-pause media via
 /// `pause_media_before_wake_activate`, and instead executes the track advance cleanly.
 #[tokio::test]
 async fn bug5_asr_wake_non_wake_reflex_does_not_pre_pause_media() {
     let fake_music = common::spawn_fake_music().await;
     fake_music.duration_secs.store(12, Ordering::SeqCst);
 
-    let asr = QueueAsr::new(&["你好高达，下一首"]);
+    let asr = QueueAsr::new(&["你好小瑞，下一首"]);
     let (_d, state, token) = boot_state("bug5-reflex", None, Some(Arc::new(InstantTts)), Some(asr));
     common::configure_music(&state.store, &fake_music, true, false, true, true);
 
@@ -1835,7 +1835,7 @@ async fn bug5_asr_wake_non_wake_reflex_does_not_pre_pause_media() {
     assert_eq!(play_res.status, ToolStatus::Completed, "{play_res:?}");
     assert_eq!(state.music.media_state(DOT2_ID), Some(MediaState::Playing));
 
-    // Speak `"你好高达，下一首"` via ASR while music is playing.
+    // Speak `"你好小瑞，下一首"` via ASR while music is playing.
     let mut seq = 50u64;
     dot2.send_pcm_blocks(DOT2_ID, &mut seq, 5, 18_000);
     dot2.send_pcm_blocks(DOT2_ID, &mut seq, 10, 0);

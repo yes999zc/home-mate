@@ -1015,7 +1015,7 @@ mod handoff_tests {
             .unwrap()
             .unwrap();
         release
-            .send("你好高达，REVOKED_HANDOFF_SENTINEL".into())
+            .send("你好小瑞，REVOKED_HANDOFF_SENTINEL".into())
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), entered_rx)
             .await

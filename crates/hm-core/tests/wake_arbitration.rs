@@ -211,7 +211,7 @@ async fn spawn_node() -> (Arc<AppState>, Arc<Link>, std::net::SocketAddr) {
 }
 
 fn claim_at(device: &str, heard_ms: i64, rms: f64) -> Value {
-    json!({ "device": device, "heard_ms": heard_ms, "rms_dbfs": rms, "room": "", "word": "你好高达" })
+    json!({ "device": device, "heard_ms": heard_ms, "rms_dbfs": rms, "room": "", "word": "你好小瑞" })
 }
 
 /// The house: this node plus one peer. `mode` selects the rollout step.
@@ -250,7 +250,7 @@ async fn hit(link: &Arc<Link>) {
         device: "dot2-d".into(),
         ts,
         seq: 1,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: Some(1000),
         self_heard: false,
         rms_dbfs: Some(-30.0),
@@ -540,7 +540,7 @@ async fn a_late_louder_claim_takes_the_utterance_away() {
         "heard_ms": ours - 400,
         "rms_dbfs": -5.0,
         "room": "客厅",
-        "word": "你好高达",
+        "word": "你好小瑞",
     });
     let status = post_json(addr, "/api/v0/fleet/wake", late.to_string()).await;
     assert!(
@@ -714,7 +714,7 @@ async fn slow_peer_response_within_window_still_participates() {
         "heard_ms": hm_core::id::now_ms(),
         "rms_dbfs": -12.0,
         "room": "客厅",
-        "word": "你好高达",
+        "word": "你好小瑞",
     }));
     let (state, link, _unused_peer, _addr) =
         house(Value::Null, WakeArbitration::Enforce, true).await;
@@ -748,7 +748,7 @@ async fn partial_peer_timeout_completes_with_responding_peer() {
         "heard_ms": hm_core::id::now_ms(),
         "rms_dbfs": -10.0,
         "room": "客厅",
-        "word": "你好高达",
+        "word": "你好小瑞",
     }));
     let hanging_peer = start_delayed_peer(
         json!({
@@ -756,7 +756,7 @@ async fn partial_peer_timeout_completes_with_responding_peer() {
             "heard_ms": hm_core::id::now_ms(),
             "rms_dbfs": -5.0,
             "room": "卧室",
-            "word": "你好高达",
+            "word": "你好小瑞",
         }),
         Duration::from_millis(900),
     );
@@ -791,7 +791,7 @@ async fn close_dbfs_levels_across_rooms_decide_deterministically() {
             "heard_ms": hm_core::id::now_ms(),
             "rms_dbfs": -29.8,
             "room": "客厅",
-            "word": "你好高达",
+            "word": "你好小瑞",
         }),
         WakeArbitration::Enforce,
         true,
@@ -843,7 +843,7 @@ async fn late_arbitration_loss_triggers_silent_retreat_without_retreat_ack() {
         "heard_ms": hm_core::id::now_ms(),
         "rms_dbfs": -12.0,
         "room": "客厅",
-        "word": "你好高达",
+        "word": "你好小瑞",
     });
     let resp = post_json(addr, "/api/v0/fleet/wake", late_claim.to_string()).await;
     assert!(
@@ -893,7 +893,7 @@ async fn mic_gain_offset_db_shifts_arbitration_decision() {
             "heard_ms": hm_core::id::now_ms(),
             "rms_dbfs": -25.0,
             "room": "客厅",
-            "word": "你好高达",
+            "word": "你好小瑞",
         }),
         WakeArbitration::Enforce,
         true,
@@ -1063,7 +1063,7 @@ async fn three_cores_cross_room_bleed_single_winner_and_non_owner_local_exit_is_
             device: dev.into(),
             ts,
             seq: 1,
-            keyword: "你好高达".into(),
+            keyword: "你好小瑞".into(),
             fed_ms: Some(900),
             self_heard: false,
             rms_dbfs: Some(rms),
@@ -1172,7 +1172,7 @@ async fn two_passive_nodes_stronger_than_active_node_produce_unique_final_winner
             device: "dot2-a".into(),
             ts: now,
             seq: 1,
-            keyword: "你好高达".into(),
+            keyword: "你好小瑞".into(),
             fed_ms: Some(900),
             self_heard: false,
             rms_dbfs: Some(-35.0),

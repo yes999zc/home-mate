@@ -2777,8 +2777,8 @@ async fn lx06_kws_reconnect_reconcile_and_concurrent_multi_family_wire_deploy() 
     );
     let kw_str = fresh_vals["keywords"].as_str().unwrap_or("");
     assert!(
-        kw_str.contains("你好高达") && !kw_str.contains("你好小智"),
-        "LX06 wake word must stay 你好高达 and never be forced to 你好小智: {kw_str}"
+        kw_str.contains("你好小瑞") && !kw_str.contains("你好小智"),
+        "LX06 wake word must stay default 你好小瑞 and never be forced to 你好小智: {kw_str}"
     );
     drop(lx_wr);
     drop(lx_lines);

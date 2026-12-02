@@ -183,7 +183,7 @@ async fn generated_persona_artifact_uses_existing_reviewed_worker_consumer_and_r
         "not_verified"
     );
     assert_eq!(generated["wake_policy"]["action"], "preserve");
-    assert_eq!(generated["wake_policy"]["recommended_default"], "你好小智");
+    assert_eq!(generated["wake_policy"]["recommended_default"], "你好小瑞");
     assert_eq!(generated["package"]["target"]["node_id"], "dot2-d");
     assert_eq!(generated["package"]["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(generated["package"]["blocks"][0]["name"], "persona");

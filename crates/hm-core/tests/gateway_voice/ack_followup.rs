@@ -11,7 +11,7 @@ async fn wake_ack_tail_followed_only_by_silence_does_not_become_a_question() {
 }
 
 async fn check_ack_tail(clean_speech: bool) {
-    let (asr, reply) = SwitchableAsr::new("你好，高达");
+    let (asr, reply) = SwitchableAsr::new("你好，小瑞");
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["没什么新鲜事。".into()],
     }]);

@@ -441,7 +441,7 @@ async fn context_ttl_first_speech_then_kws_is_current_but_dispatched_old_asr_is_
     );
     // Real KWS authorizes the already-open current segment after TTL rollover.
     let mut kws = input.keyword(1280, 2560);
-    kws["keyword"] = json!("你好高达");
+    kws["keyword"] = json!("你好小瑞");
     gw.send_captured(kws, hm_core::id::now_ms(), 13).await;
     d0_wait_note(&state, "keyword_wake", |_| true).await;
     for block in 3..18 {
@@ -464,7 +464,7 @@ async fn context_ttl_first_speech_then_kws_is_current_but_dispatched_old_asr_is_
         .unwrap();
     assert_ne!(current.ticket(), old.ticket());
     release
-        .send(Ok("你好高达 FIRST_WAKE_CURRENT_SENTINEL".into()))
+        .send(Ok("你好小瑞 FIRST_WAKE_CURRENT_SENTINEL".into()))
         .unwrap();
     finish_answer(&state, &gw).await;
     assert!(prompt(&llm, 0).contains("FIRST_WAKE_CURRENT_SENTINEL"));
@@ -720,7 +720,7 @@ async fn context_ttl_in_window_explicit_asr_wake_rotates_expired_context() {
         .unwrap()
         .unwrap();
     release
-        .send(Ok("你好高达，PREFIX_WAKE_NEW_SENTINEL".into()))
+        .send(Ok("你好小瑞，PREFIX_WAKE_NEW_SENTINEL".into()))
         .unwrap();
     finish_answer(&state, &gw).await;
     let current = state

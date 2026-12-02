@@ -340,7 +340,7 @@ async fn d1_first_and_followup_asr_requests_keep_one_generation_and_unique_ids()
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 1,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,
@@ -456,7 +456,7 @@ async fn d1_resumed_whole_answer_missing_terminal_finishes_with_unknown_delivery
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["山谷里有一只小猫。".into()],
     }]);
-    let (base, state, gw) = spawn_mic_app(llm, "你好高达").await;
+    let (base, state, gw) = spawn_mic_app(llm, "你好小瑞").await;
     explicit_request(&state, &gw, 1, "讲个故事").await;
     let (first, _) = gw.until_play("voice").await;
     gw.confirm_play(&first).await;
@@ -581,7 +581,7 @@ async fn an_answer_ends_the_conversation_by_default() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 1,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,
@@ -802,7 +802,7 @@ async fn only_an_answer_end_moves_the_follow_window_end_to_end() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 1,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,

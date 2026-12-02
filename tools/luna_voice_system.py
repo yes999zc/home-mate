@@ -100,7 +100,7 @@ async def run(args):
             require(original["input"].get("eligibility") == "pending", f"expected pending eligibility, got {original['input'].get('eligibility')}")
             require(not any(span.get("control_only") for span in original["input"].get("origin", {}).get("spans", [])), "pending onset marked control_only")
             path = root / f"gateway-{index}/kws/keyword.json"
-            path.write_text(json.dumps({"keyword": "你好高达"}))
+            path.write_text(json.dumps({"keyword": "你好小瑞"}))
             async def transferred():
                 value = await mode(index)
                 return value["input"].get("eligibility") == "session" and value
@@ -130,7 +130,7 @@ async def run(args):
         before = (await mode(index))["kws"]["wakes"]
         before_asr = len(providers[index].snapshot()["asr"])
         path = root / f"gateway-{index}/kws/keyword.json"
-        path.write_text(json.dumps({"keyword": "你好高达"}))
+        path.write_text(json.dumps({"keyword": "你好小瑞"}))
         command(index, "capture speech")
         async def woke():
             snapshot = await mode(index)

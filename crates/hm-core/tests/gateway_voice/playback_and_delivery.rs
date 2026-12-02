@@ -815,7 +815,7 @@ async fn a_pure_clock_question_never_reaches_the_model() {
     );
 }
 
-/// R1g (user flow "你好高达 → 暂停"): on a half-duplex link the wake word is
+/// R1g (user flow "你好小瑞 → 暂停"): on a half-duplex link the wake word is
 /// the only entry and it stops the audio — so the stop must leave a BOOKMARK.
 /// Discarding it here would make 暂停/继续 unreachable for every playing
 /// program (the R1e feature would be dead on arrival).
@@ -828,7 +828,7 @@ async fn a_wake_word_during_a_story_leaves_a_bookmark() {
         chunks: story,
         delay_ms: 60,
     }]);
-    let (base, state, gw) = spawn_mic_app(llm, "你好高达").await;
+    let (base, state, gw) = spawn_mic_app(llm, "你好小瑞").await;
 
     explicit_request(&state, &gw, 1, "讲个长故事").await;
     let (play_id, _) = gw.until_any_voice_play().await;
@@ -841,7 +841,7 @@ async fn a_wake_word_during_a_story_leaves_a_bookmark() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 2,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,
@@ -898,7 +898,7 @@ async fn a_resumed_program_waits_for_each_sentence_and_advances_on_consumed() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: story.clone(),
     }]);
-    let (base, state, gw) = spawn_mic_app(llm, "你好高达").await;
+    let (base, state, gw) = spawn_mic_app(llm, "你好小瑞").await;
 
     explicit_request(&state, &gw, 1, "讲个长故事").await;
     let (first_play, _) = gw.until_play("voice").await;
@@ -1103,7 +1103,7 @@ async fn a_transcript_captured_before_a_stop_never_executes() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["不应该到达".into()],
     }]);
-    let (_base, state, gw) = spawn_mic_app(llm.clone(), "你好高达").await;
+    let (_base, state, gw) = spawn_mic_app(llm.clone(), "你好小瑞").await;
     // 退下 (a session end) lands BEFORE the captured audio's transcript.
     let _ = state.voice.stop_device("dot2-d");
     // The late transcript of the earlier capture (captured at epoch 0).
@@ -1194,7 +1194,7 @@ async fn a_wake_word_then_retreat_clears_the_paused_amber() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 2,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,

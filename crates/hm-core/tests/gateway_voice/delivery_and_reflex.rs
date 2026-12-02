@@ -106,7 +106,7 @@ async fn a_word_outside_the_table_is_a_no_action_fact() {
         chunks: vec!["在。".into()],
     }]);
     let (_base, state, gw) = spawn_app_with_gateway(llm).await;
-    explicit_request(&state, &gw, 1, "你好高达").await;
+    explicit_request(&state, &gw, 1, "你好小瑞").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     send_keyword(&gw, 2, "未配置词", false).await;
@@ -134,15 +134,15 @@ async fn a_self_heard_retreat_without_overlap_is_accepted() {
         chunks: vec!["我在。".into()],
     }]);
     let (_base, state, gw) = spawn_app_with_gateway(llm).await;
-    explicit_request(&state, &gw, 1, "你好高达").await;
+    explicit_request(&state, &gw, 1, "你好小瑞").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     // Even with the word configured, the guard's fact wins.
     let cfg = hm_core::config::ReflexConfig {
         words: vec![
             hm_core::config::ReflexWord {
-                text: "你好高达".into(),
-                tokens: "n ǐ h ǎo g āo d á".into(),
+                text: "你好小瑞".into(),
+                tokens: "n ǐ h ǎo x iǎo r uì".into(),
                 intent: hm_core::config::ReflexIntent::Wake,
                 enabled: true,
             },
@@ -390,7 +390,7 @@ async fn a_stream_the_device_never_finishes_is_retired_by_the_core() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["第一句。".into(), "第二句。".into()],
     }]);
-    let (_base, state, gw) = spawn_mic_app_stream(llm, "你好高达，说两句").await;
+    let (_base, state, gw) = spawn_mic_app_stream(llm, "你好小瑞，说两句").await;
 
     let _ = gw
         .until(|f| matches!(f, CoreFrame::MicSession { action, .. } if action == "start"))
@@ -492,7 +492,7 @@ async fn a_stop_leaves_no_stopping_records_behind() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["第一句。".into(), "第二句。".into()],
     }]);
-    let (_base, state, gw) = spawn_mic_app_stream(llm, "你好高达，说两句").await;
+    let (_base, state, gw) = spawn_mic_app_stream(llm, "你好小瑞，说两句").await;
 
     let _ = gw
         .until(|f| matches!(f, CoreFrame::MicSession { action, .. } if action == "start"))
@@ -545,7 +545,7 @@ async fn a_local_stop_leaves_no_stopping_records_behind() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["第一句。".into(), "第二句。".into()],
     }]);
-    let (_base, state, gw) = spawn_mic_app_stream(llm, "你好高达，说两句").await;
+    let (_base, state, gw) = spawn_mic_app_stream(llm, "你好小瑞，说两句").await;
 
     let _ = gw
         .until(|f| matches!(f, CoreFrame::MicSession { action, .. } if action == "start"))
@@ -630,7 +630,7 @@ async fn a_tool_decision_pulls_the_waiting_cue_forward() {
 /// and then run the command — with no waiting cue on top (the ack covers it).
 #[tokio::test]
 async fn a_wake_word_with_a_command_does_not_say_the_ack_first() {
-    // 2026-11-13 (user): 「你好高达，今天周几」 said 「来了」 before the answer,
+    // 2026-11-13 (user): 「你好小瑞，今天周几」 said 「来了」 before the answer,
     // which sounds wrong. The ack belongs to the BARE wake; a command in the
     // same breath is answered directly (a slow turn is covered by the cue).
     let llm = FakeLlm::new(vec![Scripted::Delayed {
@@ -640,7 +640,7 @@ async fn a_wake_word_with_a_command_does_not_say_the_ack_first() {
     let (base, state, gw) = spawn_mic_app_stream_asr(
         llm,
         Arc::new(FakeAsr {
-            reply: "你好高达，帮我播新闻".into(),
+            reply: "你好小瑞，帮我播新闻".into(),
         }),
     )
     .await;
@@ -759,7 +759,7 @@ async fn a_stop_during_a_resume_does_not_recreate_the_bookmark() {
 #[tokio::test]
 async fn the_spoken_delivery_policy_is_saved_validated_and_read_back() {
     let llm = FakeLlm::new(vec![]);
-    let (base, _state, _gw) = spawn_mic_app(llm, "你好高达，退下").await;
+    let (base, _state, _gw) = spawn_mic_app(llm, "你好小瑞，退下").await;
     let client = reqwest::Client::new();
 
     // Defaults are visible (2 sentences / 120 chars, long-content words).
@@ -1172,7 +1172,7 @@ async fn a_wake_only_transcript_after_a_keyword_hit_says_the_ack() {
     let (base, state, gw) = spawn_mic_app_stream_asr(
         llm,
         Arc::new(FakeAsr {
-            reply: "你好，高达".into(),
+            reply: "你好，小瑞".into(),
         }),
     )
     .await;
@@ -1212,7 +1212,7 @@ async fn a_wake_only_transcript_after_a_keyword_hit_says_the_ack() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 1,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,
@@ -1286,16 +1286,16 @@ async fn kws_and_asr_unified_admission_executes_once_and_retreat_stops_playback(
         chunks: story,
         delay_ms: 120,
     }]);
-    let (asr, _reply) = SwitchableAsr::new("你好高达，讲个故事");
+    let (asr, _reply) = SwitchableAsr::new("你好小瑞，讲个故事");
     let (_base, state, gw) = spawn_mic_app_asr(llm.clone(), Arc::new(asr)).await;
 
-    // 1. KWS wake + ASR transcript of the same sentence ("你好高达，讲个故事").
+    // 1. KWS wake + ASR transcript of the same sentence ("你好小瑞，讲个故事").
     gw.send(&GatewayFrame::Keyword {
         origin: hm_core::gateway::InputOrigin::Legacy,
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 1,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
         rms_dbfs: None,

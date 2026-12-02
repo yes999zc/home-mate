@@ -134,7 +134,7 @@ pub(super) const TURN_BUDGET_TICK_MS: u64 = 250;
 pub(super) const OUTPUT_STALE_MS: u64 = 5_000;
 
 pub fn default_wake_words() -> Vec<String> {
-    vec!["你好高达".into()]
+    vec!["你好小瑞".into()]
 }
 
 /// Live VAD thresholds (G4 acoustic calibration): measured against the real
@@ -1191,7 +1191,7 @@ impl From<&VoiceSettings> for FollowWindowPolicy {
     }
 }
 
-pub const KWS_PHRASE: &str = "你好高达";
+pub const KWS_PHRASE: &str = "你好小瑞";
 
 /// Strip punctuation/whitespace — intent matching works on bare text.
 pub fn normalize_utterance(s: &str) -> String {

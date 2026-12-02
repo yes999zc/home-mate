@@ -1550,7 +1550,7 @@ async fn media_takeover_wake_ack_preserves_followup_across_play_finished() {
     // 2) Production keyword_wake pauses radio (hub media play still active!) and transfers+promotes capture.
     pipe.on_keyword(
         dev,
-        "你好高达",
+        "你好小瑞",
         now + 320,
         Some(320),
         false,
@@ -1808,7 +1808,7 @@ async fn bathroom_dot2a_just_ended_presence_and_misrecognized_bare_wake_regressi
     }
     pipe.on_keyword(
         dev,
-        "你好高达",
+        "你好小瑞",
         now + 520,
         Some(320),
         false,
@@ -1859,7 +1859,7 @@ async fn bathroom_dot2a_just_ended_presence_and_misrecognized_bare_wake_regressi
     }
     pipe.on_keyword(
         bedroom,
-        "你好高达",
+        "你好小瑞",
         now + 1320,
         Some(320),
         false,

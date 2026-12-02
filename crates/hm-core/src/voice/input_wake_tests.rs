@@ -75,7 +75,7 @@ async fn keyword_transfers_exact_pending_or_confirmed_physical_input_without_ext
             };
             p.on_keyword(
                 "test",
-                "你好高达",
+                "你好小瑞",
                 id::now_ms(),
                 Some(80),
                 false,

@@ -361,11 +361,11 @@ async fn assistant_state_frames_track_interaction() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["在呢。".into()],
     }]);
-    // ASR transcript "你好高达" = wake ONLY (strip leaves nothing) — the flash
+    // ASR transcript "你好小瑞" = wake ONLY (strip leaves nothing) — the flash
     // must survive alone before the follow-up turn starts. The follow-up then
     // says a real command: a wake-only transcript inside the window is now
     // IGNORED (R1h fix, user report 2026-11-12), so it cannot be the turn.
-    let (asr, reply) = SwitchableAsr::new("你好高达");
+    let (asr, reply) = SwitchableAsr::new("你好小瑞");
     let (base, state, gw) = spawn_mic_app_asr(llm, std::sync::Arc::new(asr)).await;
 
     // Join: the forced push announces the current (idle) state.
@@ -380,7 +380,7 @@ async fn assistant_state_frames_track_interaction() {
         f => panic!("expected idle assistant_state, got {f:?}"),
     }
 
-    // Wake-only utterance ("你好，高达" → rest empty): wake flash first.
+    // Wake-only utterance ("你好，小瑞" → rest empty): wake flash first.
     let loud = loud_block();
     let quiet = quiet_block();
     for seq in 1..=10 {
@@ -479,14 +479,14 @@ async fn wake_words_editable_via_mode_api() {
     let (base, _state, _gw) = spawn_app_with_gateway(llm).await;
     let client = reqwest::Client::new();
 
-    // Default is visible (user decision 2026-11-13: 你好高达 everywhere).
+    // Default is visible (user decision 2026-11-13: 你好小瑞 everywhere).
     let mode: Value = reqwest::get(format!("{base}/api/v0/mode"))
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(mode["wake_words"], json!(["你好高达"]));
+    assert_eq!(mode["wake_words"], json!(["你好小瑞"]));
 
     // Invalid: empty list, punctuation-only word, overlong.
     for bad in [
@@ -506,7 +506,7 @@ async fn wake_words_editable_via_mode_api() {
     // Valid write replaces the list.
     let r = client
         .put(format!("{base}/api/v0/mode/dot2-d"))
-        .json(&json!({ "wake_words": ["小达", "你好高达"] }))
+        .json(&json!({ "wake_words": ["小达", "你好小瑞"] }))
         .send()
         .await
         .unwrap();
@@ -517,7 +517,7 @@ async fn wake_words_editable_via_mode_api() {
         .json()
         .await
         .unwrap();
-    assert_eq!(mode["wake_words"], json!(["小达", "你好高达"]));
+    assert_eq!(mode["wake_words"], json!(["小达", "你好小瑞"]));
 
     // History carries the full snapshot (restorable), scope voice.
     let hist: Value = reqwest::get(format!("{base}/api/v0/config/history"))
@@ -533,7 +533,7 @@ async fn wake_words_editable_via_mode_api() {
         .find(|e| {
             e["scope"] == json!("voice")
                 && e["payload"]["device_overrides"]["dot2-d"]["wake_words"]
-                    == json!(["小达", "你好高达"])
+                    == json!(["小达", "你好小瑞"])
         })
         .expect("voice history row with the new wake words");
     let id = entry["id"].as_i64().unwrap();
@@ -560,7 +560,7 @@ async fn wake_words_editable_via_mode_api() {
         .unwrap();
     assert_eq!(
         mode["wake_words"],
-        json!(["小达", "你好高达"]),
+        json!(["小达", "你好小瑞"]),
         "restore must reapply the snapshot wake words"
     );
 }
@@ -573,7 +573,7 @@ async fn vad_thresholds_apply_live() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["好".into()],
     }]);
-    let (base, _state, gw) = spawn_mic_app(llm, "你好，高达").await;
+    let (base, _state, gw) = spawn_mic_app(llm, "你好，小瑞").await;
     let client = reqwest::Client::new();
 
     // ~-33 dB blocks: loud under the default start_db=-37.
@@ -765,7 +765,7 @@ async fn tail_blind_ms_editable_via_mode_api() {
 #[tokio::test]
 async fn a_noisy_room_closes_the_segment_and_names_the_reason() {
     let llm = FakeLlm::new(vec![]);
-    let (base, state, gw) = spawn_mic_app(llm, "你好，高达").await;
+    let (base, state, gw) = spawn_mic_app(llm, "你好，小瑞").await;
 
     let room = tone_block(-44.0);
     let speech = tone_block(-20.0);
@@ -844,7 +844,7 @@ async fn mic_telemetry_visible_in_mode_snapshot() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["好".into()],
     }]);
-    let (base, _state, gw) = spawn_mic_app(llm, "你好，高达").await;
+    let (base, _state, gw) = spawn_mic_app(llm, "你好，小瑞").await;
 
     // The gateway's achieved truth arrives as mic_report.
     gw.send(&GatewayFrame::MicReport {
@@ -890,7 +890,7 @@ async fn mic_telemetry_visible_in_mode_snapshot() {
 #[tokio::test]
 async fn re_introduced_device_gets_fresh_seq_epoch() {
     let llm = FakeLlm::new(vec![]);
-    let (base, state, gw) = spawn_mic_app(llm, "你好，高达").await;
+    let (base, state, gw) = spawn_mic_app(llm, "你好，小瑞").await;
     let port: u16 = state
         .hub
         .bind_addr
@@ -950,13 +950,13 @@ async fn re_introduced_device_gets_fresh_seq_epoch() {
 
 // --- local wake ack + retreat intent (user directive 2026-11-09) ------------------
 
-/// A bare wake ("你好，高达" → greeting residue) must answer from the local
+/// A bare wake ("你好，小瑞" → greeting residue) must answer from the local
 /// pre-synthesized cache: an ack play on the voice channel, NO LLM call
 /// (the FakeLlm has no script — a call would surface as an error event).
 #[tokio::test]
 async fn bare_wake_answers_with_local_ack() {
     let llm = FakeLlm::new(vec![]);
-    let (base, state, gw) = spawn_mic_app(llm, "你好，高达").await;
+    let (base, state, gw) = spawn_mic_app(llm, "你好，小瑞").await;
     let _ = base;
 
     // Enable the ack and pre-synthesize with the mock TTS.
@@ -987,7 +987,7 @@ async fn bare_wake_answers_with_local_ack() {
     );
     state.voice.synthesize_wake_acks(false).await;
 
-    // Wake audio closes a segment → ASR "你好，高达" → greeting residue.
+    // Wake audio closes a segment → ASR "你好，小瑞" → greeting residue.
     let loud = loud_block();
     let quiet = quiet_block();
     for seq in 1..=10 {
@@ -1060,7 +1060,7 @@ async fn retreat_intent_stops_and_closes_window() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["不该出现".into()],
     }]);
-    let (base, state, gw) = spawn_mic_app(llm, "你好高达，退下吧").await;
+    let (base, state, gw) = spawn_mic_app(llm, "你好小瑞，退下吧").await;
 
     let _ = state.voice.set_mode(
         "dot2-d",
@@ -1203,7 +1203,7 @@ async fn self_echo_gate_covers_direct_plays_and_tail() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["跟随回答。".into()],
     }]);
-    let (asr, reply) = SwitchableAsr::new("你好，高达");
+    let (asr, reply) = SwitchableAsr::new("你好，小瑞");
     let (base, state, gw) = spawn_mic_app_asr(llm, std::sync::Arc::new(asr)).await;
     let _ = state.voice.set_mode(
         "dot2-d",
@@ -1348,7 +1348,7 @@ async fn streamed_answer_rides_one_stream_with_contiguous_seq() {
             "记得多喝水。".into(),
         ],
     }]);
-    let (base, state, gw) = spawn_mic_app_stream(llm, "你好高达，今天怎么样").await;
+    let (base, state, gw) = spawn_mic_app_stream(llm, "你好小瑞，今天怎么样").await;
     let _ = base;
 
     let _ = gw
@@ -1500,7 +1500,7 @@ async fn custom_streaming_tts_oversized_piece_is_framed_to_stream_bound() {
     }]);
     let (_base, _state, gw) = spawn_mic_app_stream_tts(
         llm,
-        "你好高达，测试一下",
+        "你好小瑞，测试一下",
         Arc::new(OversizedStreamingTts(expected_pcm.clone())),
     )
     .await;
@@ -1568,7 +1568,7 @@ async fn without_play_stream_capability_whole_play_answers() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["一句话答案。".into(), "第二句。".into()],
     }]);
-    let (base, state, gw) = spawn_mic_app(llm, "你好高达，说两句").await;
+    let (base, state, gw) = spawn_mic_app(llm, "你好小瑞，说两句").await;
     let _ = base;
 
     let _ = gw
@@ -1613,7 +1613,7 @@ async fn the_sentence_in_flight_finishes_before_the_tool_phase() {
             chunks: vec!["今天榜首是晚风信笺。".into()],
         },
     ]);
-    let (base, state, gw) = spawn_mic_app_stream(llm, "你好高达，看看热榜").await;
+    let (base, state, gw) = spawn_mic_app_stream(llm, "你好小瑞，看看热榜").await;
     let _ = base;
 
     let _ = gw
@@ -1715,7 +1715,7 @@ fn speak_segment_splitter() {
 #[tokio::test]
 async fn retreat_ack_editable_via_mode_api() {
     let llm = FakeLlm::new(vec![]);
-    let (base, state, _gw) = spawn_mic_app(llm, "你好高达，退下").await;
+    let (base, state, _gw) = spawn_mic_app(llm, "你好小瑞，退下").await;
     let client = reqwest::Client::new();
 
     // Default is visible.
@@ -1786,7 +1786,7 @@ async fn retreat_words_editable_and_functional() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["不该出现".into()],
     }]);
-    let (base, state, gw) = spawn_mic_app(llm, "你好高达，拜拜了您内").await;
+    let (base, state, gw) = spawn_mic_app(llm, "你好小瑞，拜拜了您内").await;
     let client = reqwest::Client::new();
 
     // Default list is visible.
@@ -2220,7 +2220,7 @@ async fn keyword_stops_voice_playback_once_and_opens_follow_window() {
         device: "dot2-d".into(),
         ts: hm_core::id::now_ms(),
         seq: 2,
-        keyword: "你好高达".into(),
+        keyword: "你好小瑞".into(),
         fed_ms: Some(2720),
         self_heard: false,
         rms_dbfs: None,

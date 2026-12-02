@@ -14,7 +14,7 @@ export default {
 
   cfgDot2dTitle: 'dot2-d 人格配置包', cfgDot2dReview: '预览 dot2-d 人格配置包', cfgDot2dDownload: '下载仅人格 JSON 配置包',
   cfgDot2dScope: '只生成并预检简洁温和的家庭伙伴与按需英语陪练人格。目标依据已登记的 Core 节点 dot2-d，此处未验证物理硬件身份。这是部分配置包，不是完整 Luna 配置。',
-  cfgDot2dWake: '保留现有唤醒词，包括自定义词；推荐保底为「你好小智」。本包不修改或验证 Gateway 唤醒设置。',
+  cfgDot2dWake: '保留现有唤醒词，包括自定义词；推荐保底为「你好小瑞」。本包不修改或验证 Gateway 唤醒设置。',
   cfgDot2dPreserved: '保留现有服务、音色、凭据、逐机实测声学、交互设置、灯光及个人/学习数据。',
   cfgDot2dPending: '请先完成或回滚待发布的服务配置，再预览这个仅人格配置包。', cfgDot2dIdentity: 'Core 配置身份与已登记节点都必须是 dot2-d；显示名称和房间标签不能代替目标身份。',
   cfgDot2dUnavailable: '以下设置及设备有效回执尚不由本包提供，继续由对应任务跟踪：',

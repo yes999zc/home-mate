@@ -1400,7 +1400,7 @@ async fn an_answer_that_beats_the_deadline_is_never_superseded_by_the_cue() {
         synth_ms: 700,
         piece_ms: 200,
     });
-    let (base, state, gw) = spawn_mic_app_stream_tts(llm, "你好，高达，四乘十是多少", tts).await;
+    let (base, state, gw) = spawn_mic_app_stream_tts(llm, "你好，小瑞，四乘十是多少", tts).await;
     let _ = base;
     set_filler(&state, one_cue(400, "我想想。")).await;
 
@@ -1705,7 +1705,7 @@ async fn wake_ack_echo_is_attributed_and_stripped_from_the_transcript() {
         }
     }
 
-    let reply = Arc::new(std::sync::Mutex::new("你好，高达".to_string()));
+    let reply = Arc::new(std::sync::Mutex::new("你好，小瑞".to_string()));
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["没什么新鲜事。".into()],
     }]);
@@ -1848,7 +1848,7 @@ async fn our_own_answer_heard_back_is_not_a_question() {
     const ANSWER: &str = "我无法提供实时的当前时间。如果你需要知道，请告诉我。";
     // A real question: the answer must be SPOKEN for the gate to have
     // something to compare against (a bare wake only plays the ack).
-    let reply = Arc::new(std::sync::Mutex::new("你好，高达，现在几点了".to_string()));
+    let reply = Arc::new(std::sync::Mutex::new("你好，小瑞，现在几点了".to_string()));
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec![ANSWER.to_string()],
     }]);

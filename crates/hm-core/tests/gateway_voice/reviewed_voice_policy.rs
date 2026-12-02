@@ -478,7 +478,7 @@ async fn reviewed_retreat_policy_reaches_live_asr_and_restores_the_previous_voca
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["现在按普通请求回答。".into()],
     }]);
-    let (base, state, gateway) = spawn_mic_app(llm.clone(), "你好高达，辞别试验").await;
+    let (base, state, gateway) = spawn_mic_app(llm.clone(), "你好小瑞，辞别试验").await;
     let client = reqwest::Client::new();
     let pairing = read(client.post(format!("{base}/api/v0/auth/provision"))).await;
     let token = pairing["token"].as_str().unwrap();

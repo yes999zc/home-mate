@@ -75,7 +75,7 @@ async fn uplink_audio_wakes_and_runs_turn() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["在呢，朋友。".into()],
     }]);
-    let (base, state, gw) = spawn_mic_app(llm, "你好高达，讲个故事").await;
+    let (base, state, gw) = spawn_mic_app(llm, "你好小瑞，讲个故事").await;
 
     // The core must ask for the mic once the audio_in device joins.
     match gw
@@ -127,7 +127,7 @@ async fn uplink_audio_wakes_and_runs_turn() {
     );
     assert_eq!(t["source"], "device:asr");
     assert_eq!(t["wake_channel"], "asr");
-    assert_eq!(t["wake_word"], "你好高达");
+    assert_eq!(t["wake_word"], "你好小瑞");
 }
 
 /// Malformed audio_chunk fields must be recorded and DROPPED — never a
@@ -138,7 +138,7 @@ async fn malformed_audio_chunk_is_recorded_not_fatal() {
     let llm = FakeLlm::new(vec![Scripted::Text {
         chunks: vec!["还在。".into()],
     }]);
-    let (base, _state, gw) = spawn_mic_app(llm, "你好高达").await;
+    let (base, _state, gw) = spawn_mic_app(llm, "你好小瑞").await;
 
     // channels=0 (would panic a modulo) and a truncated stereo payload.
     use base64::Engine;
@@ -223,7 +223,7 @@ async fn uplink_audio_without_wake_is_ignored() {
 #[tokio::test]
 async fn device_status_introduces_and_toggles_device() {
     let llm = FakeLlm::new(vec![]);
-    let (base, _state, gw) = spawn_mic_app(llm, "你好高达").await;
+    let (base, _state, gw) = spawn_mic_app(llm, "你好小瑞").await;
 
     // Introduce via device_status (hello announced nothing for this device).
     gw.send(&GatewayFrame::DeviceStatus {

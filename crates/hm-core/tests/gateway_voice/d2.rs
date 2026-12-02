@@ -40,7 +40,7 @@ async fn wire_lease_revokes_even_a_first_delayed_result_with_new_send_timestamp(
     assert_ne!(old_lease, new_lease);
     for (seq, kind) in [(4, "wake"), (5, "utterance"), (6, "keyword")] {
         gw.send_raw_json(json!({"type":kind,"device":"dot2-d","ts":hm_core::id::now_ms()+10000,
-            "seq":seq,"source":"text","text":"旧问题","keyword":"你好高达","origin":never_delivered_origin})).await;
+            "seq":seq,"source":"text","text":"旧问题","keyword":"你好小瑞","origin":never_delivered_origin})).await;
     }
     gw.send_raw_json(
         json!({"type":"stopped_locally","device":"dot2-d","task_id":play,"reason":"old",

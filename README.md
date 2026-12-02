@@ -417,7 +417,7 @@ After your speaker or NAS Core is online at `http://<CORE_IP>:8930`, open **Serv
 
 > **Default Wake Word & Verification**:
 > 1. Click **Save** → **Test connection** on each card until all three return green `✓`.
-> 2. Open **Interaction** (`http://<CORE_IP>:8930/interaction`) to view or customize your wake word (default is **`你好高达`**; e.g. change to `Hey Mate` or `你好小智`).
+> 2. Open **Interaction** (`http://<CORE_IP>:8930/interaction`) to view or customize your wake word (default is **`你好小瑞`**; e.g. change to `Hey Mate` or `你好高达`).
 > 3. Confirm your speaker gateway shows **Online** on **Status / Devices**, then speak your wake word!
 
 ---

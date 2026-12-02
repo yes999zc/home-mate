@@ -816,7 +816,7 @@ if r.get("error"): print("   ERROR:", r["error"])' 2>/dev/null || log "  push: n
 fi
 
 # The wake word is per node: a push deliberately never carries one, so a new
-# node keeps the code default (你好高达) — the same sentence the reference
+# node keeps the code default (你好小瑞) — the same sentence the reference
 # speaker answers to.
 if [ -z "$WAKE_WORD" ]; then
     skip "no --wake-word: this node keeps the default wake word — if it is the same as $REF_NODE's, one sentence will wake both"
