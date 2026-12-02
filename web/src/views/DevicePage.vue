@@ -35,6 +35,7 @@ import VolumeCard from '../components/device/VolumeCard.vue'
 import ToneCard from '../components/device/ToneCard.vue'
 import LedCard from '../components/device/LedCard.vue'
 import MuteCard from '../components/device/MuteCard.vue'
+import DisplayImageCard from '../components/device/DisplayImageCard.vue'
 import MicCard from '../components/device/MicCard.vue'
 import AcousticsCard from '../components/device/AcousticsCard.vue'
 import ReminderCard from '../components/device/ReminderCard.vue'
@@ -109,6 +110,12 @@ const loadingFirst = computed(() => !mode.value && loading.value)
           <!-- protocol v1 (#8/#13): the remote mute latch — second writer
                beside the physical key, with its own provenance badge. -->
           <MuteCard :device="selected" :gateway-device-id="selectedGateway?.stable_id ?? null" />
+          <DisplayImageCard
+            v-if="selectedGateway?.capabilities?.includes('display_image')"
+            :key="`dimg-${selected.device}`"
+            :device="selected"
+            :gateway-device="selectedGateway"
+          />
           <LedCard :device="selected" :gateway-device="selectedGateway" />
           <ReminderCard :key="`rem-${selected.device}`" :device="selected" :devices="devices" />
           <MicCard v-if="advancedMode" :device="selected" :gateway-device="selectedGateway" />

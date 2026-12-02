@@ -1205,6 +1205,11 @@ pub struct VoicePipeline {
     last_arbitration: Mutex<HashMap<String, (bool, u64, String, bool)>>,
     /// Rolling per-device acoustic evidence (#71 / #74 item 2).
     mic_levels: Mutex<HashMap<String, MicLevelSnapshot>>,
+    /// Leaf map of fixed-WakeNet9 wake keywords admitted from
+    /// `home-mate-gateway-esp32` devices (so ASR bare-wake slicing, prefix
+    /// stripping, and music-playback wake confirmation recognize the same
+    /// phrase as `reflex_intent_for` without nesting `states` locks).
+    esp32_wake_keywords: Mutex<HashMap<String, String>>,
     /// Contract v2 #2 (2026-11-16): the cue phrases THIS core played recently,
     /// with the device that said them — `(phrase, device, at_ms)`.
     ///
@@ -1499,6 +1504,7 @@ impl VoicePipeline {
             sovereignty,
             last_arbitration: Mutex::new(HashMap::new()),
             mic_levels: Mutex::new(HashMap::new()),
+            esp32_wake_keywords: Mutex::new(HashMap::new()),
             foreign_cues: Mutex::new(std::collections::VecDeque::new()),
             fleet: Mutex::new(None),
             silero,

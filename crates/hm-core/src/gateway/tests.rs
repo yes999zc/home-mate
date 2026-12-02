@@ -1648,4 +1648,135 @@ mod d0_source_tests {
         );
         drop(tx);
     }
+
+    #[tokio::test]
+    async fn display_image_uses_media_tier_and_dismiss_image_uses_control_tier() {
+        let (tx, mut rx) = outbound::outbound_channel();
+        tx.send(CoreFrame::DisplayImage {
+            device: "esp32-desk".into(),
+            task_id: "IMG-1".into(),
+            format: "png".into(),
+            width: 320,
+            height: 240,
+            image_b64: "AAAA".into(),
+            duration_ms: 8000,
+        })
+        .unwrap();
+        tx.send(CoreFrame::AssistantState {
+            device: "esp32-desk".into(),
+            state: "speaking".into(),
+        })
+        .unwrap();
+        tx.send(CoreFrame::DismissImage {
+            device: "esp32-desk".into(),
+            task_id: "IMG-2".into(),
+        })
+        .unwrap();
+
+        // Priority order: Control (DismissImage) -> Voice (AssistantState) -> Media (DisplayImage).
+        let f0 = rx.recv().await.unwrap();
+        assert!(matches!(f0, CoreFrame::DismissImage { ref task_id, .. } if task_id == "IMG-2"));
+        let f1 = rx.recv().await.unwrap();
+        assert!(matches!(f1, CoreFrame::AssistantState { ref state, .. } if state == "speaking"));
+        let f2 = rx.recv().await.unwrap();
+        assert!(matches!(f2, CoreFrame::DisplayImage { ref task_id, .. } if task_id == "IMG-1"));
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn display_image_and_dismiss_image_do_not_record_phantom_events_on_send_failure() {
+        let hub = DeviceHub::new();
+        let (tx, rx) = outbound::outbound_channel();
+        {
+            let mut st = hub.lock_state();
+            st.generation = 1;
+            st.connections.insert(
+                1,
+                ConnSlot {
+                    gateway: "home-mate-gateway-esp32".into(),
+                    gateway_version: Some("0.1.0".into()),
+                    protocol_operating: 2,
+                    peer_addr: None,
+                    authenticated: true,
+                    devices: ["esp32-desk".to_string()].into_iter().collect(),
+                    outbound: tx,
+                    retirement: None,
+                },
+            );
+            st.device_to_conn.insert("esp32-desk".into(), 1);
+            st.devices.insert(
+                "esp32-desk".into(),
+                DeviceSlot {
+                    descriptor: HelloDevice {
+                        stable_id: "esp32-desk".into(),
+                        model: "chd-esp32s3-box-lcd35".into(),
+                        firmware: Some("0.1.0".into()),
+                        capabilities: vec!["display_image".into()],
+                        audio_profile: "esp32s3-box-24k".into(),
+                        wifi_ssid: None,
+                    },
+                    online: true,
+                    generation: 1,
+                    last_seq: 0,
+                    volume: None,
+                    volume_seq: 0,
+                    volume_at_ms: None,
+                    aec_enabled: None,
+                    aec_tail_ms: None,
+                    aec_tail_samples: None,
+                    aec_sample_rate: None,
+                    aec_provenance: None,
+                    profile_version: None,
+                    echo_health: None,
+                    echo_degraded_ms: None,
+                    echo_health_reason: None,
+                    gateway_boot_id: None,
+                    capability_fingerprint: None,
+                    state_revision: None,
+                    config_blocks: HashMap::new(),
+                    northbound: None,
+                    active_kws_generation: None,
+                    reserved_loopback: false,
+                    reserved_authenticated: false,
+                    last_unauth_lan: false,
+                },
+            );
+        }
+        // Drop receiver so `send_to_device` fails with closed channel even though
+        // `device.online == true` (disconnect/queue-full race).
+        drop(rx);
+
+        assert!(hub
+            .display_image("esp32-desk", "png".into(), 64, 64, "AAAA".into(), 8000)
+            .is_err());
+        assert!(hub.dismiss_image("esp32-desk").is_err());
+
+        let events: Vec<serde_json::Value> =
+            hub.state.lock().unwrap().ring.iter().cloned().collect();
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["kind"] == "display_image" || e["kind"] == "dismiss_image"),
+            "failed display_image/dismiss_image must not record phantom events: {events:?}"
+        );
+
+        // Now attach a live channel and verify successful sends DO record audit events.
+        let (tx2, mut rx2) = outbound::outbound_channel();
+        {
+            let mut st = hub.lock_state();
+            st.connections.get_mut(&1).unwrap().outbound = tx2;
+        }
+        assert!(hub
+            .display_image("esp32-desk", "png".into(), 64, 64, "AAAA".into(), 8000)
+            .is_ok());
+        assert!(hub.dismiss_image("esp32-desk").is_ok());
+        assert!(rx2.recv().await.is_some());
+        assert!(rx2.recv().await.is_some());
+        let events: Vec<serde_json::Value> = hub.lock_state().ring.iter().cloned().collect();
+        assert!(
+            events.iter().any(|e| e["kind"] == "display_image")
+                && events.iter().any(|e| e["kind"] == "dismiss_image"),
+            "successful display_image/dismiss_image must record audit events: {events:?}"
+        );
+    }
 }

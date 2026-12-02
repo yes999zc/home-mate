@@ -10,8 +10,8 @@
   <a href="https://mymate.homes"><img src="https://img.shields.io/badge/Website-mymate.homes-1f6b45?style=flat-square" alt="Website" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-2e7d4f?style=flat-square" alt="AGPL-3.0" /></a>
   <a href="LICENSE-PROTOCOL-APACHE-2.0"><img src="https://img.shields.io/badge/Protocol_v2_Spec-Apache--2.0-245a8d?style=flat-square" alt="Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/Core-Pure_Rust_%2B_Vue_3-175536?style=flat-square" alt="Pure Rust + Vue 3" />
-  <img src="https://img.shields.io/badge/Gateways-Linux_(Dot2%2FLX06)_%7C_Android_(Phone%2FPanel%2FDisplay)-364239?style=flat-square" alt="Supported Gateways" />
+  <img src="https://img.shields.io/badge/Core-Pure_Rust_%2B_Vue_3_(v0.5.0)-175536?style=flat-square" alt="Pure Rust + Vue 3 v0.5.0" />
+  <img src="https://img.shields.io/badge/Gateways-Linux_(Dot2%2FLX06)_%7C_ESP32--S3_(3.5%22%2FCube%2FHeadless)_%7C_Android_(Pet%2FPanel%2FDisplay)-364239?style=flat-square" alt="Supported Gateways" />
 </p>
 
 ---
@@ -22,16 +22,19 @@
 
 1. **On-Speaker Sovereign Edge Brain (`hm-core`) — Or NAS Docker Multi-Room Hub**
    - Unlike first-generation `rui`, Home Mate compresses the voice runtime (`hm-core` + Vue 3 Web Console `:8930` + `hm-gateway` + `hm-kws` Zipformer & Silero VAD) to run **100% directly inside ARM64 smart speakers** (Echo Dot 2 & 256 MB Xiaomi LX06) — with zero external streaming server required.
-   - The exact same `hm-core` also runs in **Full Docker mode on a NAS / home server** (`linux/amd64` & `linux/arm64`), hosting **128 MB LX06 thin gateways** and **Android phones, tablets, smart displays, and 86 wall panels** simultaneously.
+   - The exact same `hm-core` also runs in **Full Docker mode on a NAS / home server** (`linux/amd64` & `linux/arm64`), hosting **128 MB LX06 thin gateways**, **ESP32-S3 smart-display & voice terminals**, and **Android phones, tablets, smart displays, and 86 wall panels** simultaneously.
 2. **Master Brain / Family Agent Orchestration (`brain.delegate / status / steer / cancel`)**
    - The edge speaker handles low-latency wake, instant Q&A, music/stories/reminders, and closed-loop Home Assistant control with mandatory post-action readback.
    - Complex long-horizon tasks, cross-tool research, briefings, and fleet diagnostics (`skills/home-mate-fleet`) are **delegated asynchronously to a Household Master Brain Agent** (Hermes / OpenAI-compatible Agent gateway) — never blocking everyday voice turns, with spoken callbacks back to the initiating room.
 3. **Edge Brain + Multi-Gateway Strict Isolation (`Northbound Protocol v2`)**
-   - A single `hm-core` concurrently manages multiple heterogeneous gateways (Echo Dot 2, LX06 256 MB / 128 MB, multiple Android devices) with:
+   - A single `hm-core` concurrently manages multiple heterogeneous gateways (Echo Dot 2, LX06 256 MB / 128 MB, ESP32-S3 terminals, and multiple Android devices) with:
      - **Per-device isolated sessions**, retreat context archiving (`退下`), and unified current + archived conversation clear (`DELETE /api/v0/devices/{id}/conversation`);
-     - **Per-hardware-family KWS sensitivity isolation** (Dot2 `0.32 / 2.50`, LX06 `0.20 / 2.50`, Android `0.22 / 3.00`, with explicit per-device overrides winning — zero cross-family clobbering);
+     - **Per-hardware-family KWS sensitivity isolation** (Dot2 `0.32 / 2.50`, LX06 `0.20 / 2.50`, Android `0.22 / 3.00`, native ESP32-S3 WakeNet9 keyword admission & ASR slicing, with explicit per-device overrides winning — zero cross-family clobbering);
      - **Oneshot `wake_dur_ms` command slicing**, wake-ack tail bridging, millisecond local-exit interruption, and Bearer Token + opt-in private-LAN exemption (`lan_gateway_exempt`) security boundaries.
-     - **On-Demand Full-Duplex S2S Realtime Chat + Cerebellum Bridge (`v0.4.1`)**: Everyday voice defaults to stable half-duplex (`hm-core` + local KWS + Master Brain). Say **"开启聊天模式" / "开启全双工"** (or toggle in the Web Console / Android app) to enter **Full-Duplex Realtime Voice Chat** (Volcengine Doubao Realtime Voice 3.0 `1.2.6.1` or OpenAI-Realtime-compatible local servers) with **continuous frequency-domain STFT-ERB Residual Echo Suppression (RES) uplink (60–71 dB total ERLE, `-74..-78.5 dBFS` residual echo, zero pause blind holes, 240 ms bounded upstream FIFO)** verified on Echo Dot 2, Xiaomi LX06 256 MB, and Android, **single-tool cerebellum bridging (`dispatch_home_command`)** back to Home Assistant / music / reminders / weather / Master Brain, live mode inspection (`system.duplex_reading`), and instant KWS retreat (`退下吧`).
+     - **Major `v0.5.0` Ecosystem Release — New ESP32-S3 Gateway (`v0.1.0`), `DisplayImage` Screen-Cast, Music-Wake Hardening & Android Xiao Rui Desktop Pet**:
+       - **Capability-Gated `DisplayImage` / `DismissImage` + Console Push UI**: Push validated PNG / Baseline JPEG (`SOF0`) frames (`POST/DELETE /api/v0/devices/{id}/display/image` & Web Console preview card) directly to ESP32-S3 displays (480×320 paper-and-ink 3.5" box & 240×240 CubeBox) with strict decompression-bomb, dimension, and multi-device isolation guards.
+       - **Music-Playback Wake & Retreat Hardening (Issue #13)**: Paired with Linux Gateway `v0.2.0` (dual-output STFT-ERB RES active during half-duplex music playback, LX06 high-band consonant preservation, silent-ref watchdog, and media-only local exit) + refined media cue overlap in `hm-core v0.5.0`.
+       - **On-Demand Full-Duplex S2S Realtime Chat + Cerebellum Bridge**: Everyday voice defaults to stable half-duplex (`hm-core` + local KWS + Master Brain). Say **"开启聊天模式" / "开启全双工"** (or toggle in the Web Console / Android app) to enter **Full-Duplex Realtime Voice Chat** (Volcengine Doubao Realtime Voice 3.0 `1.2.6.1` or OpenAI-Realtime-compatible local servers) with **continuous STFT-ERB RES uplink (60–71 dB total ERLE, `-74..-78.5 dBFS` residual echo, 240 ms bounded upstream FIFO)** verified across Echo Dot 2, Xiaomi LX06 256 MB, ESP32-S3 CHD 3.5", and Android — plus single-tool cerebellum bridging (`dispatch_home_command`), live mode inspection (`system.duplex_reading`), and instant KWS retreat (`退下吧`).
 
 > [!IMPORTANT]
 > **Hardware Research Disclaimer & Custom Speaker Roadmap**
@@ -40,21 +43,22 @@
 
 ---
 
-## Unified 3-Repository Ecosystem (Now Open: Linux Unified Gateway & Android Universal APK)
+## Unified 4-Repository Ecosystem (Core + Linux + NEW ESP32-S3 + Android)
 
 <p align="center">
   <img src="docs/assets/architecture-v3-en-light.png" alt="Home Mate Edge Brain, Multi-Gateway Isolation & Master Family Agent Architecture" width="100%" />
 </p>
 
-We have consolidated and opened the complete **3-repository Home Mate ecosystem**:
+We now maintain and publish the complete **4-repository Home Mate ecosystem**:
 
-| Repository | Role & Highlights | License |
-| :--- | :--- | :--- |
-| **[yes999zc/home-mate](https://github.com/yes999zc/home-mate)** *(this repo)* | **Core Edge Brain & Console**: `hm-core` (Full Docker with in-process Silero VAD & `--slim` speaker build), Master Brain delegation, Multi-Gateway isolation, `hm-release` Ed25519 signed OTA manager, Vue 3 Web Console (`web/`), `tools/hm-provision.sh`, and Northbound v2 protocol contract. | `AGPL-3.0` (`Apache-2.0` Protocol v2 Spec) |
-| **[yes999zc/home-mate-gateway-linux](https://github.com/yes999zc/home-mate-gateway-linux)** *(Unified Linux Gateway)* | **Replaces legacy separate `dot2` & `lx06` repos**: Feature-gated Rust hardware gateway supporting **Echo Dot 2 (`board-dot2`)**, **Xiaomi LX06 256 MB** (on-speaker Scheme A dual-wake), and **Xiaomi LX06 128 MB** (Thin Gateway w/ NAS or Standalone Pure-ASR w/o NAS). | `AGPL-3.0` |
-| **[yes999zc/home-mate-gateway-android](https://github.com/yes999zc/home-mate-gateway-android)** *(Universal Android Gateway)* | **One adaptive zero-dependency APK** (Android 5–16) turning **Android smart displays, 4-inch 86 wall panels (1:1), tablets, everyday phones, and repurposed old Android phones** into offline-KWS far-field voice terminals & multi-room controllers with GitHub Releases auto-update. | `AGPL-3.0` |
+| Repository | Latest | Role & Highlights | License |
+| :--- | :--- | :--- | :--- |
+| **[yes999zc/home-mate](https://github.com/yes999zc/home-mate)** *(this repo)* | [`v0.5.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.5.0) | **Core Edge Brain & Console**: `hm-core` (Full Docker with Silero VAD & `--slim` speaker build), `DisplayImage` screen-cast API & Console card, ESP32 WakeNet9 keyword admission, Master Brain delegation, Multi-Gateway isolation, `hm-release` Ed25519 OTA, Vue 3 Console (`web/`), and Northbound v2 protocol contract. | `AGPL-3.0` (`Apache-2.0` Protocol v2 Spec) |
+| **[yes999zc/home-mate-gateway-linux](https://github.com/yes999zc/home-mate-gateway-linux)** *(Unified Linux Gateway)* | [`v0.2.0`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.2.0) | **Unified Linux Smart Speaker Gateway**: Feature-gated Rust gateway for **Echo Dot 2 (`board-dot2`)** and **Xiaomi LX06 (`board-lx06`, 256 MB on-speaker / 128 MB thin)** with Issue #13 music-playback wake & exit hardening and STFT-ERB RES full-duplex S2S. | `AGPL-3.0` |
+| **[yes999zc/home-mate-gateway-esp32](https://github.com/yes999zc/home-mate-gateway-esp32)** *(NEW ESP32-S3 Gateway)* | [`v0.1.0`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.0) | **Clean ESP-IDF 6.1 Multi-Board Gateway**: Connects **CHD 3.5" Paper-and-Ink Desktop Terminal** (Full-Duplex S2S + hardware-ref ES7210 AEC + 0°/180° rotation + `DisplayImage`), **Xingzhi Cube 1.54"** (240×240 + `DisplayImage`), and **Headless ESP32-S3** (zero LVGL) natively to `hm-core v0.5.0+` over UDP `:8933` & TCP `:8932`. | `AGPL-3.0` (`Apache-2.0` Protocol Codec) |
+| **[yes999zc/home-mate-gateway-android](https://github.com/yes999zc/home-mate-gateway-android)** *(Universal Android Gateway)* | [`v2.4.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.4.0) | **One adaptive zero-dependency APK** (Android 5–16) for smart displays, 4-inch 86 wall panels (1:1), tablets, phones & spare phones — with offline KWS, Full-Duplex S2S echo gate, GitHub Releases auto-update, and the **new Xiao Rui (小瑞) Pixel Desktop Pet** (voice orb ↔ pixel mascot, StandBy mode & floating edge-peek overlay). | `AGPL-3.0` |
 
-> **Migration Note**: Legacy single-board repositories (`home-mate-gateway-dot2` and `home-mate-gateway-lx06`) have been unified into **[yes999zc/home-mate-gateway-linux](https://github.com/yes999zc/home-mate-gateway-linux)**. All new deployments and AI agent scripts should target `home-mate-gateway-linux`.
+> **Migration Note**: Legacy single-board repositories (`home-mate-gateway-dot2` and `home-mate-gateway-lx06`) have been unified into **[yes999zc/home-mate-gateway-linux](https://github.com/yes999zc/home-mate-gateway-linux)**. All new Linux speaker deployments and AI agent scripts should target `home-mate-gateway-linux`.
 
 ### Zero-to-Talking Device Decision Map (Start Here!)
 
@@ -66,33 +70,39 @@ flowchart TD
 
     Root --> Dot2["1. Amazon Echo Dot 2 (RS03QR / AEOBC)<br/>100% On-Speaker · No NAS Needed"]
     Root --> LX06["2. Xiaomi AI Speaker Pro (LX06)<br/>Zero-Flash Scheme A · Adaptive by RAM"]
-    Root --> Android["3. Android Series (Display / 86 Panel / Tablet / Phone / Phicomm R1)<br/>Zero Hardware Flashing · 3-Min Setup"]
+    Root --> ESP32["3. ESP32-S3 Terminal (CHD 3.5&quot; / CubeBox 1.54&quot; / Headless)<br/>NEW v0.1.0 · USB Flash · Native WakeNet9 &amp; DisplayImage"]
+    Root --> Android["4. Android Series (Display / 86 Panel / Tablet / Phone / R1)<br/>Zero Hardware Flashing · 3-Min Setup · Xiao Rui Desktop Pet"]
 
     Dot2 --> D0["Prereq 1: Unlock Bootrom via yes999zc/firebreak (backup stock p10)"]
     D0 --> D1["Prereq 2: Flash upstream emOS from wilbowes/EchoMuse (emos/) + run em-wifi"]
-    D1 --> D2["Build: core + dot2 gateway + your Ed25519 key -> hm-release pack + build_bootstrap.py"]
+    D1 --> D2["Build: core v0.5.0 + dot2 gateway v0.2.0 + your Ed25519 key -> hm-release pack + build_bootstrap.py"]
     D2 --> D3["Provision: ./tools/hm-provision.sh (--dry-run -> live) -> http://&lt;IP&gt;:8930<br/>👉 Use Track B &amp; Dot 2 AI Prompt"]
 
     LX06 --> L0["Prereq: Root SSH via open-xiaoai -> check MemTotal"]
     L0 -->|"≥ 180,000 kB (256 MB · Verified)"| L256["On-Speaker Dual-Wake (No NAS)<br/>👉 Track A1 &amp; LX06 AI Prompt"]
     L0 -->|"< 180,000 kB (128 MB · Experimental)"| L128{"Experimental — Have a LAN NAS?"}
-    L128 -->|"Yes (Experimental --thin)"| LThin["Track C NAS Full Docker Core + v0.1.1 --thin (Experimental)<br/>👉 Track A2 &amp; LX06 AI Prompt"]
-    L128 -->|"No (Not Recommended)"| LAsr["v0.1.1 --standalone-asr (Very Tight RAM · Experimental Only)<br/>👉 Track A3 (Consider Android / 256 MB)"]
+    L128 -->|"Yes (Experimental --thin)"| LThin["Track C NAS Full Docker Core + v0.2.0 --thin (Experimental)<br/>👉 Track A2 &amp; LX06 AI Prompt"]
+    L128 -->|"No (Not Recommended)"| LAsr["v0.2.0 --standalone-asr (Very Tight RAM · Experimental Only)<br/>👉 Track A3 (Consider ESP32-S3 / Android / 256 MB)"]
 
-    Android --> A1["Prereq: Track C Full Docker Core on NAS/Mac/PC (or existing speaker Core)"]
-    A1 --> A2["Install v2.4.0 Signed APK (full-arm64 / universal / slim)"]
-    A2 --> A3["UDP :8933 Auto-Discover -> Pair Token -> Start Talking<br/>👉 Track C (Docker) + Track D (Android)"]
+    ESP32 --> E1["Prereq: Track C Full Docker Core v0.5.0 on NAS/Mac/PC (or existing speaker Core)"]
+    E1 --> E2["Flash v0.1.0 Firmware for CHD 3.5&quot; / CubeBox 1.54&quot; / Headless (USB)"]
+    E2 --> E3["SoftAP Wi-Fi Setup -> UDP :8933 Auto-Discover -> Voice + DisplayImage<br/>👉 Track C (Docker) + Track E (ESP32-S3)"]
+
+    Android --> A1["Prereq: Track C Full Docker Core v0.5.0 on NAS/Mac/PC (or existing speaker Core)"]
+    A1 --> A2["Install Signed APK (v2.4.0+: full-arm64 / universal / slim)"]
+    A2 --> A3["UDP :8933 Auto-Discover -> Pair Token -> Voice &amp; Xiao Rui Pet<br/>👉 Track C (Docker) + Track D (Android)"]
 ```
 
 ### Which Combination Should I Choose? (Quick Matrix)
 
 | What Hardware You Have | Prerequisites | Recommended Topology | External NAS/Server Needed? | Jump To |
 | :--- | :--- | :--- | :--- | :--- |
-| **Amazon Echo Dot 2 (`RS03QR` / `AEOBC`)** | `firebreak` unlock (`p10` backup) + upstream **EchoMuse `emOS`** + `em-wifi` | On-speaker Full `hm-core` + `hm-gateway` + `hm-kws` (7-mic + 160ms AEC + 12-LED ring) | **No** (100% on-speaker) | [Track B (Dot 2)](#track-b-amazon-echo-dot-2-rs03qr--aeobc--from-stock-to-talking) |
-| **Xiaomi LX06 (256 MB RAM · Verified)** | `open-xiaoai` Root SSH, `MemTotal ≥ 180,000 kB` | On-speaker `hm-core --slim` + `hm-gateway` + `hm-kws` (Scheme A dual-wake) | **No** (100% on-speaker) | [Track A (LX06)](#track-a-xiaomi-ai-speaker-pro-lx06--adaptive-256-mb--128-mb-deploy) |
-| **Xiaomi LX06 (128 MB · Experimental w/ NAS)** | `open-xiaoai` Root SSH + LAN NAS Full Docker Core | Experimental **Thin Gateway** (`--thin`) → **Full Docker `hm-core`** *(not yet hardware-verified by maintainer; lower expectations)* | **Yes** | [Track A](#track-a-xiaomi-ai-speaker-pro-lx06--adaptive-256-mb--128-mb-deploy) + [Track C](#track-c-nas--docker-full-core-multi-gateway-hub-for-128-mb-lx06--android) |
+| **Amazon Echo Dot 2 (`RS03QR` / `AEOBC`)** | `firebreak` unlock (`p10` backup) + upstream **EchoMuse `emOS`** + `em-wifi` | On-speaker Full `hm-core v0.5.0` + `hm-gateway v0.2.0` + `hm-kws` (7-mic + 160ms AEC + 12-LED ring) | **No** (100% on-speaker) | [Track B (Dot 2)](#track-b-amazon-echo-dot-2-rs03qr--aeobc--from-stock-to-talking) |
+| **Xiaomi LX06 (256 MB RAM · Verified)** | `open-xiaoai` Root SSH, `MemTotal ≥ 180,000 kB` | On-speaker `hm-core v0.5.0 --slim` + `hm-gateway v0.2.0` + `hm-kws` (Scheme A dual-wake + music-wake fix) | **No** (100% on-speaker) | [Track A (LX06)](#track-a-xiaomi-ai-speaker-pro-lx06--adaptive-256-mb--128-mb-deploy) |
+| **Xiaomi LX06 (128 MB · Experimental w/ NAS)** | `open-xiaoai` Root SSH + LAN NAS Full Docker Core | Experimental **Thin Gateway** (`v0.2.0 --thin`) → **Full Docker `hm-core`** *(not yet hardware-verified by maintainer; lower expectations)* | **Yes** | [Track A](#track-a-xiaomi-ai-speaker-pro-lx06--adaptive-256-mb--128-mb-deploy) + [Track C](#track-c-nas--docker-full-core-multi-gateway-hub-for-esp32-s3-128-mb-lx06--android) |
 | **Xiaomi LX06 (128 MB · No-NAS · Not Recommended)** | `open-xiaoai` Root SSH, `/data ≥ 5.5 MiB` | Experimental **Standalone Pure-ASR** (`--standalone-asr`): RAM is extremely tight (~51 MiB free after stock XiaoAi) — prone to high load & poor wake | **No** *(not recommended for daily use)* | [Track A (LX06)](#track-a-xiaomi-ai-speaker-pro-lx06--adaptive-256-mb--128-mb-deploy) |
-| **Android Display / 86 Panel / Tablet / Phone / R1** | Android 5–16 (Zero hardware flashing!) | **Full Docker `hm-core`** on NAS/PC + **Android Universal APK** (`v2.4.0`) | **Yes** *(or Manage-Only on speaker Core)* | [Track C](#track-c-nas--docker-full-core-multi-gateway-hub-for-128-mb-lx06--android) + [Track D](#track-d-android-universal-terminal-smart-displays-86-panels-tablets--old-phones) |
+| **ESP32-S3 (CHD 3.5" / CubeBox 1.54" / Headless)** | USB-C cable + ESP-IDF 6.1 *(or prebuilt `v0.1.0` flash binaries)* | **Full Docker `hm-core v0.5.0`** + **ESP32-S3 Gateway `v0.1.0`** (Full-Duplex S2S on CHD 3.5" + `DisplayImage`) | **Yes** *(or existing speaker Core)* | [Track C](#track-c-nas--docker-full-core-multi-gateway-hub-for-esp32-s3-128-mb-lx06--android) + [Track E](#track-e-esp32-s3-smart-display--voice-terminal-chd-35--cubebox--headless) |
+| **Android Display / 86 Panel / Tablet / Phone / R1** | Android 5–16 (Zero hardware flashing!) | **Full Docker `hm-core v0.5.0`** on NAS/PC + **Android Universal APK** (`v2.4.0` + Xiao Rui Desktop Pet) | **Yes** *(or Manage-Only on speaker Core)* | [Track C](#track-c-nas--docker-full-core-multi-gateway-hub-for-esp32-s3-128-mb-lx06--android) + [Track D](#track-d-android-universal-terminal-smart-displays-86-panels-tablets--old-phones) |
 
 > [!WARNING]
 > **Honest Expectation Notice for 128 MB Xiaomi LX06 (`MemTotal < 180,000 kB`)**:
@@ -190,16 +200,16 @@ Every Core (on-speaker or NAS Docker) serves the responsive Vue 3 Web Console di
 
 ---
 
-## Quickstart & AI Coding Agent Deployment Prompts (4 Tracks)
+## Quickstart & AI Coding Agent Deployment Prompts (5 Tracks)
 
 ### Track A: Xiaomi AI Speaker Pro (`LX06`) — Adaptive 256 MB / 128 MB Deploy
 
 #### Prerequisites
 1. **Model & Memory Check**: Black cylinder **Xiaomi AI Speaker Pro (`LX06`, A113X `aarch64`)**. Always run `grep ^MemTotal /proc/meminfo` over SSH first to identify **256 MB (`>= 180,000 kB`)** vs. **128 MB (`< 180,000 kB`)**.
 2. **Root SSH Unlocked**: Enable root SSH (port 22) via [idootop/open-xiaoai](https://github.com/idootop/open-xiaoai).
-3. **If 128 MB Batch**: With a NAS/server, deploy **Track C (Full Docker `hm-core`)** first and use `--thin`; without a NAS, use `--standalone-asr` directly (`v0.0.54+` Releases include zero-compile prebuilt archives for both).
+3. **If 128 MB Batch**: With a NAS/server, deploy **Track C (Full Docker `hm-core`)** first and use `--thin`; without a NAS, use `--standalone-asr` directly (`v0.2.0` Releases include zero-compile prebuilt archives for both).
 
-#### Manual Commands (`v0.0.54+` ships zero-compile prebuilt Release assets)
+#### Manual Commands (`v0.2.0` ships zero-compile prebuilt Release assets with Issue #13 music-wake fixes)
 ```bash
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git
 cd home-mate-gateway-linux
@@ -211,13 +221,13 @@ python3 -m http.server 18089 --directory build/lx06 &
 
 # Option A2 — 128 MB LX06 + NAS (Recommended; zero-compile prebuilt Thin Gateway -> NAS Full Docker Core):
 mkdir -p build/lx06 && for f in hm-lx06-thin.tar.xz hm-lx06-thin.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.1/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.2.0/$f" -o "build/lx06/$f"
 done && chmod +x build/lx06/init.sh build/lx06/unxz
 ./deploy/lx06/install-lx06.sh --thin --device-ip 192.168.1.50 --core-addr 192.168.1.10:8932 --device-id lx06-living --core-token "<TOKEN>"
 
 # Option A3 — 128 MB LX06 without NAS (Standalone Pure-ASR trial; zero-compile main bundle, no local KWS):
 mkdir -p build/lx06 && for f in hm-bundle.tar.xz hm-bundle.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.1/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.2.0/$f" -o "build/lx06/$f"
 done && chmod +x build/lx06/init.sh build/lx06/unxz
 ./deploy/lx06/install-lx06.sh --standalone-asr --device-ip 192.168.1.50 --device-id lx06-standalone
 ```
@@ -299,7 +309,7 @@ curl -fL https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sile
   -o "$REL/components/model/silero_vad.onnx"
 ./target/debug/hm-release pack --dir "$REL" --out "build/release/home-mate-release-$VER" \
   --serial 1 --version "$VER" --key ~/.home-mate/signing/release-signing-key.hex \
-  --model AEOBC --profile dot2d-emos --firmware-min 0.0.44 --firmware-max 0.0.99
+  --model AEOBC --profile dot2d-emos --firmware-min 0.0.44 --firmware-max 0.9.99
 
 # 4. Build the per-device bootstrap seed (requires Sherpa-ONNX KWS bundle at ~/.home-mate/kws-build/bundle;
 #    pass --allow-empty-wake-acks for your household's very first Dot 2 before TTS is configured):
@@ -355,9 +365,9 @@ Follow this exact end-to-end checklist safely:
 
 ---
 
-### Track C: NAS / Docker Full Core (Multi-Gateway Hub for 128 MB LX06 & Android)
+### Track C: NAS / Docker Full Core (Multi-Gateway Hub for ESP32-S3, 128 MB LX06 & Android)
 
-Deploy **Full `hm-core`** (with **pre-bundled Silero VAD v4** + Vue 3 Console) on Synology, fnOS, UGREEN, Unraid, Raspberry Pi, Linux, or macOS. With `HM_GATEWAY_ALLOW_LAN=1`, it hosts multiple Android terminals and 128 MB LX06 thin gateways concurrently while keeping every device's sessions, audio streams, and KWS thresholds strictly isolated.
+Deploy **Full `hm-core v0.5.0`** (with **pre-bundled Silero VAD v4** + Vue 3 Console + `DisplayImage` push UI) on Synology, fnOS, UGREEN, Unraid, Raspberry Pi, Linux, or macOS. With `HM_GATEWAY_ALLOW_LAN=1`, it hosts multiple ESP32-S3 terminals, Android terminals, and 128 MB LX06 thin gateways concurrently while keeping every device's sessions, audio streams, and KWS thresholds strictly isolated.
 
 ```bash
 # On Linux NAS/servers, create ./data writable by container UID 1000:1001
@@ -401,6 +411,37 @@ Help me connect (or build from source) the Home Mate Android Universal Gateway (
 1. Verify `http://192.168.1.10:8930/api/v0/auth` is reachable, `HM_GATEWAY_ALLOW_LAN=1` is enabled on `:8932`, and UDP `:8933` is open for auto-discovery.
 2. Recommend the right APK variant (`full-arm64` for 64-bit phones, `universal` for 32-bit 86 wall panels / older devices, `slim` for lightweight control-only).
 3. If building locally from source, run `./tools/test_jvm.sh` and `./tools/build_apk.sh` (using a dedicated release keystore for public distribution, never debug credentials).
+```
+
+---
+
+### Track E: ESP32-S3 Smart Display & Voice Terminal (CHD 3.5" / CubeBox / Headless)
+
+Connect standalone **ESP-IDF 6.1** ESP32-S3 hardware natively to `hm-core v0.5.0+` over Northbound v2 via **[yes999zc/home-mate-gateway-esp32](https://github.com/yes999zc/home-mate-gateway-esp32)** (`v0.1.0`):
+
+1. **Choose Your Board Profile** (prebuilt firmware & `SHA256SUMS.txt` on **[Releases](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.0)**):
+   - **`chd-esp32s3-box-lcd35`** — 3.5" 480×320 Paper-and-Ink Desktop Terminal, hardware-referenced ES7210 AEC, **Full-Duplex S2S**, WakeNet9, 0°/180° auto-rotation, and `DisplayImage` screen-cast.
+   - **`xingzhi-cube-1.54tft`** — 1.54" 240×240 CubeBox companion display with `DisplayImage` and half-duplex voice.
+   - **`esp32s3-headless`** — Zero-LVGL headless ESP32-S3 voice node with Kconfig I2S pins & status LED.
+2. **Build or Flash**:
+   ```bash
+   git clone https://github.com/yes999zc/home-mate-gateway-esp32.git
+   cd home-mate-gateway-esp32
+   # Build CHD 3.5" landscape full-duplex terminal (requires ESP-IDF 6.1):
+   idf.py -B build-chd -DSDKCONFIG=build-chd/sdkconfig \
+     -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;boards/chd-esp32s3-box-lcd35.defaults" \
+     set-target esp32s3 build
+   # Flash application (preserving NVS @ 0x9000 and assets @ 0x800000):
+   esptool.py --chip esp32s3 -p /dev/cu.usbmodem* write_flash @build-chd/flash_args
+   ```
+3. **Connect**: Configure Wi-Fi via SoftAP on first boot; the terminal auto-discovers your `hm-core v0.5.0+` via UDP `:8933` and connects to `:8932`. Push PNG/JPEG previews directly from the Web Console's **DisplayImage** card or `POST /api/v0/devices/{id}/display/image`.
+
+#### Let an AI Coding Agent Flash & Pair an ESP32-S3 Terminal
+```text
+Help me flash and connect my ESP32-S3 board (CHD 3.5" LCD / Xingzhi Cube 1.54" / Headless) using https://github.com/yes999zc/home-mate-gateway-esp32 (`v0.1.0`) to my Home Mate Core `v0.5.0` at 192.168.1.10:
+1. Verify `http://192.168.1.10:8930/api/v0/status` reports `hm-core v0.5.0+` with `HM_GATEWAY_ALLOW_LAN=1` (`:8932` & UDP `:8933`).
+2. Download the matching board firmware bundle from `yes999zc/home-mate-gateway-esp32` Release `v0.1.0` (verify `SHA256SUMS.txt`) or build with ESP-IDF 6.1 using the board's `boards/*.defaults`.
+3. Flash over USB without erasing `nvs` (`0x9000`) or `assets` (`0x800000`), verify serial boot & reconnection to `192.168.1.10:8932`, confirm volume cap <= 65 on CHD 3.5", and test `DisplayImage` push from the Web Console.
 ```
 
 ---

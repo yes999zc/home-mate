@@ -618,6 +618,9 @@ compatible ⇔ max(两端 min_protocol) ≤ min(两端 protocol)
 - `MuteState.source` 取值：`"button"`（固件物理静音键）、`"hardware"`（虚拟终端物理键等价源）、`"device_boot"`（设备启动上报）、`"core_set"`（核心下发 `mute_set` 后设备回执）。
 - 持久化：tmp+rename 原子写；写盘失败**闩锁照常生效**（隐私优先）＋日志如实报错；坏文件启动默认未静音＝现状保留。上行闸门：静音时丢弃在途块，发送前复检（静音不晚于当前块边界）。
 - 管理 API：`PUT /api/v0/devices/{id}/mute`（请求 `{ "muted": bool }`；成功回执 `{ "applied": true, "stage": "device_confirmed", "task_id": "...", "device": "...", "muted": bool, "source": "..." }`；未收到回执回 `{ "applied": false, "stage": "unknown", ... }`，设备回执与请求不一致回 `{ "applied": false, "stage": "mismatch", ... }`；无 `remote_mute` 能力或设备离线返回 `409`；鉴权＋变更记录；`/mode.devices[]` 增加 `mute_source`，控制台设备卡显示来源徽标）。
+- 投屏预览管理 API（能力门控 `"display_image"`）：
+  - `POST /api/v0/devices/{id}/display-image`：支持 JSON（`{ "image_b64": string, "format"?: "png"|"jpeg", "duration_ms"?: 500..=60000 }`）或原始 `image/png` / `image/jpeg` 请求体（可附 `?duration_ms=`）；严格校验魔数、尺寸（`<= 480×320`）、Baseline JPEG（拒绝 Progressive `SOF2`）与体积（`24 B..=512 KiB`，HTTP Body 上限 `768 KiB`）；成功下发 `CoreFrame::DisplayImage`（`OutboundTier::Media`）并返回 `{ "ok": true, "task_id", "device", "format", "width", "height", "bytes", "duration_ms" }`；未知设备返回 `404`，无能力/离线/队满返回 `409`，必须通过 Bearer 鉴权（不在 `lan_gateway_exempt` 豁免列表）。
+  - `DELETE /api/v0/devices/{id}/display-image`：下发 `CoreFrame::DismissImage`（`OutboundTier::Control`）关闭设备当前投屏预览并返回 `{ "ok": true, "task_id", "device" }`。
 
 **打断能力声明（#14）**：descriptor 新增 `local_exit`、`interrupt_wake_word`、`interrupt_retreat_local_exit`——**本版打断只认唤醒词与退出词两条路**（半双工矩阵不变：half＋近端语音永不执行）。`retreat_words` 字段照发不闸（serde default，老固件无害）。播放中退出词的 `self_heard` 缺口＝**挂账另案**：核心兜底 `retreat_is_own_overlap` 要求 `Leased+Audio+overlap`，真实固件 Keyword 无 origin（Legacy）恒 false；且 fleet/cue 过滤不在 Keyword 路径、仲裁只管 Wake——另案需定义设备侧执行前证据与跨机作用域，做独立音频验证（D8 自播负样本）。
 

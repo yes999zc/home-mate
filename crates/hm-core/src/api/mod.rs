@@ -804,6 +804,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v0/devices/{id}/wifi", post(device_wifi))
         .route("/api/v0/devices/{id}/mute", put(device_mute))
         .route(
+            "/api/v0/devices/{id}/display-image",
+            post(device_display_image)
+                .delete(device_dismiss_image)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    DISPLAY_IMAGE_MAX_BODY_BYTES,
+                )),
+        )
+        .route(
             "/api/v0/devices/{id}/profile",
             get(device_profile_get).put(device_profile_put),
         )

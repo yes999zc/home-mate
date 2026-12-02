@@ -218,7 +218,9 @@ impl OutboundSender {
             | CoreFrame::WifiConfig { .. }
             | CoreFrame::ConfigStateGet { .. }
             | CoreFrame::ConfigValidate { .. }
-            | CoreFrame::ConfigApply { .. } => OutboundTier::Control,
+            | CoreFrame::ConfigApply { .. }
+            | CoreFrame::DismissImage { .. } => OutboundTier::Control,
+            CoreFrame::DisplayImage { .. } => OutboundTier::Media,
             CoreFrame::Play { channel, .. } | CoreFrame::PlayBegin { channel, .. }
                 if channel.as_deref() == Some("media") =>
             {
@@ -679,6 +681,87 @@ impl DeviceHub {
         )
     }
 
+    /// Push a validated PNG or Baseline JPEG (`SOF0`) screen-cast frame to a
+    /// device declaring `"display_image"`. Routed on `OutboundTier::Media`.
+    pub fn display_image(
+        &self,
+        device: &str,
+        format: String,
+        width: u32,
+        height: u32,
+        image_b64: String,
+        duration_ms: u32,
+    ) -> Result<String, String> {
+        if !self.device_supports(device, "display_image") {
+            return Err(format!("device '{device}' has no display_image capability"));
+        }
+        {
+            let st = self.lock_state();
+            if !st.devices.get(device).is_some_and(|d| d.online) {
+                return Err(format!("device '{device}' is offline"));
+            }
+        }
+        let task_id = id::next("IMG");
+        self.send_to_device(
+            device,
+            CoreFrame::DisplayImage {
+                device: device.to_string(),
+                task_id: task_id.clone(),
+                format: format.clone(),
+                width,
+                height,
+                image_b64,
+                duration_ms,
+            },
+        )?;
+        // Record only AFTER outbound enqueue succeeds so queue-full or disconnect
+        // failures never leave phantom `display_image` audit events.
+        self.lock_state().record(
+            "display_image",
+            json!({
+                "device": device,
+                "task_id": task_id,
+                "format": format,
+                "width": width,
+                "height": height,
+                "duration_ms": duration_ms,
+            }),
+        );
+        Ok(task_id)
+    }
+
+    /// Dismiss any active full-screen image preview on a device declaring
+    /// `"display_image"`. Routed on `OutboundTier::Control`.
+    pub fn dismiss_image(&self, device: &str) -> Result<String, String> {
+        if !self.device_supports(device, "display_image") {
+            return Err(format!("device '{device}' has no display_image capability"));
+        }
+        {
+            let st = self.lock_state();
+            if !st.devices.get(device).is_some_and(|d| d.online) {
+                return Err(format!("device '{device}' is offline"));
+            }
+        }
+        let task_id = id::next("IMG");
+        self.send_to_device(
+            device,
+            CoreFrame::DismissImage {
+                device: device.to_string(),
+                task_id: task_id.clone(),
+            },
+        )?;
+        // Record only AFTER outbound enqueue succeeds so queue-full or disconnect
+        // failures never leave phantom `dismiss_image` audit events.
+        self.lock_state().record(
+            "dismiss_image",
+            json!({
+                "device": device,
+                "task_id": task_id,
+            }),
+        );
+        Ok(task_id)
+    }
+
     /// Update the node-default media trim (dB, ≤0). Called on startup and on
     /// global/single-device PUT /mode so a saved value takes effect without restart.
     pub fn set_media_trim_db(&self, db: f64) {
@@ -866,6 +949,35 @@ impl DeviceHub {
             .get(device)
             .map(|d| d.descriptor.capabilities.iter().any(|c| c == cap))
             .unwrap_or(false)
+    }
+
+    /// Gateway software identifier owning this device (from `Hello.gateway`,
+    /// e.g. `"home-mate-gateway-esp32"`, `"home-mate-gateway-android"`).
+    pub fn device_gateway_name(&self, device: &str) -> Option<String> {
+        let st = self.lock_state();
+        let conn_id = st.device_to_conn.get(device)?;
+        st.connections.get(conn_id).map(|c| c.gateway.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_test_device_with_gateway(&self, device: &str, gateway: &str) {
+        let (tx, _rx) = outbound_channel();
+        let mut st = self.lock_state();
+        let conn_id = st.connections.len() as u64 + 1;
+        st.connections.insert(
+            conn_id,
+            ConnSlot {
+                gateway: gateway.to_string(),
+                gateway_version: Some("0.1.0".into()),
+                protocol_operating: 2,
+                peer_addr: None,
+                authenticated: true,
+                devices: [device.to_string()].into_iter().collect(),
+                outbound: tx,
+                retirement: None,
+            },
+        );
+        st.device_to_conn.insert(device.to_string(), conn_id);
     }
 
     /// v0.3: open a streamed play. Registers pending/active exactly like

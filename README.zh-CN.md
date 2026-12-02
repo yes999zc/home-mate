@@ -10,8 +10,8 @@
   <a href="https://mymate.homes"><img src="https://img.shields.io/badge/Website-mymate.homes-1f6b45?style=flat-square" alt="官方网站" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-2e7d4f?style=flat-square" alt="AGPL-3.0" /></a>
   <a href="LICENSE-PROTOCOL-APACHE-2.0"><img src="https://img.shields.io/badge/Protocol_v2_Spec-Apache--2.0-245a8d?style=flat-square" alt="Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/核心-纯_Rust_%2B_Vue_3-175536?style=flat-square" alt="纯 Rust + Vue 3" />
-  <img src="https://img.shields.io/badge/网关生态-Linux_(Dot2%2FLX06)_%7C_Android_(手机%2F86屏%2F带屏音箱)-364239?style=flat-square" alt="全形态网关支持" />
+  <img src="https://img.shields.io/badge/核心-纯_Rust_%2B_Vue_3_(v0.5.0)-175536?style=flat-square" alt="纯 Rust + Vue 3 v0.5.0" />
+  <img src="https://img.shields.io/badge/网关生态-Linux_(Dot2%2FLX06)_%7C_ESP32--S3_(3.5寸%2FCube%2F无屏)_%7C_Android_(桌宠%2F86屏%2F带屏音箱)-364239?style=flat-square" alt="全形态四仓网关生态" />
 </p>
 
 ---
@@ -22,16 +22,19 @@
 
 1. **边缘大脑（`hm-core`）：可 100% 跑在音箱本体，也可作为 NAS 全屋中枢**
    - 告别第一代 `rui` 必须依赖常开外部 Python 服务器的限制：在 **Echo Dot 2** 与 **256 MB 小米小爱 Pro（`LX06`）** 上，`hm-core`、Vue 3 控制台（`:8930`）、`hm-gateway` 与离线热词/VAD 引擎（`hm-kws`）**100% 运行在音箱本体**，插电即独立工作。
-   - 同一套 `hm-core` 也原生提供 **NAS / 服务器全量 Docker 镜像**（`linux/amd64` + `linux/arm64`，含内置 Silero VAD），统一接入 **128 MB 小内存版 LX06 瘦网关** 与 **全屋安卓终端（带屏音箱、86 墙面屏、平板与废旧手机）**。
+   - 同一套 `hm-core` 也原生提供 **NAS / 服务器全量 Docker 镜像**（`linux/amd64` + `linux/arm64`，含内置 Silero VAD），统一接入 **128 MB 小内存版 LX06 瘦网关**、**ESP32-S3 桌面带屏/无屏语音终端**与 **全屋安卓终端（带屏音箱、86 墙面屏、平板与废旧手机）**。
 2. **主脑 / 家庭 Agent 编排（Master Brain）**
    - 边缘音箱负责毫秒级唤醒、日常快答、音乐/故事/提醒与 Home Assistant 写后回读控家；
    - 复杂长任务、深度多工具检索、家庭汇报与全屋节点巡检（内置 `skills/home-mate-fleet`）通过 `brain.delegate / status / steer / cancel` **异步委派给家庭主脑 Agent**（兼容 Hermes / OpenAI-Compatible Agent 网关）后台执行，绝不阻塞日常语音对话，完成后自动回播到发起房间。
 3. **边缘脑 + 多 Gateway 彻底隔离（Northbound Protocol v2）**
-   - 单台 `hm-core` 可同时稳定承载多台异构网关接入：
+   - 单台 `hm-core` 可同时稳定承载多台异构网关接入（Echo Dot 2、LX06 256 MB / 128 MB、ESP32-S3 终端及多台 Android 设备）：
      - **每设备会话与音频完全隔离**：独立上下文、「退下」自动归档历史、统一一键清空当前与归档记录（`DELETE /api/v0/devices/{id}/conversation`）、独立播控与打断路由；
-     - **分硬件家族独立 KWS 灵敏度**：Dot2（`0.32 / 2.50`）、LX06（`0.20 / 2.50`）、Android（`0.22 / 3.00`）按硬件类型自动隔离，绝不互相覆盖污染，单设备手动调优优先；
+     - **分硬件家族独立 KWS 灵敏度**：Dot2（`0.32 / 2.50`）、LX06（`0.20 / 2.50`）、Android（`0.22 / 3.00`）按硬件类型自动隔离，并原生接纳 **ESP32-S3 WakeNet9** 唤醒词与 ASR 切片，绝不互相覆盖污染，单设备手动调优优先；
      - **更自然的低延迟交互**：一语直达 `wake_dur_ms` 精准切片、唤醒应答尾音桥接、本地退出词毫秒级打断；安全边界支持家庭 Bearer Token 与局域网私网免密豁免（`lan_gateway_exempt`）。
-     - **v0.4.1 重磅更新：按需全双工实时语音聊天模式（S2S）+ 频域 RES 连续上行 + 小脑桥接**：日常默认保持稳定半双工（`hm-core` + 本地 KWS + 家庭主脑），对音箱说 **“开启聊天模式” / “开启全双工”**（或在控制台 / Android 端点击切换）即可进入 **全双工端到端实时语音聊天**（支持火山豆包实时语音 3.0 `1.2.6.1` 与 OpenAI Realtime 协议兼容本地服务）；搭配 Linux Gateway `v0.1.1` 单通道频域 **STFT-ERB 残余回声抑制（RES）**，在 Echo Dot 2、小米 LX06 256 MB 与 Android 三端实机验收 **60–71 dB 总 ERLE、`-74 ~ -78.5 dBFS` 残余底噪、无停顿盲区连续直通播中打断 + 240 ms 上行低延迟队列**，通过唯一桥接工具 `dispatch_home_command` 无缝回连 Home Assistant 控家、音乐、提醒、天气与家庭主脑，并支持实时双工状态查询（`system.duplex_reading`）与「退下吧」毫秒级退场。
+     - **`v0.5.0` 大版本四仓生态重磅更新：新增 ESP32-S3 硬件网关（`v0.1.0`）、`DisplayImage` 投屏、播歌唤醒根因修复与 Android 小瑞像素桌宠**：
+       - **能力门控 `DisplayImage` / `DismissImage` 投屏 + Web 控制台推送卡片**：支持通过 `POST/DELETE /api/v0/devices/{id}/display/image` 或控制台界面向 ESP32-S3 桌面屏（3.5 寸 480×320 纸墨屏 / 1.54 寸 240×240 CubeBox）推送经过严格校验的 PNG / Baseline JPEG（`SOF0`）图片，内置防解压炸弹、尺寸校验与多设备隔离。
+       - **播歌期间唤醒与退场根因修复（Issue #13）**：搭配 Linux 网关 `v0.2.0`（半双工放歌期间启用双输出 STFT-ERB RES 残余回声抑制、LX06 高频辅音保护、静默参考看门狗与纯音乐场景即时本地退场）及 `hm-core v0.5.0` 媒体提示音重叠优化，显著提升播放音乐时的唤醒与打断响应率。
+       - **按需全双工实时语音聊天（S2S）+ 频域 RES 连续上行 + 小脑桥接**：日常默认稳定半双工，说 **“开启聊天模式” / “开启全双工”**（或控制台/App 切换）即进入全双工实时语音（火山豆包实时语音 3.0 `1.2.6.1` 或 OpenAI Realtime 兼容本地服务），在 Echo Dot 2、小米 LX06 256 MB、ESP32-S3 CHD 3.5 寸屏与 Android 四端实机验收（60–71 dB 总 ERLE、`-74 ~ -78.5 dBFS` 残余底噪、240 ms 上行低延迟队列），并通过 `dispatch_home_command` 无缝回连控家、音乐、提醒与家庭主脑。
 
 > [!IMPORTANT]
 > **硬件研究用途声明与自研定制音箱计划**
@@ -40,21 +43,22 @@
 
 ---
 
-## 正式公开：统一三仓开源生态矩阵（Linux 统一网关 + Android 通用端）
+## 正式公开：统一四仓开源生态矩阵（Core + Linux + 新增 ESP32-S3 + Android）
 
 <p align="center">
   <img src="docs/assets/architecture-v3-light.png" alt="Home Mate · 小瑞 边缘脑 + 多网关隔离 + 家庭主脑架构图" width="100%" />
 </p>
 
-我们现已正式整合、公开 **Home Mate 三仓完整生态**：
+我们现已全面升级并公开 **Home Mate 四仓完整生态**：
 
-| 仓库 | 定位与核心能力 | 开源协议 |
-| :--- | :--- | :--- |
-| **[yes999zc/home-mate](https://github.com/yes999zc/home-mate)** *（本仓）* | **边缘大脑与控制台**：`hm-core`（NAS 全量版 & 音箱 `--slim` 精简版）、家庭主脑 Agent 委派、多网关隔离、`hm-release` Ed25519 签名 OTA、Vue 3 控制台（`web/`）、Dot2 配网脚本（`tools/hm-provision.sh`）与北向 v2 协议契约 | `AGPL-3.0`（北向 v2 协议规范 `Apache-2.0`） |
-| **[yes999zc/home-mate-gateway-linux](https://github.com/yes999zc/home-mate-gateway-linux)** *（新公开统一 Linux 网关仓）* | **正式合并原 `dot2` 与 `lx06` 分拆仓**：一套特征门控 Rust 代码统一支持 **Echo Dot 2（`board-dot2`）**、**小米 LX06 256 MB**（音箱本体方案 A 双唤醒）与 **小米 LX06 128 MB**（有 NAS 瘦网关 / 无 NAS 本机纯 ASR 尝鲜双方案） | `AGPL-3.0` |
-| **[yes999zc/home-mate-gateway-android](https://github.com/yes999zc/home-mate-gateway-android)** *（新公开 Android 通用网关仓）* | **一个自适应零依赖 APK**（Android 5–16），适配**安卓带屏音箱、4 寸 86 墙面控制面板、平板、主力手机，甚至把家里吃灰的废旧安卓手机秒变全屋 AI 语音终端与多房间控制器**，内置离线唤醒与 GitHub Releases 自动更新 | `AGPL-3.0` |
+| 仓库 | 最新版本 | 定位与核心能力 | 开源协议 |
+| :--- | :--- | :--- | :--- |
+| **[yes999zc/home-mate](https://github.com/yes999zc/home-mate)** *（本仓）* | [`v0.5.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.5.0) | **边缘大脑与控制台**：`hm-core`（NAS 全量版 & 音箱 `--slim` 精简版）、`DisplayImage` 投屏接口与控制台推送卡片、ESP32 WakeNet9 唤醒词接入、家庭主脑 Agent 委派、多网关隔离、`hm-release` Ed25519 签名 OTA、Vue 3 控制台（`web/`）与北向 v2 协议契约 | `AGPL-3.0`（北向 v2 协议规范 `Apache-2.0`） |
+| **[yes999zc/home-mate-gateway-linux](https://github.com/yes999zc/home-mate-gateway-linux)** *（统一 Linux 网关仓）* | [`v0.2.0`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.2.0) | **统一 Linux 智能音箱网关**：一套特征门控 Rust 代码支持 **Echo Dot 2（`board-dot2`）** 与 **小米 LX06（`board-lx06`，256 MB 本机双唤醒 / 128 MB 瘦网关）**，内置 Issue #13 播歌唤醒/退场根因修复与 STFT-ERB RES 全双工 S2S | `AGPL-3.0` |
+| **[yes999zc/home-mate-gateway-esp32](https://github.com/yes999zc/home-mate-gateway-esp32)** *（新增 ESP32-S3 网关仓）* | [`v0.1.0`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.0) | **全新 ESP-IDF 6.1 一仓三板网关**：原生支持 **CHD 3.5 寸纸墨桌面终端**（全双工 S2S + ES7210 硬件参考 AEC + 0°/180° 自动旋转 + `DisplayImage` 投屏）、**Xingzhi Cube 1.54 寸伙伴屏**（240×240 + `DisplayImage`）与 **无屏通用 ESP32-S3**（零 LVGL），UDP `:8933` 自动发现直连 `hm-core v0.5.0+` | `AGPL-3.0`（北向 v2 编解码 `Apache-2.0`） |
+| **[yes999zc/home-mate-gateway-android](https://github.com/yes999zc/home-mate-gateway-android)** *（Android 通用网关仓）* | [`v2.4.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.4.0) | **一个自适应零依赖 APK**（Android 5–16），适配带屏音箱、4 寸 86 墙面屏、平板与废旧手机，支持离线唤醒、全双工 S2S 回声门控、GitHub Releases 自动更新与**全新小瑞像素桌宠**（星云球 ↔ 像素小瑞、息屏待机与边缘悬浮探头） | `AGPL-3.0` |
 
-> **旧仓迁移提示**：原独立维护的 `home-mate-gateway-dot2` 与 `home-mate-gateway-lx06` 现已合并至统一的 **[yes999zc/home-mate-gateway-linux](https://github.com/yes999zc/home-mate-gateway-linux)**，后续所有新特性与修复均在统一仓发布。
+> **旧仓迁移提示**：原独立维护的 `home-mate-gateway-dot2` 与 `home-mate-gateway-lx06` 现已合并至统一的 **[yes999zc/home-mate-gateway-linux](https://github.com/yes999zc/home-mate-gateway-linux)**，后续所有 Linux 音箱新特性与修复均在统一仓发布。
 
 ### 从零到开口对话：设备选型与部署思维导图（新手从这里看！）
 
@@ -66,33 +70,39 @@ flowchart TD
 
     Root --> Dot2["① Amazon Echo Dot 2 (RS03QR / AEOBC)<br/>100% 音箱本机独立运行 · 无需 NAS"]
     Root --> LX06["② 小米小爱音箱 Pro (LX06)<br/>零变砖方案 A · 按内存自动分流"]
-    Root --> Android["③ Android 全系（带屏音箱 / 86 墙面屏 / 平板 / 废旧手机 / 斐讯 R1）<br/>零硬件刷机 · 3 分钟上手"]
+    Root --> ESP32["③ ESP32-S3 终端（CHD 3.5 寸纸墨屏 / CubeBox 1.54 寸 / 无屏）<br/>全新 v0.1.0 · USB 烧录 · 原生 WakeNet9 与 DisplayImage 投屏"]
+    Root --> Android["④ Android 全系（带屏音箱 / 86 墙面屏 / 平板 / 废旧手机 / 斐讯 R1）<br/>零硬件刷机 · 3 分钟上手 · 小瑞像素桌宠"]
 
     Dot2 --> D0["前提 1：用 yes999zc/firebreak 解锁 Bootrom 并备份原厂 p10"]
     D0 --> D1["前提 2：从上游 wilbowes/EchoMuse (emos/) 刷入 emOS 底座 + 串口 em-wifi 联网"]
-    D1 --> D2["构建：编译 core/gateway/自签 hm-release → 打出 release.tar 与 bootstrap 种子包"]
+    D1 --> D2["构建：编译 core v0.5.0 / gateway v0.2.0 / 自签 hm-release → 打出 release.tar 与种子包"]
     D2 --> D3["部署：./tools/hm-provision.sh (--dry-run → 正式激活) → :8930 配对<br/>👉 走轨道 B &amp; Dot 2 端到端 AI 提示词"]
 
     LX06 --> L0["前提：open-xiaoai 开 Root SSH → 查 MemTotal"]
     L0 -->|"≥ 180,000 kB (256 MB · 已实机验收)"| L256["本机满血双唤醒（无需 NAS）<br/>👉 轨道 A1 &amp; LX06 AI 提示词"]
     L0 -->|"< 180,000 kB (128 MB · 实验性)"| L128{"实验性支持：家里有常开 NAS 吗？"}
-    L128 -->|"有（实验性 --thin）"| LThin["轨道 C 全量 Docker Core + v0.1.1 --thin（实验性）<br/>👉 轨道 A2 &amp; LX06 AI 提示词"]
-    L128 -->|"无（不推荐日常使用）"| LAsr["v0.1.1 --standalone-asr（内存极紧·仅作实验参考）<br/>👉 轨道 A3（更推荐 256 MB 或安卓终端）"]
+    L128 -->|"有（实验性 --thin）"| LThin["轨道 C 全量 Docker Core + v0.2.0 --thin（实验性）<br/>👉 轨道 A2 &amp; LX06 AI 提示词"]
+    L128 -->|"无（不推荐日常使用）"| LAsr["v0.2.0 --standalone-asr（内存极紧·仅作实验参考）<br/>👉 轨道 A3（更推荐 ESP32-S3 / 256 MB / 安卓终端）"]
 
-    Android --> A1["前提：轨道 C 在 NAS/电脑跑全量 Docker Core（或连已有音箱 Core 做管理）"]
-    A1 --> A2["安装 v2.4.0 签名 APK（64位手机 full-arm64 / 32位86屏·R1 universal / 遥控 slim）"]
-    A2 --> A3["UDP :8933 一键发现配对 → 立即开口<br/>👉 轨道 C (Docker) + 轨道 D (Android)"]
+    ESP32 --> E1["前提：轨道 C 在 NAS/电脑跑全量 Docker Core v0.5.0（或连已有音箱 Core）"]
+    E1 --> E2["USB 烧录 v0.1.0 固件（CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏）"]
+    E2 --> E3["SoftAP 配网 → UDP :8933 自动发现直连 → 语音交互 + DisplayImage 投屏<br/>👉 轨道 C (Docker) + 轨道 E (ESP32-S3)"]
+
+    Android --> A1["前提：轨道 C 在 NAS/电脑跑全量 Docker Core v0.5.0（或连已有音箱 Core 做管理）"]
+    A1 --> A2["安装签名 APK（v2.4.0+：64位手机 full-arm64 / 32位86屏·R1 universal / 遥控 slim）"]
+    A2 --> A3["UDP :8933 一键发现配对 → 语音对话 &amp; 小瑞桌宠<br/>👉 轨道 C (Docker) + 轨道 D (Android)"]
 ```
 
 ### 我该选择哪种部署组合？（速查表）
 
 | 你手头的设备 | 前置条件 | 推荐架构组合 | 是否需要常开 NAS / 服务器？ | 直达教程 |
 | :--- | :--- | :--- | :--- | :--- |
-| **亚马逊 Echo Dot 2 (`RS03QR` / `AEOBC`)** | `firebreak` 解锁（备 `p10`）+ 上游 **EchoMuse `emOS`** + `em-wifi` | 音箱本体全量 `hm-core` + `hm-gateway` + `hm-kws`（7 麦 + 160ms AEC + 12 颗灯环） | **不需要**（100% 音箱本体运行） | [轨道 B (Dot 2)](#轨道-b亚马逊-echo-dot-2-rs03qr--aeobc--从原厂到开口对话完整指南) |
-| **小米小爱 Pro (`LX06`, 256 MB · 已实机验收)** | `open-xiaoai` 开 Root SSH，`MemTotal ≥ 180,000 kB` | 音箱本体 `hm-core --slim` + `hm-gateway` + `hm-kws`（免刷机双系统） | **不需要**（100% 音箱本体运行） | [轨道 A (LX06)](#轨道-a小米小爱音箱-pro-lx06--256-mb--128-mb-自适应免刷机部署) |
-| **小米小爱 Pro (`LX06`, 128 MB · 实验性有 NAS)** | `open-xiaoai` 开 Root SSH + 局域网 NAS 全量 Docker Core | 实验性 **瘦网关**（`--thin`）→ **NAS 全量 Docker `hm-core`** *(维护者暂未在 128 MB 真机验收，请降低预期)* | **需要** | [轨道 A](#轨道-a小米小爱音箱-pro-lx06--256-mb--128-mb-自适应免刷机部署) + [轨道 C](#轨道-cnas--服务器全量-docker-部署128-mb-lx06-与全屋安卓终端中枢) |
+| **亚马逊 Echo Dot 2 (`RS03QR` / `AEOBC`)** | `firebreak` 解锁（备 `p10`）+ 上游 **EchoMuse `emOS`** + `em-wifi` | 音箱本体全量 `hm-core v0.5.0` + `hm-gateway v0.2.0` + `hm-kws`（7 麦 + 160ms AEC + 12 颗灯环） | **不需要**（100% 音箱本体运行） | [轨道 B (Dot 2)](#轨道-b亚马逊-echo-dot-2-rs03qr--aeobc--从原厂到开口对话完整指南) |
+| **小米小爱 Pro (`LX06`, 256 MB · 已实机验收)** | `open-xiaoai` 开 Root SSH，`MemTotal ≥ 180,000 kB` | 音箱本体 `hm-core v0.5.0 --slim` + `hm-gateway v0.2.0` + `hm-kws`（免刷机双系统 + 播歌唤醒修复） | **不需要**（100% 音箱本体运行） | [轨道 A (LX06)](#轨道-a小米小爱音箱-pro-lx06--256-mb--128-mb-自适应免刷机部署) |
+| **小米小爱 Pro (`LX06`, 128 MB · 实验性有 NAS)** | `open-xiaoai` 开 Root SSH + 局域网 NAS 全量 Docker Core | 实验性 **瘦网关**（`v0.2.0 --thin`）→ **NAS 全量 Docker `hm-core`** *(维护者暂未在 128 MB 真机验收，请降低预期)* | **需要** | [轨道 A](#轨道-a小米小爱音箱-pro-lx06--256-mb--128-mb-自适应免刷机部署) + [轨道 C](#轨道-cnas--服务器全量-docker-部署esp32-s3128-mb-lx06-与全屋安卓终端中枢) |
 | **小米小爱 Pro (`LX06`, 128 MB · 无 NAS 不推荐)** | `open-xiaoai` 开 Root SSH，`/data ≥ 5.5 MiB` | 实验性 **纯 ASR 模式**（`--standalone-asr`）：开机仅剩 ~51 MiB 内存，极易高负载卡顿与唤醒困难 | **不需要** *(不推荐日常折腾)* | [轨道 A (LX06)](#轨道-a小米小爱音箱-pro-lx06--256-mb--128-mb-自适应免刷机部署) |
-| **安卓带屏音箱 / 86 屏 / 平板 / 废旧手机 / 斐讯 R1** | Android 5–16（零硬件刷机！） | **NAS / 电脑全量 Docker `hm-core`** + **Android 通用 APK**（`v2.4.0`） | **需要** *(或仅管理模式连音箱 Core)* | [轨道 C](#轨道-cnas--服务器全量-docker-部署128-mb-lx06-与全屋安卓终端中枢) + [轨道 D](#轨道-dandroid-通用终端带屏音箱--86-墙面屏--平板--废旧安卓手机) |
+| **ESP32-S3（CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏）** | USB-C 数据线 + ESP-IDF 6.1 *（或直接下载 `v0.1.0` 预编译固件）* | **NAS 全量 Docker `hm-core v0.5.0`** + **ESP32-S3 网关 `v0.1.0`**（CHD 3.5 寸支持全双工 S2S 与 `DisplayImage` 投屏） | **需要** *（或连已有音箱 Core）* | [轨道 C](#轨道-cnas--服务器全量-docker-部署esp32-s3128-mb-lx06-与全屋安卓终端中枢) + [轨道 E](#轨道-eesp32-s3-桌面智能屏与语音终端chd-35-寸--cubebox--无屏) |
+| **安卓带屏音箱 / 86 屏 / 平板 / 废旧手机 / 斐讯 R1** | Android 5–16（零硬件刷机！） | **NAS / 电脑全量 Docker `hm-core v0.5.0`** + **Android 通用 APK**（`v2.4.0` + 小瑞像素桌宠） | **需要** *(或仅管理模式连音箱 Core)* | [轨道 C](#轨道-cnas--服务器全量-docker-部署esp32-s3128-mb-lx06-与全屋安卓终端中枢) + [轨道 D](#轨道-dandroid-通用终端带屏音箱--86-墙面屏--平板--废旧安卓手机) |
 
 > [!WARNING]
 > **关于 128 MB 批次小米 LX06（`MemTotal < 180,000 kB`）的如实说明（请降低预期）**：
@@ -189,16 +199,16 @@ flowchart TD
 
 ---
 
-## 分设备上手向导 & AI 编程助手部署话术（四大轨道）
+## 分设备上手向导 & AI 编程助手部署话术（五大轨道）
 
 ### 轨道 A：小米小爱音箱 Pro (`LX06`) — 256 MB / 128 MB 自适应免刷机部署
 
 #### 前置条件
 1. **确认型号与内存批次**：黑色圆柱款**小米小爱音箱 Pro（底部铭牌 `LX06`，A113X `aarch64`）**，部署前务必通过 SSH 执行 `grep ^MemTotal /proc/meminfo` 区分 **256 MB（`>= 180,000 kB`）** 与 **128 MB（`< 180,000 kB`）**。
 2. **自行开启 Root SSH**：参考社区项目 [idootop/open-xiaoai](https://github.com/idootop/open-xiaoai) 开启 22 端口 SSH 登录。
-3. **如为 128 MB 批次**：有 NAS/电脑优先按下方 **轨道 C** 部署**全量 Docker `hm-core`** 配合 `--thin` 瘦网关；如**无 NAS**，可直接选用 `--standalone-asr` 单机纯 ASR 尝鲜模式（`v0.0.54+` Release 已提供免编译预编译包）。
+3. **如为 128 MB 批次**：有 NAS/电脑优先按下方 **轨道 C** 部署**全量 Docker `hm-core`** 配合 `--thin` 瘦网关；如**无 NAS**，可直接选用 `--standalone-asr` 单机纯 ASR 尝鲜模式（`v0.2.0` Release 已提供免编译预编译包）。
 
-#### 手工命令（`v0.0.54+` 支持免 Rust 编译直接下载成品包）
+#### 手工命令（`v0.2.0` 支持免 Rust 编译直接下载成品包，含 Issue #13 播歌唤醒修复）
 ```bash
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git
 cd home-mate-gateway-linux
@@ -210,13 +220,13 @@ python3 -m http.server 18089 --directory build/lx06 &
 
 # 情况 A2：128 MB 小内存批次 + 有 NAS（推荐，免编译下载瘦网关包直连 NAS 全量 Docker Core）
 mkdir -p build/lx06 && for f in hm-lx06-thin.tar.xz hm-lx06-thin.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.1/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.2.0/$f" -o "build/lx06/$f"
 done && chmod +x build/lx06/init.sh build/lx06/unxz
 ./deploy/lx06/install-lx06.sh --thin --device-ip 192.168.1.50 --core-addr 192.168.1.10:8932 --device-id lx06-living --core-token "<TOKEN>"
 
 # 情况 A3：128 MB 小内存批次 + 无 NAS（单机纯 ASR 尝鲜，免编译下载主包，不跑本地 KWS）
 mkdir -p build/lx06 && for f in hm-bundle.tar.xz hm-bundle.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.1/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.2.0/$f" -o "build/lx06/$f"
 done && chmod +x build/lx06/init.sh build/lx06/unxz
 ./deploy/lx06/install-lx06.sh --standalone-asr --device-ip 192.168.1.50 --device-id lx06-standalone
 ```
@@ -298,7 +308,7 @@ curl -fL https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sile
   -o "$REL/components/model/silero_vad.onnx"
 ./target/debug/hm-release pack --dir "$REL" --out "build/release/home-mate-release-$VER" \
   --serial 1 --version "$VER" --key ~/.home-mate/signing/release-signing-key.hex \
-  --model AEOBC --profile dot2d-emos --firmware-min 0.0.44 --firmware-max 0.0.99
+  --model AEOBC --profile dot2d-emos --firmware-min 0.0.44 --firmware-max 0.9.99
 
 # 4. 生成单机 bootstrap 种子包（需准备好 ~/.home-mate/kws-build/bundle 下的 Sherpa-ONNX KWS 侧车；
 #    家里第一台全新 Dot 2 尚未配 TTS 时，附加 --allow-empty-wake-acks）：
@@ -353,9 +363,9 @@ python3 tools/build_bootstrap.py \
 
 ---
 
-### 轨道 C：NAS / 服务器全量 Docker 部署（128 MB LX06 与全屋安卓终端中枢）
+### 轨道 C：NAS / 服务器全量 Docker 部署（ESP32-S3、128 MB LX06 与全屋安卓终端中枢）
 
-支持群晖、飞牛 fnOS、绿联、Unraid、树莓派与 Linux/macOS 服务器（`linux/amd64` + `linux/arm64` 多架构镜像），**镜像已开箱内置 Silero VAD v4 神经端点检测**，务必部署标准全量版（切勿在 NAS 使用 LX06 专用 `--slim`）：
+支持群晖、飞牛 fnOS、绿联、Unraid、树莓派与 Linux/macOS 服务器（`linux/amd64` + `linux/arm64` 多架构镜像），**`v0.5.0` 镜像开箱内置 Silero VAD v4 神经端点检测与 `DisplayImage` 控制台推送卡片**，务必部署标准全量版（切勿在 NAS 使用 LX06 专用 `--slim`）：
 
 ```bash
 # Linux NAS / 服务器请先赋予 ./data 容器 UID 1000:1001 权限，并使用 --network host
@@ -399,6 +409,37 @@ docker run -d \
 1. 检查 `http://192.168.1.10:8930/api/v0/auth`、确认 Core 已开启 `HM_GATEWAY_ALLOW_LAN=1` 监听 `:8932` 且开放 UDP `:8933` 发现广播。
 2. 按我的设备形态推荐对应 APK（64 位手机选 `full-arm64`，32 位 86 墙面屏/老平板选 `universal`，仅遥控选 `slim`）。
 3. 若需要从源码本地编译，请执行 `./tools/test_jvm.sh` 与 `./tools/build_apk.sh`（对外发布时请务必配置独立正式签名 Keystore 环境变量，不要使用调试口令证书）。
+```
+
+---
+
+### 轨道 E：ESP32-S3 桌面智能屏与语音终端（CHD 3.5 寸 / CubeBox / 无屏）
+
+通过全新开源仓库 **[yes999zc/home-mate-gateway-esp32](https://github.com/yes999zc/home-mate-gateway-esp32)**（`v0.1.0`，纯 **ESP-IDF 6.1**），让 ESP32-S3 桌面终端经 Northbound v2 原生接入 `hm-core v0.5.0+`：
+
+1. **按板型选择固件**（预编译包与 `SHA256SUMS.txt` 见 **[Releases](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.0)**）：
+   - **`chd-esp32s3-box-lcd35`**：3.5 寸 480×320 纸墨风格桌面终端，ES7210 硬件参考 AEC、**全双工 S2S 实时语音**、WakeNet9 离线唤醒、0°/180° 自动旋转与 `DisplayImage` 投屏。
+   - **`xingzhi-cube-1.54tft`**：1.54 寸 240×240 CubeBox 桌面伙伴屏，支持半双工语音与 `DisplayImage` 投屏。
+   - **`esp32s3-headless`**：无屏通用 ESP32-S3 节点（编译期零 LVGL），Kconfig 可配 I2S 引脚与状态灯。
+2. **编译或烧录**：
+   ```bash
+   git clone https://github.com/yes999zc/home-mate-gateway-esp32.git
+   cd home-mate-gateway-esp32
+   # 编译 CHD 3.5 寸横屏全双工终端（需 ESP-IDF 6.1）：
+   idf.py -B build-chd -DSDKCONFIG=build-chd/sdkconfig \
+     -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;boards/chd-esp32s3-box-lcd35.defaults" \
+     set-target esp32s3 build
+   # 仅烧录应用与引导（保留 0x9000 NVS 配网与 0x800000 资源分区）：
+   esptool.py --chip esp32s3 -p /dev/cu.usbmodem* write_flash @build-chd/flash_args
+   ```
+3. **配网与投屏**：首次启动通过 SoftAP 配网，开机即通过 UDP `:8933` 自动发现局域网 `hm-core v0.5.0+` 并直连 `:8932`；可在 Web 控制台 **DisplayImage** 卡片或调用 `POST /api/v0/devices/{id}/display/image` 直接向屏幕推送 PNG / Baseline JPEG 预览图。
+
+#### 让 AI 编程助手协助烧录与接入 ESP32-S3 终端
+```text
+请帮我将我的 ESP32-S3 设备（CHD 3.5 寸屏 / Xingzhi Cube 1.54 寸 / 无屏板）刷入 https://github.com/yes999zc/home-mate-gateway-esp32（`v0.1.0`）并接入局域网 192.168.1.10 的 Home Mate Core `v0.5.0`：
+1. 检查 `http://192.168.1.10:8930/api/v0/status` 确认运行 `hm-core v0.5.0+` 且开启 `HM_GATEWAY_ALLOW_LAN=1`（`:8932` 与 UDP `:8933`）。
+2. 从 `yes999zc/home-mate-gateway-esp32` Release `v0.1.0` 下载对应板型的预编译固件（校验 `SHA256SUMS.txt`）或使用 ESP-IDF 6.1 按 `boards/*.defaults` 本地编译。
+3. 通过 USB 烧录（切勿擦除 `0x9000` NVS 分区与 `0x800000` 资源分区），核验串口开机并连入 `192.168.1.10:8932`、CHD 3.5 寸音量上限 ≤ 65，并测试 Web 控制台 `DisplayImage` 投屏。
 ```
 
 ---

@@ -43,6 +43,35 @@ export const setDeviceMute = (id: string, muted: boolean, opts?: RequestOptions)
     opts,
   )
 
+export interface DisplayImageResult {
+  ok: boolean
+  task_id: string
+  device: string
+  format: string
+  width: number
+  height: number
+  bytes: number
+  duration_ms: number
+}
+
+export const displayDeviceImage = (
+  id: string,
+  body: { image_b64: string; format?: 'png' | 'jpeg'; duration_ms?: number },
+  opts?: RequestOptions,
+) =>
+  request<DisplayImageResult>(
+    `/api/v0/devices/${encodeURIComponent(id)}/display-image`,
+    { method: 'POST', body: JSON.stringify(body) },
+    opts,
+  )
+
+export const dismissDeviceImage = (id: string, opts?: RequestOptions) =>
+  request<{ ok: boolean; task_id: string; device: string }>(
+    `/api/v0/devices/${encodeURIComponent(id)}/display-image`,
+    { method: 'DELETE' },
+    opts,
+  )
+
 export interface DeviceMeta {
   name: string
   room: string

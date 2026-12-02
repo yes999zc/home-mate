@@ -943,6 +943,26 @@ pub enum CoreFrame {
         capability_fingerprint: Option<String>,
         values: serde_json::Value,
     },
+    /// Screen-cast an inline PNG or Baseline JPEG (`SOF0`) image (`<= 480x320`,
+    /// `<= 512 KiB` decoded) to a display-capable device that declares the
+    /// `"display_image"` capability. Routed on `OutboundTier::Media` so voice
+    /// and control frames are never blocked behind image transfer.
+    DisplayImage {
+        device: String,
+        task_id: String,
+        /// `"png"` or `"jpeg"` (baseline `SOF0` only).
+        format: String,
+        width: u32,
+        height: u32,
+        image_b64: String,
+        duration_ms: u32,
+    },
+    /// Explicitly dismiss any active full-screen image preview on a device
+    /// declaring `"display_image"`. Routed on `OutboundTier::Control`.
+    DismissImage {
+        device: String,
+        task_id: String,
+    },
 }
 
 /// One peaking band of the output tone (mirrors the gateway's `EqBand`).

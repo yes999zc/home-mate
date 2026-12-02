@@ -443,6 +443,31 @@ impl VoicePipeline {
                 }
             }
         }
+        // Include the fixed-WakeNet9 wake keyword admitted from a connected
+        // `home-mate-gateway-esp32` device (when no per-device `wake_words`
+        // override is active and the phrase is not explicitly disabled), so
+        // ASR bare-wake slicing, wake-prefix stripping, `kws_wake_rejected_by_asr`
+        // confirmation, and music-playback wake gating match `reflex_intent_for`.
+        if self.hub.device_gateway_name(device).as_deref() == Some("home-mate-gateway-esp32") {
+            let admitted = crate::lock_or_recover(&self.esp32_wake_keywords, "voice.esp32_wake")
+                .get(device)
+                .cloned();
+            if let Some(kw) = admitted {
+                let t = kw.trim();
+                let explicitly_disabled = cfg
+                    .words
+                    .iter()
+                    .any(|w| !w.enabled && crate::config::reflex_label_matches(&w.text, t));
+                if !t.is_empty()
+                    && !explicitly_disabled
+                    && !words
+                        .iter()
+                        .any(|w| crate::config::reflex_label_matches(w, t))
+                {
+                    words.push(t.to_string());
+                }
+            }
+        }
         words
     }
 
@@ -678,22 +703,42 @@ impl VoicePipeline {
         use crate::gateway::InputOrigin;
         if matches!(&p.origin, InputOrigin::Legacy) {
             let now = crate::id::now_ms();
+            let kw_norm = normalize_utterance(keyword);
+            let matches_kw =
+                |t: &str| !kw_norm.is_empty() && normalize_utterance(t).contains(&kw_norm);
             // Serial 92: on Legacy gateway links, when the device's echo guard
             // flags `self_heard=true` while any voice output, live program, or
             // recent (<= 5 s) cue is active, suppress the retreat word outright
             // instead of requiring the spoken text to literally contain it (KWS
             // can hallucinate "退下吧" from unrelated TTS echo).
+            //
+            // Refinement (Issue #13): during media-only playback (`channel == "media"`
+            // live and `channel == "voice"` finished), the short start cue
+            // ("正在播放...") has already ended. Shrink the non-matching cue tail
+            // to 1.5 s so a user saying "退下/停止播放" 1.5–5 s into a song is not
+            // suppressed by the finished announcement cue.
             return crate::lock_or_recover(&self.states, "voice.states")
                 .get(device)
                 .is_some_and(|st| {
-                    st.outputs
+                    let live_voice = st
+                        .outputs
                         .values()
-                        .any(|r| r.channel == "voice" && stage_is_live(&r.stage))
-                        || st.live_program.is_some()
-                        || st
-                            .last_cue
-                            .as_ref()
-                            .is_some_and(|(_, at)| now.saturating_sub(*at) <= 5_000)
+                        .any(|r| r.channel == "voice" && stage_is_live(&r.stage));
+                    if live_voice || st.live_program.is_some() {
+                        return true;
+                    }
+                    let live_media = st
+                        .outputs
+                        .values()
+                        .any(|r| r.channel == "media" && stage_is_live(&r.stage));
+                    st.last_cue.as_ref().is_some_and(|(cue_text, at)| {
+                        let age_ms = now.saturating_sub(*at);
+                        if live_media {
+                            age_ms <= 1_500 || (age_ms <= 5_000 && matches_kw(cue_text))
+                        } else {
+                            age_ms <= 5_000
+                        }
+                    })
                 });
         }
         let kw_norm = normalize_utterance(keyword);
@@ -926,6 +971,13 @@ impl VoicePipeline {
             );
             return;
         };
+        if intent == interaction::KeywordIntent::Wake
+            && !keyword.trim().is_empty()
+            && self.hub.device_gateway_name(device).as_deref() == Some("home-mate-gateway-esp32")
+        {
+            crate::lock_or_recover(&self.esp32_wake_keywords, "voice.esp32_wake")
+                .insert(device.to_string(), keyword.trim().to_string());
+        }
         // R1g: the device's echo guard is a HINT. On a half-duplex link the
         // wake word is the only interruption path, and the guard cannot tell
         // "a person said it over loud playback" from "our own answer said it"
@@ -1724,10 +1776,36 @@ impl VoicePipeline {
         if wake_ov.is_some() {
             return None;
         }
-        self.effective_wake_words_for(device)
+        if self
+            .effective_wake_words_for(device)
             .iter()
             .any(|w| crate::config::reflex_label_matches(w, keyword))
-            .then_some(interaction::KeywordIntent::Wake)
+        {
+            return Some(interaction::KeywordIntent::Wake);
+        }
+        // Fixed-WakeNet9 gateways (e.g. `home-mate-gateway-esp32` flashed with
+        // WakeNet9 "你好小智") cannot receive runtime `KwsDeploy` vocabularies.
+        // When no per-device `wake_words` override is configured and the phrase
+        // was not explicitly disabled in the reflex table, admit its declared
+        // wake keyword as `Wake` out of the box so fresh `hm-core` ("你好小瑞"
+        // default) grants full `Keyword` handling (`wake_ack`, bare-wake
+        // slicing, multi-room arbitration).
+        let kw_trimmed = keyword.trim();
+        let explicitly_disabled = cfg
+            .words
+            .iter()
+            .any(|w| !w.enabled && crate::config::reflex_label_matches(&w.text, kw_trimmed));
+        if !kw_trimmed.is_empty()
+            && !explicitly_disabled
+            && self
+                .hub
+                .device_gateway_name(device)
+                .as_deref()
+                .is_some_and(|gw| gw == "home-mate-gateway-esp32")
+        {
+            return Some(interaction::KeywordIntent::Wake);
+        }
+        None
     }
 
     /// Per-word hit/ignore counters (RJ: every word is judged on its own).

@@ -1391,6 +1391,126 @@ fn retreat_overlap_ignores_a_stale_last_cue() {
     assert!(!p.retreat_is_own_overlap(dev, "停止播放", &retreat_provenance()));
 }
 
+/// Issue #13: during media-only playback (`channel == "media"` live and `channel == "voice"`
+/// finished), a finished `"正在播放..."` cue only overlaps within a short 1.5 s acoustic tail.
+/// Past 1.5 s, a user saying `"退下"` / `"停止播放"` is NOT suppressed, while active voice TTS
+/// (`channel == "voice"` live) preserves Serial 92's unrelated-TTS hallucination guard.
+#[test]
+fn retreat_overlap_shrinks_media_start_cue_tail_without_weakening_voice_guard() {
+    let p = pipeline();
+    let dev = "dot2-d";
+    let now = id::now_ms();
+    {
+        let mut states = p.states.lock().unwrap();
+        let st = states.entry(dev.into()).or_default();
+        st.outputs.insert(
+            "media-1".into(),
+            OutputRecord {
+                answer_text: String::new(),
+                request: None,
+                task_id: None,
+                channel: "media".into(),
+                kind: "media".into(),
+                content_ref: "music:1".into(),
+                stage: "streaming".into(),
+                started_ms: now - 2_500,
+                stage_ms: now - 2_500,
+                end_sent_ms: None,
+                expected_ms: 0,
+                synth_ms: 0,
+            },
+        );
+        // 2.5 s after "正在播放..." cue with only media live -> NOT own overlap.
+        st.last_cue = Some(("正在播放晴天".into(), now - 2_500));
+    }
+    assert!(!p.retreat_is_own_overlap(dev, "退下", &retreat_provenance()));
+    assert!(!p.retreat_is_own_overlap(dev, "停止播放", &retreat_provenance()));
+
+    // Within 1.5 s acoustic cue tail -> still guarded as own overlap.
+    {
+        let mut states = p.states.lock().unwrap();
+        states.get_mut(dev).unwrap().last_cue = Some(("正在播放晴天".into(), now - 900));
+    }
+    assert!(p.retreat_is_own_overlap(dev, "退下", &retreat_provenance()));
+
+    // If the cue itself contained the retreat phrase within 5 s -> still guarded.
+    {
+        let mut states = p.states.lock().unwrap();
+        states.get_mut(dev).unwrap().last_cue = Some(("可以说停止播放来结束".into(), now - 3_000));
+    }
+    assert!(p.retreat_is_own_overlap(dev, "停止播放", &retreat_provenance()));
+    assert!(!p.retreat_is_own_overlap(dev, "退下", &retreat_provenance()));
+}
+
+/// Regression: fixed-WakeNet9 keywords admitted from `home-mate-gateway-esp32`
+/// must propagate into `effective_wake_words_for(device)` so subsequent ASR
+/// transcripts (bare `"你好小智"` and `"你好小智今天天气怎么样"`) are sliced
+/// properly instead of rejected as `kws_wake_rejected_by_asr`, while never
+/// polluting non-ESP32 gateways, disabled keywords, or explicit overrides.
+#[tokio::test]
+async fn esp32_admitted_wake_keyword_propagates_to_asr_bare_wake_and_prefix_stripping() {
+    let p = pipeline();
+    let esp = "esp32s3-box1";
+    let linux = "dot2-linux1";
+    ensure_device(&p, esp);
+    ensure_device(&p, linux);
+    p.hub
+        .register_test_device_with_gateway(esp, "home-mate-gateway-esp32");
+    p.hub
+        .register_test_device_with_gateway(linux, "home-mate-gateway-linux");
+
+    // Non-ESP32 gateway must NOT admit unknown wake keywords.
+    assert_eq!(p.reflex_intent_for(linux, "你好小智"), None);
+    // ESP32 gateway admits its fixed WakeNet9 keyword out of the box.
+    assert_eq!(
+        p.reflex_intent_for(esp, "你好小智"),
+        Some(interaction::KeywordIntent::Wake)
+    );
+    // Pure read via `exit_text_for` must NOT pollute `esp32_wake_keywords`.
+    assert!(!p.exit_text_for(esp, "今天天气怎么样"));
+    assert!(
+        !p.effective_wake_words_for(esp)
+            .iter()
+            .any(|w| w == "今天天气怎么样"),
+        "exit_text_for must not pollute esp32_wake_keywords"
+    );
+
+    // Real Keyword frame arrival records the admitted ESP32 wake keyword.
+    p.on_keyword(
+        esp,
+        "你好小智",
+        id::now_ms(),
+        Some(1_000),
+        false,
+        retreat_provenance(),
+    );
+    let wakes = p.effective_wake_words_for(esp);
+    assert!(
+        wakes.iter().any(|w| w == "你好小智"),
+        "admitted ESP32 keyword must appear in effective_wake_words_for: {wakes:?}"
+    );
+    assert_eq!(
+        VoicePipeline::in_window_command("你好小智", &wakes),
+        InWindow::Bare
+    );
+    assert_eq!(
+        VoicePipeline::in_window_command("你好小智，今天天气怎么样", &wakes),
+        InWindow::Command("今天天气怎么样".into())
+    );
+
+    // Explicit per-device `wake_words` override supersedes ESP32 default admission.
+    {
+        let mut s = p.settings.lock().unwrap();
+        s.device_overrides.entry(esp.into()).or_default().wake_words =
+            Some(vec!["你好高达".into()]);
+    }
+    assert_eq!(p.reflex_intent_for(esp, "你好小智"), None);
+    assert_eq!(
+        p.effective_wake_words_for(esp),
+        vec!["你好高达".to_string()]
+    );
+}
+
 /// D2: an idle device has nothing to retreat from. The trace must not claim
 /// the self-heard hit was "accepted" and then ignore it for no session.
 #[tokio::test]
