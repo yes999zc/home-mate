@@ -151,12 +151,6 @@ fn block_rms_db(pcm: &[i16]) -> f64 {
     (20.0 * (mean_sq.sqrt() / 32768.0).max(1e-6).log10()).max(-120.0)
 }
 
-/// Sliding pre-roll blocks (2 × 80 ms = 160 ms) retained while `echo_gated` is
-/// closed during playback so the first syllable of a user barge-in (captured
-/// during the gateway's 2-block double-talk confirmation) is prepended when the
-/// gate opens.
-const S2S_GATE_PREROLL_BLOCKS: usize = 2;
-
 struct S2sDeviceSession {
     echo: EchoStats,
     gen: u64,
@@ -169,8 +163,8 @@ struct S2sDeviceSession {
     turns: u64,
     tool_dispatches: u64,
     playback_guard_until_ms: u64,
+    last_playing_live: bool,
     was_gated: bool,
-    gate_preroll: std::collections::VecDeque<Vec<i16>>,
     cmd_tx: mpsc::Sender<RealtimeCommand>,
     transcript: Vec<(String, String)>,
 }
@@ -311,10 +305,11 @@ impl VoicePipeline {
         }
     }
 
-    /// Forward raw post-AEC 16 kHz mono PCM to the active S2S session, gated by
-    /// the gateway's hardware-reference double-talk detector (`echo_gated`) so
-    /// residual speaker echo never feeds a self-hearing loop while genuine user
-    /// barge-in streams through immediately with zero FIFO latency buildup.
+    /// Forward post-AEC/RES 16 kHz mono PCM continuously to the active S2S
+    /// session. Modern gateways run frequency-domain residual echo suppression
+    /// on the device and emit `echo_gated = Some(false)` continuously whenever
+    /// the echo path is healthy, failing closed (`echo_gated = Some(true)`)
+    /// only when the hardware reference is unverified/degraded during playback.
     /// Returns `true` if consumed by S2S (caller skips half-duplex VAD/ASR).
     pub(super) fn forward_audio_to_s2s(
         &self,
@@ -359,6 +354,15 @@ impl VoicePipeline {
             let Some(sess) = s2s.sessions.get_mut(device) else {
                 return false;
             };
+            // Arm the post-playback ALSA/reverb guard when actual device playback
+            // finishes (`hub_live.voice: true -> false`), not prematurely on cloud
+            // `AssistantAudioDone` while PCM is still queued in the speaker buffer.
+            if sess.last_playing_live && !playing_live {
+                sess.playback_guard_until_ms = sess
+                    .playback_guard_until_ms
+                    .max(now.saturating_add(S2S_POST_PLAY_GUARD_MS));
+            }
+            sess.last_playing_live = playing_live;
             let in_guard_tail = now < sess.playback_guard_until_ms;
             let playing_or_tail = playing_live || in_guard_tail;
             let (gated, double_talk_open) = match echo_gated {
@@ -381,34 +385,14 @@ impl VoicePipeline {
                 playing_or_tail && echo_health_degraded,
             );
             if gated {
-                if playing_or_tail {
-                    if sess.gate_preroll.len() >= S2S_GATE_PREROLL_BLOCKS {
-                        sess.gate_preroll.pop_front();
-                    }
-                    sess.gate_preroll.push_back(mono);
-                } else {
-                    sess.gate_preroll.clear();
-                }
                 if !sess.was_gated {
                     UplinkAction::SendGateSilence(sess.cmd_tx.clone())
                 } else {
                     UplinkAction::HoldSilence
                 }
             } else {
-                let mut payload = Vec::new();
-                if sess.was_gated && playing_live && !sess.gate_preroll.is_empty() {
-                    let pre_len: usize = sess.gate_preroll.iter().map(Vec::len).sum();
-                    payload.reserve(pre_len + mono.len());
-                    for prev in sess.gate_preroll.drain(..) {
-                        payload.extend_from_slice(&prev);
-                    }
-                    payload.extend_from_slice(&mono);
-                } else {
-                    sess.gate_preroll.clear();
-                    payload = mono;
-                }
                 sess.was_gated = false;
-                UplinkAction::SendAudio(sess.cmd_tx.clone(), payload)
+                UplinkAction::SendAudio(sess.cmd_tx.clone(), mono)
             }
         };
         match action {
@@ -705,10 +689,8 @@ impl VoicePipeline {
                     turns: 0,
                     tool_dispatches: 0,
                     playback_guard_until_ms: 0,
+                    last_playing_live: false,
                     was_gated: false,
-                    gate_preroll: std::collections::VecDeque::with_capacity(
-                        S2S_GATE_PREROLL_BLOCKS,
-                    ),
                     cmd_tx: cmd_tx.clone(),
                     transcript: Vec::new(),
                 },
@@ -1032,16 +1014,6 @@ impl VoicePipeline {
                             if let Some(pid) = active_play_id.take() {
                                 let _ = self.hub.play_end(&pid);
                                 play_seq = 0;
-                                // Only arm the post-play ALSA/reverb guard on a
-                                // natural completion; a late `done` from a turn
-                                // already flushed by `UserSpeechStarted` must
-                                // not re-arm a 350 ms guard over user speech.
-                                let mut s2s = crate::lock_or_recover(&self.s2s, "voice.s2s");
-                                if let Some(s) = s2s.sessions.get_mut(&device).filter(|s| s.gen == s2s_gen) {
-                                    s.playback_guard_until_ms = s
-                                        .playback_guard_until_ms
-                                        .max(now.saturating_add(S2S_POST_PLAY_GUARD_MS));
-                                }
                             }
                             self.push_assistant_state(&device, false);
                         }

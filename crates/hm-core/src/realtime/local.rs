@@ -21,7 +21,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
-const MAX_UPSTREAM_SAMPLES: usize = S2S_INPUT_SAMPLE_RATE as usize * 16 / 10;
+/// Maximum buffered upstream audio (240 ms @ 16 kHz = 3840 samples) before dropping oldest samples.
+const MAX_UPSTREAM_SAMPLES: usize = S2S_INPUT_SAMPLE_RATE as usize * 240 / 1000;
 
 fn build_local_ws_request(
     endpoint: &str,
@@ -368,5 +369,15 @@ pub async fn test_connection(config: &RealtimeConfig, api_key: Option<&str>) -> 
             "latency_ms": t0.elapsed().as_millis() as u64,
             "detail": "timed out waiting for session.created"
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_fifo_cap_is_240ms() {
+        assert_eq!(MAX_UPSTREAM_SAMPLES, 3840);
     }
 }

@@ -31,7 +31,7 @@
      - **Per-device isolated sessions**, retreat context archiving (`退下`), and unified current + archived conversation clear (`DELETE /api/v0/devices/{id}/conversation`);
      - **Per-hardware-family KWS sensitivity isolation** (Dot2 `0.32 / 2.50`, LX06 `0.20 / 2.50`, Android `0.22 / 3.00`, with explicit per-device overrides winning — zero cross-family clobbering);
      - **Oneshot `wake_dur_ms` command slicing**, wake-ack tail bridging, millisecond local-exit interruption, and Bearer Token + opt-in private-LAN exemption (`lan_gateway_exempt`) security boundaries.
-     - **On-Demand Full-Duplex S2S Realtime Chat + Cerebellum Bridge (`v0.4.0`)**: Everyday voice defaults to stable half-duplex (`hm-core` + local KWS + Master Brain). Say **"开启聊天模式" / "开启全双工"** (or toggle in the Web Console / Android app) to enter **Full-Duplex Realtime Voice Chat** (Volcengine Doubao Realtime Voice 3.0 `1.2.6.1` or OpenAI-Realtime-compatible local servers) with **~18–19 ms mid-playback barge-in**, **cross-platform hardware-reference echo gating (`audio_chunk.echo_gated`) + 160 ms pre-roll** verified on Echo Dot 2, Xiaomi LX06 256 MB, and Android, **single-tool cerebellum bridging (`dispatch_home_command`)** back to Home Assistant / music / reminders / weather / Master Brain, live mode inspection (`system.duplex_reading`), and instant KWS retreat (`退下吧`).
+     - **On-Demand Full-Duplex S2S Realtime Chat + Cerebellum Bridge (`v0.4.1`)**: Everyday voice defaults to stable half-duplex (`hm-core` + local KWS + Master Brain). Say **"开启聊天模式" / "开启全双工"** (or toggle in the Web Console / Android app) to enter **Full-Duplex Realtime Voice Chat** (Volcengine Doubao Realtime Voice 3.0 `1.2.6.1` or OpenAI-Realtime-compatible local servers) with **continuous frequency-domain STFT-ERB Residual Echo Suppression (RES) uplink (60–71 dB total ERLE, `-74..-78.5 dBFS` residual echo, zero pause blind holes, 240 ms bounded upstream FIFO)** verified on Echo Dot 2, Xiaomi LX06 256 MB, and Android, **single-tool cerebellum bridging (`dispatch_home_command`)** back to Home Assistant / music / reminders / weather / Master Brain, live mode inspection (`system.duplex_reading`), and instant KWS retreat (`退下吧`).
 
 > [!IMPORTANT]
 > **Hardware Research Disclaimer & Custom Speaker Roadmap**
@@ -76,8 +76,8 @@ flowchart TD
     LX06 --> L0["Prereq: Root SSH via open-xiaoai -> check MemTotal"]
     L0 -->|"≥ 180,000 kB (256 MB · Verified)"| L256["On-Speaker Dual-Wake (No NAS)<br/>👉 Track A1 &amp; LX06 AI Prompt"]
     L0 -->|"< 180,000 kB (128 MB · Experimental)"| L128{"Experimental — Have a LAN NAS?"}
-    L128 -->|"Yes (Experimental --thin)"| LThin["Track C NAS Full Docker Core + v0.1.0 --thin (Experimental)<br/>👉 Track A2 &amp; LX06 AI Prompt"]
-    L128 -->|"No (Not Recommended)"| LAsr["v0.1.0 --standalone-asr (Very Tight RAM · Experimental Only)<br/>👉 Track A3 (Consider Android / 256 MB)"]
+    L128 -->|"Yes (Experimental --thin)"| LThin["Track C NAS Full Docker Core + v0.1.1 --thin (Experimental)<br/>👉 Track A2 &amp; LX06 AI Prompt"]
+    L128 -->|"No (Not Recommended)"| LAsr["v0.1.1 --standalone-asr (Very Tight RAM · Experimental Only)<br/>👉 Track A3 (Consider Android / 256 MB)"]
 
     Android --> A1["Prereq: Track C Full Docker Core on NAS/Mac/PC (or existing speaker Core)"]
     A1 --> A2["Install v2.4.0 Signed APK (full-arm64 / universal / slim)"]
@@ -211,13 +211,13 @@ python3 -m http.server 18089 --directory build/lx06 &
 
 # Option A2 — 128 MB LX06 + NAS (Recommended; zero-compile prebuilt Thin Gateway -> NAS Full Docker Core):
 mkdir -p build/lx06 && for f in hm-lx06-thin.tar.xz hm-lx06-thin.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.0/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.1/$f" -o "build/lx06/$f"
 done && chmod +x build/lx06/init.sh build/lx06/unxz
 ./deploy/lx06/install-lx06.sh --thin --device-ip 192.168.1.50 --core-addr 192.168.1.10:8932 --device-id lx06-living --core-token "<TOKEN>"
 
 # Option A3 — 128 MB LX06 without NAS (Standalone Pure-ASR trial; zero-compile main bundle, no local KWS):
 mkdir -p build/lx06 && for f in hm-bundle.tar.xz hm-bundle.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.0/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.1/$f" -o "build/lx06/$f"
 done && chmod +x build/lx06/init.sh build/lx06/unxz
 ./deploy/lx06/install-lx06.sh --standalone-asr --device-ip 192.168.1.50 --device-id lx06-standalone
 ```

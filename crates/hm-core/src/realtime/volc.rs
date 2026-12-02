@@ -31,8 +31,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
-/// Maximum buffered upstream audio (~1.6 s @ 16 kHz) before dropping oldest samples.
-const MAX_UPSTREAM_SAMPLES: usize = S2S_INPUT_SAMPLE_RATE as usize * 16 / 10;
+/// Maximum buffered upstream audio (240 ms @ 16 kHz = 3840 samples) before dropping oldest samples.
+const MAX_UPSTREAM_SAMPLES: usize = S2S_INPUT_SAMPLE_RATE as usize * 240 / 1000;
 
 fn build_ws_request(
     endpoint: &str,
@@ -620,5 +620,10 @@ mod tests {
                 evs[0]
             );
         }
+    }
+
+    #[test]
+    fn upstream_fifo_cap_is_240ms() {
+        assert_eq!(MAX_UPSTREAM_SAMPLES, 3840);
     }
 }

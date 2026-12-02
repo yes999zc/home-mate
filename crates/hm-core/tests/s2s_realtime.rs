@@ -1545,11 +1545,15 @@ async fn s2s_echo_gated_blocks_residual_and_opens_immediately_on_double_talk() {
         progress_basis: None,
     })
     .await;
+    // Send one post-stop chunk so `hub_live.voice: true -> false` arms the 350 ms
+    // post-play ALSA/reverb guard, then wait past the guard tail so device is truly idle.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    gw.send(&tone_chunk(17, 0, Some(false), None)).await;
     // 4. Legacy gateway fallback (`echo_gated = None`): idle with EchoHealth("unknown")
     //    must stay open, while EchoHealth("degraded") must fail closed.
-    tokio::time::sleep(Duration::from_millis(280)).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
     mock_s2s.received_audio_peaks.lock().unwrap().clear();
-    for seq in 17..=19 {
+    for seq in 18..=20 {
         gw.send(&tone_chunk(seq, 6100, Some(true), None)).await;
     }
     let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
@@ -1897,7 +1901,7 @@ async fn s2s_preroll_led_truth_and_close_echo_stats() {
     );
 
     // Send 3 distinct echo-gated blocks while playback is active (1100, 2200, 3300).
-    // Upstream must receive only silence while gated, and pre-roll retains last 2 (2200, 3300).
+    // Upstream must receive only silence while gated.
     mock_s2s.received_audio_peaks.lock().unwrap().clear();
     gw.send(&tone_chunk(1, 1100, Some(true), Some(true))).await;
     gw.send(&tone_chunk(2, 2200, Some(true), Some(true))).await;
@@ -1911,8 +1915,8 @@ async fn s2s_preroll_led_truth_and_close_echo_stats() {
         );
     }
 
-    // Open double-talk on block 4 (4400): upstream must receive pre-roll [2200, 3300] then 4400,
-    // and never the evicted older block 1100.
+    // Recover to open (`echo_gated = Some(false)`) on block 4 (4400): upstream must
+    // receive 4400 immediately with ZERO pre-roll burst of the old gated blocks.
     mock_s2s.received_audio_peaks.lock().unwrap().clear();
     gw.send(&tone_chunk(4, 4400, Some(true), Some(false))).await;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
@@ -1926,16 +1930,15 @@ async fn s2s_preroll_led_truth_and_close_echo_stats() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        !nonzero_order.contains(&1100),
-        "evicted pre-roll block 1100 must not be sent: {nonzero_order:?}"
+        nonzero_order.contains(&4400),
+        "recovered block 4400 must stream immediately, got {nonzero_order:?}"
     );
-    let p2 = nonzero_order.iter().position(|&p| p == 2200);
-    let p3 = nonzero_order.iter().position(|&p| p == 3300);
-    let p4 = nonzero_order.iter().position(|&p| p == 4400);
-    assert!(
-        matches!((p2, p3, p4), (Some(i2), Some(i3), Some(i4)) if i2 < i3 && i3 < i4),
-        "expected 2-block pre-roll [2200, 3300] before 4400 in order, got {nonzero_order:?}"
-    );
+    for stale in [1100i16, 2200, 3300] {
+        assert!(
+            !nonzero_order.contains(&stale),
+            "removed gate_preroll must NOT replay old gated block {stale}: {nonzero_order:?}"
+        );
+    }
 
     // Server finishes streaming (`response.output_audio.done`) BEFORE speaker finishes draining:
     // gateway gets PlayEnd, LED must STAY speaking (no premature listening).
@@ -1978,8 +1981,11 @@ async fn s2s_preroll_led_truth_and_close_echo_stats() {
         "PlayFinished must transition S2S LED from speaking back to listening"
     );
 
-    // Send one idle un-gated block (5500) so pre-roll is cleared and idle forwarding works.
-    gw.send(&tone_chunk(5, 5500, Some(true), Some(false))).await;
+    // First post-PlayFinished chunk observes `hub_live.voice: true -> false` (arming the
+    // 350 ms post-play guard tail); once the tail expires, send an idle un-gated block (5500).
+    gw.send(&tone_chunk(5, 0, Some(false), Some(false))).await;
+    tokio::time::sleep(Duration::from_millis(380)).await;
+    gw.send(&tone_chunk(6, 5500, Some(true), Some(false))).await;
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     // Stop S2S -> AssistantState("idle") + s2s_session_closed voice event with echo stats.
@@ -2022,4 +2028,236 @@ async fn s2s_preroll_led_truth_and_close_echo_stats() {
         "expected echo.double_talk_opens >= 1, got {closed_ev}"
     );
     assert_eq!(echo["degraded_blocks"].as_u64(), Some(0));
+}
+
+#[tokio::test]
+async fn s2s_continuous_res_streaming_and_real_playback_guard_timing() {
+    let (base, state, gw) = spawn_app_with_gateway(FakeLlm::new(vec![])).await;
+    let mock_s2s = spawn_mock_s2s_server().await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .put(format!("{base}/api/v0/config/services/realtime"))
+        .json(&json!({
+            "enabled": true,
+            "provider": "local",
+            "endpoint": mock_s2s.url,
+            "idle_timeout_secs": 300
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    gw.send(&GatewayFrame::ModeReport {
+        device: "dot2-d".into(),
+        duplex: DuplexState {
+            capability: "full".into(),
+            requested: "full".into(),
+            negotiated: "full".into(),
+            effective: "full".into(),
+        },
+        aec: Default::default(),
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let start = client
+        .post(format!("{base}/api/v0/voice/s2s/dot2-d/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), 200);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Start assistant playback so `hub_live.voice == true`.
+    mock_s2s
+        .trigger_tx
+        .send(json!({ "type": "response.output_audio.started" }))
+        .unwrap();
+    let audio_b64 = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 4800]);
+    mock_s2s
+        .trigger_tx
+        .send(json!({
+            "type": "response.output_audio.delta",
+            "delta": audio_b64
+        }))
+        .unwrap();
+
+    let mut play_id: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && play_id.is_none() {
+        if let Ok(Some(CoreFrame::PlayBegin { task_id, .. })) =
+            tokio::time::timeout(Duration::from_millis(80), gw.recv()).await
+        {
+            play_id = Some(task_id);
+        }
+    }
+    let play_id = play_id.expect("PlayBegin received");
+
+    // 1. Continuous RES streaming (`echo_gated: Some(false)` during healthy playback):
+    //    every distinct speech block streams through immediately with zero gating.
+    gw.send(&GatewayFrame::EchoHealth {
+        device: "dot2-d".into(),
+        health: "healthy".into(),
+        degraded_ms: 0,
+        reason: None,
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    mock_s2s.received_audio_peaks.lock().unwrap().clear();
+
+    for (idx, amp) in [(1u64, 1200i16), (2, 2400), (3, 3600), (4, 4800)] {
+        gw.send(&tone_chunk(idx, amp, Some(true), Some(false)))
+            .await;
+        tokio::time::sleep(Duration::from_millis(85)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+    let mut seen_amps: Vec<i16> = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        seen_amps = mock_s2s
+            .received_audio_peaks
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|&p| p > 0)
+            .collect();
+        if [1200, 2400, 3600, 4800]
+            .iter()
+            .all(|a| seen_amps.contains(a))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for amp in [1200i16, 2400, 3600, 4800] {
+        assert!(
+            seen_amps.contains(&amp),
+            "continuous RES streaming must forward block amp={amp}, got {seen_amps:?}"
+        );
+    }
+    let snap = state.voice.s2s_snapshot_for("dot2-d");
+    assert_eq!(snap["echo"]["gated_blocks"], 0, "{snap}");
+    assert_eq!(snap["echo"]["degraded_blocks"], 0, "{snap}");
+
+    // 2. Degraded echo health during active playback sends GateSilence and recovers
+    //    immediately without replaying any stale degraded audio.
+    gw.send(&GatewayFrame::EchoHealth {
+        device: "dot2-d".into(),
+        health: "degraded".into(),
+        degraded_ms: 80,
+        reason: Some("ref_unlocked".into()),
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    gw.send(&tone_chunk(5, 5100, Some(true), Some(false))).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    mock_s2s.received_audio_peaks.lock().unwrap().clear();
+    gw.send(&tone_chunk(6, 5200, Some(true), Some(false))).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let peaks = mock_s2s.received_audio_peaks.lock().unwrap().clone();
+        assert!(
+            peaks.iter().all(|&p| p == 0),
+            "degraded EchoHealth must send GateSilence even if echo_gated=Some(false): {peaks:?}"
+        );
+    }
+
+    gw.send(&GatewayFrame::EchoHealth {
+        device: "dot2-d".into(),
+        health: "healthy".into(),
+        degraded_ms: 0,
+        reason: None,
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    mock_s2s.received_audio_peaks.lock().unwrap().clear();
+    gw.send(&tone_chunk(7, 5800, Some(true), Some(false))).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let mut rec_peaks: Vec<i16> = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        rec_peaks = mock_s2s
+            .received_audio_peaks
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|&p| p > 0)
+            .collect();
+        if rec_peaks.contains(&5800) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        rec_peaks.contains(&5800),
+        "recovery from degraded echo health must resume immediately: {rec_peaks:?}"
+    );
+    assert!(
+        !rec_peaks.contains(&5100) && !rec_peaks.contains(&5200),
+        "recovery must NOT replay stale gated/degraded blocks: {rec_peaks:?}"
+    );
+
+    // 3. Legacy `echo_gated: None` arms `playback_guard_until_ms` on `hub_live.voice: true -> false`
+    //    (actual PlayFinished), NOT prematurely on cloud `AssistantAudioDone`.
+    mock_s2s
+        .trigger_tx
+        .send(json!({ "type": "response.output_audio.done" }))
+        .unwrap();
+    // Wait > S2S_POST_PLAY_GUARD_MS (350 ms) while speaker is STILL playing (no PlayFinished yet).
+    tokio::time::sleep(Duration::from_millis(420)).await;
+    // Keep `last_playing_live == true` observed via a legacy chunk while still playing.
+    gw.send(&tone_chunk(8, 6000, Some(true), None)).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Now the physical speaker finishes draining -> `hub_live.voice` flips `true -> false`.
+    gw.send(&GatewayFrame::PlayFinished {
+        device: "dot2-d".into(),
+        task_id: play_id,
+        played_ms: 900,
+        consumed_ms: Some(900),
+        progress_basis: Some("dac_written".into()),
+        ts: 15_000,
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Immediately after PlayFinished (< 350 ms guard): legacy `echo_gated: None` MUST be gated!
+    mock_s2s.received_audio_peaks.lock().unwrap().clear();
+    gw.send(&tone_chunk(9, 6400, Some(true), None)).await;
+    gw.send(&tone_chunk(10, 6500, Some(true), None)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    {
+        let guard_peaks = mock_s2s.received_audio_peaks.lock().unwrap().clone();
+        assert!(
+            guard_peaks.iter().all(|&p| p == 0),
+            "legacy echo_gated=None must be guarded for 350 ms AFTER PlayFinished (not early AssistantAudioDone): {guard_peaks:?}"
+        );
+    }
+
+    // After the 350 ms post-PlayFinished guard expires, legacy `echo_gated: None` opens cleanly!
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    mock_s2s.received_audio_peaks.lock().unwrap().clear();
+    gw.send(&tone_chunk(11, 7200, Some(true), None)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let mut post_guard_open = false;
+    while tokio::time::Instant::now() < deadline {
+        if mock_s2s
+            .received_audio_peaks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&p| p >= 7000)
+        {
+            post_guard_open = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        post_guard_open,
+        "legacy echo_gated=None must open after the 350 ms post-PlayFinished guard expires: peaks={:?}",
+        mock_s2s.received_audio_peaks.lock().unwrap()
+    );
 }

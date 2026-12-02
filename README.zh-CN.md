@@ -31,7 +31,7 @@
      - **每设备会话与音频完全隔离**：独立上下文、「退下」自动归档历史、统一一键清空当前与归档记录（`DELETE /api/v0/devices/{id}/conversation`）、独立播控与打断路由；
      - **分硬件家族独立 KWS 灵敏度**：Dot2（`0.32 / 2.50`）、LX06（`0.20 / 2.50`）、Android（`0.22 / 3.00`）按硬件类型自动隔离，绝不互相覆盖污染，单设备手动调优优先；
      - **更自然的低延迟交互**：一语直达 `wake_dur_ms` 精准切片、唤醒应答尾音桥接、本地退出词毫秒级打断；安全边界支持家庭 Bearer Token 与局域网私网免密豁免（`lan_gateway_exempt`）。
-     - **v0.4.0 重磅更新：按需全双工实时语音聊天模式（S2S）+ 小脑桥接**：日常默认保持稳定半双工（`hm-core` + 本地 KWS + 家庭主脑），对音箱说 **“开启聊天模式” / “开启全双工”**（或在控制台 / Android 端点击切换）即可进入 **全双工端到端实时语音聊天**（支持火山豆包实时语音 3.0 `1.2.6.1` 与 OpenAI Realtime 协议兼容本地服务）；在 Echo Dot 2、小米 LX06 256 MB 与 Android 三端实机验收 **~18–19 ms 播中随时打断 + 硬件参考回声门控（`audio_chunk.echo_gated`）+ 160 ms 抢话前滚零吞字**，通过唯一桥接工具 `dispatch_home_command` 无缝回连 Home Assistant 控家、音乐、提醒、天气与家庭主脑，并支持实时双工状态查询（`system.duplex_reading`）与「退下吧」毫秒级退场。
+     - **v0.4.1 重磅更新：按需全双工实时语音聊天模式（S2S）+ 频域 RES 连续上行 + 小脑桥接**：日常默认保持稳定半双工（`hm-core` + 本地 KWS + 家庭主脑），对音箱说 **“开启聊天模式” / “开启全双工”**（或在控制台 / Android 端点击切换）即可进入 **全双工端到端实时语音聊天**（支持火山豆包实时语音 3.0 `1.2.6.1` 与 OpenAI Realtime 协议兼容本地服务）；搭配 Linux Gateway `v0.1.1` 单通道频域 **STFT-ERB 残余回声抑制（RES）**，在 Echo Dot 2、小米 LX06 256 MB 与 Android 三端实机验收 **60–71 dB 总 ERLE、`-74 ~ -78.5 dBFS` 残余底噪、无停顿盲区连续直通播中打断 + 240 ms 上行低延迟队列**，通过唯一桥接工具 `dispatch_home_command` 无缝回连 Home Assistant 控家、音乐、提醒、天气与家庭主脑，并支持实时双工状态查询（`system.duplex_reading`）与「退下吧」毫秒级退场。
 
 > [!IMPORTANT]
 > **硬件研究用途声明与自研定制音箱计划**
@@ -76,8 +76,8 @@ flowchart TD
     LX06 --> L0["前提：open-xiaoai 开 Root SSH → 查 MemTotal"]
     L0 -->|"≥ 180,000 kB (256 MB · 已实机验收)"| L256["本机满血双唤醒（无需 NAS）<br/>👉 轨道 A1 &amp; LX06 AI 提示词"]
     L0 -->|"< 180,000 kB (128 MB · 实验性)"| L128{"实验性支持：家里有常开 NAS 吗？"}
-    L128 -->|"有（实验性 --thin）"| LThin["轨道 C 全量 Docker Core + v0.1.0 --thin（实验性）<br/>👉 轨道 A2 &amp; LX06 AI 提示词"]
-    L128 -->|"无（不推荐日常使用）"| LAsr["v0.1.0 --standalone-asr（内存极紧·仅作实验参考）<br/>👉 轨道 A3（更推荐 256 MB 或安卓终端）"]
+    L128 -->|"有（实验性 --thin）"| LThin["轨道 C 全量 Docker Core + v0.1.1 --thin（实验性）<br/>👉 轨道 A2 &amp; LX06 AI 提示词"]
+    L128 -->|"无（不推荐日常使用）"| LAsr["v0.1.1 --standalone-asr（内存极紧·仅作实验参考）<br/>👉 轨道 A3（更推荐 256 MB 或安卓终端）"]
 
     Android --> A1["前提：轨道 C 在 NAS/电脑跑全量 Docker Core（或连已有音箱 Core 做管理）"]
     A1 --> A2["安装 v2.4.0 签名 APK（64位手机 full-arm64 / 32位86屏·R1 universal / 遥控 slim）"]
@@ -210,13 +210,13 @@ python3 -m http.server 18089 --directory build/lx06 &
 
 # 情况 A2：128 MB 小内存批次 + 有 NAS（推荐，免编译下载瘦网关包直连 NAS 全量 Docker Core）
 mkdir -p build/lx06 && for f in hm-lx06-thin.tar.xz hm-lx06-thin.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.0/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.1/$f" -o "build/lx06/$f"
 done && chmod +x build/lx06/init.sh build/lx06/unxz
 ./deploy/lx06/install-lx06.sh --thin --device-ip 192.168.1.50 --core-addr 192.168.1.10:8932 --device-id lx06-living --core-token "<TOKEN>"
 
 # 情况 A3：128 MB 小内存批次 + 无 NAS（单机纯 ASR 尝鲜，免编译下载主包，不跑本地 KWS）
 mkdir -p build/lx06 && for f in hm-bundle.tar.xz hm-bundle.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.0/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.1/$f" -o "build/lx06/$f"
 done && chmod +x build/lx06/init.sh build/lx06/unxz
 ./deploy/lx06/install-lx06.sh --standalone-asr --device-ip 192.168.1.50 --device-id lx06-standalone
 ```
