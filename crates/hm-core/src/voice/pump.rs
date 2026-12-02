@@ -97,6 +97,7 @@ impl VoicePipeline {
                                 ts,
                                 provenance,
                                 remote_vad,
+                                echo_gated,
                                 ..
                             } = queued.event
                             {
@@ -124,6 +125,7 @@ impl VoicePipeline {
                                         ts,
                                         provenance,
                                         remote_vad,
+                                        echo_gated,
                                         seq,
                                     );
                                 })
@@ -864,12 +866,25 @@ impl VoicePipeline {
             .mic_arc(device)
             .map(|arc| crate::lock_or_recover(&arc, "voice.mic.dev").in_speech())
             .unwrap_or(false);
+        // Check S2S activity BEFORE taking `voice.states` (lock ordering).
+        // While S2S is active, keep reporting "speaking"/"listening" (never "idle")
+        // so both speaker LEDs and gateways that gate uplink on active assistant
+        // states (e.g. Android) stay open across S2S turns.
+        let s2s_active = self.is_s2s_active(device);
         let (state, fleet_notice, should_send) = {
             let mut states = crate::lock_or_recover(&self.states, "voice.states");
             let Some(st) = states.get_mut(device) else {
                 return;
             };
-            let state = st.assistant_state(now, hub_live, capturing);
+            let state = if s2s_active {
+                if hub_live.voice {
+                    "speaking"
+                } else {
+                    "listening"
+                }
+            } else {
+                st.assistant_state(now, hub_live, capturing)
+            };
             let changed = state != st.assistant_last;
             let active_channel = match state {
                 "speaking" => "voice",
@@ -1153,10 +1168,18 @@ impl VoicePipeline {
                         .unwrap_or_default();
                     self.on_device_online(&device, &caps);
                 } else {
+                    self.cancel_pending_s2s_start(&device);
+                    if self.is_s2s_active(&device) {
+                        self.stop_s2s_session(&device, "device_offline", false);
+                    }
                     self.on_device_offline(&device);
                 }
             }
             DeviceEvent::DeviceLeft { device } => {
+                self.cancel_pending_s2s_start(&device);
+                if self.is_s2s_active(&device) {
+                    self.stop_s2s_session(&device, "device_offline", false);
+                }
                 self.on_device_offline(&device);
             }
             DeviceEvent::MicReport {
@@ -1183,9 +1206,10 @@ impl VoicePipeline {
                 ts,
                 provenance,
                 remote_vad,
+                echo_gated,
                 ..
             } => {
-                self.feed_chunk_with_vad(
+                self.feed_chunk_with_vad_seq(
                     device,
                     pcm,
                     sample_rate,
@@ -1193,6 +1217,8 @@ impl VoicePipeline {
                     ts,
                     provenance,
                     remote_vad,
+                    echo_gated,
+                    0,
                 );
             }
             DeviceEvent::Wake {
@@ -1762,6 +1788,10 @@ impl VoicePipeline {
                     }
                 } else if action == "action_press" {
                     self.note("button_stop", json!({ "device": device }));
+                    self.cancel_pending_s2s_start(&device);
+                    if self.is_s2s_active(&device) {
+                        self.stop_s2s_session(&device, "action_button", true);
+                    }
                     let result = self.stop_device(&device);
                     self.note("stop_result", result);
                 }
@@ -1787,6 +1817,7 @@ impl VoicePipeline {
                     // device fact ("button"/"hardware"/"device_boot"/"core_set").
                     st.mute_source = Some(source);
                 }
+                self.notify_s2s_mute(&device, muted);
                 self.push_assistant_state(&device, false);
             }
             DeviceEvent::PlayStage {
@@ -1796,6 +1827,7 @@ impl VoicePipeline {
             } => {
                 let mut states = crate::lock_or_recover(&self.states, "voice.states");
                 let mut touched_device = None;
+                let mut media_live_device: Option<String> = None;
                 for (device, st) in states.iter_mut() {
                     if let Some(rec) = st.outputs.get_mut(&play_id) {
                         if rec.stage == "stopping"
@@ -1813,6 +1845,11 @@ impl VoicePipeline {
                         rec.stage = stage.clone();
                         rec.stage_ms = id::now_ms();
                         touched_device = Some(device.clone());
+                        if rec.channel == "media"
+                            && !matches!(stage.as_str(), "failed" | "unknown" | "stopping")
+                        {
+                            media_live_device = Some(device.clone());
+                        }
                         // B-M0: a cue that reached its terminal stage ended
                         // on its own (played through) — it is no longer live,
                         // so the answer must not try to stop it later.
@@ -1864,6 +1901,12 @@ impl VoicePipeline {
                     }
                 }
                 drop(states);
+                if let Some(dev) = media_live_device {
+                    self.cancel_pending_s2s_start(&dev);
+                    if self.is_s2s_active(&dev) {
+                        self.stop_s2s_session(&dev, "media_started", false);
+                    }
+                }
                 // R1g/P4: the cue's MODE decides whether another play start
                 // ends it (radio: music may start under the cue; interrupt:
                 // the cue only ever covers silence).
@@ -2019,7 +2062,8 @@ impl VoicePipeline {
                 {
                     if self.music().is_some_and(|m| {
                         m.playback_status(&device)["play_id"].as_str() == Some(&play_id)
-                    }) {
+                    }) || self.is_s2s_active(&device)
+                    {
                         self.push_assistant_state(&device, false);
                         self.note(
                             "play_finished",

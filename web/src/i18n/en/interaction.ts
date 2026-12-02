@@ -242,4 +242,8 @@ export default {
   followTone: 'Window-close announcement',
   followToneHint: 'When enabled, a follow-window timeout uses “Window-close phrase” in the Phrases card. An explicit retreat uses “Retreat ack phrase” there; configure them independently.',
   duplexReason: 'negotiation note',
+  s2sActiveBadge: 'S2S active',
+  s2sStartBtn: 'Start S2S chat',
+  s2sStopBtn: 'End S2S (back to half)',
+  s2sMeta: 'Provider: {provider} · Turns: {turns} · Cerebellum calls: {tools}',
 } as const

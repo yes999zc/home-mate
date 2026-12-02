@@ -12,6 +12,7 @@ import { usePoll } from '../hooks/usePoll'
 import LoadingBlock from '../components/LoadingBlock.vue'
 import ErrorNotice from '../components/ErrorNotice.vue'
 import ProviderCard from '../components/service/ProviderCard.vue'
+import RealtimeCard from '../components/service/RealtimeCard.vue'
 
 const services = useResource((signal) => getServices({ signal }), { timeoutMs: 6000, retries: 1 })
 const refresh = () => services.load()
@@ -54,6 +55,7 @@ const providers = computed(() => [
         :status="services.data.value?.[provider.service] ?? null"
         :refresh="refresh"
       />
+      <RealtimeCard />
     </div>
   </section>
 </template>

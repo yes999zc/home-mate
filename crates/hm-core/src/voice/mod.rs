@@ -33,6 +33,7 @@ mod participation;
 mod playback;
 mod pump;
 mod reflex;
+mod s2s;
 mod settings;
 #[cfg(test)]
 mod takeover_tests;
@@ -1226,6 +1227,8 @@ pub struct VoicePipeline {
     reminder_inflight: Mutex<HashMap<i64, u64>>,
     /// Controlled downward proactive announcements (#267 Slice 1).
     announces: Mutex<announce::AnnounceStore>,
+    /// On-demand full-duplex S2S realtime chat sessions + Cerebellum bridge.
+    s2s: Mutex<s2s::S2sStore>,
     /// Diagnostic mic capture (2026-11-13): the post-AEC mono the CORE
     /// receives is byte-for-byte what the device-side spotter consumes (the
     /// gateway's own comment says so), so recording it here gives the honest
@@ -1501,6 +1504,7 @@ impl VoicePipeline {
             silero,
             reminder_inflight: Mutex::new(HashMap::new()),
             announces: Mutex::new(announce::AnnounceStore::default()),
+            s2s: Mutex::new(s2s::S2sStore::default()),
             mic_capture: Mutex::new(HashMap::new()),
             wifi_provisioning: Mutex::new(std::collections::BTreeMap::new()),
             events_file,

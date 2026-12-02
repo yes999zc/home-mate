@@ -732,3 +732,78 @@ export const testMasterBrainConfig = (opts?: RequestOptions) =>
     { method: 'POST' },
     { timeoutMs: 15000, ...opts },
   )
+
+// ── Realtime S2S (Full-Duplex Chat Mode) ────────────────────────────────
+
+export type RealtimeProviderKind = 'volc' | 'local'
+
+export interface RealtimeStatus {
+  enabled: boolean
+  provider: RealtimeProviderKind
+  endpoint: string
+  effective_endpoint: string
+  model: string
+  effective_model: string
+  voice: string
+  effective_voice: string
+  idle_timeout_secs: number
+  instructions: string
+  api_key_env: string
+  api_key_set: boolean
+  dedicated_api_key_set: boolean
+  using_tts_key_fallback: boolean
+  ready: boolean
+  state: string
+}
+
+export interface RealtimePatch {
+  enabled: boolean
+  provider?: RealtimeProviderKind
+  endpoint?: string
+  model?: string
+  voice?: string
+  idle_timeout_secs?: number
+  instructions?: string
+  api_key_env?: string
+  api_key?: string
+}
+
+export interface RealtimeProbe {
+  ok: boolean
+  provider?: string
+  endpoint?: string
+  session_id?: string
+  latency_ms?: number
+  detail?: string
+}
+
+export const getRealtimeConfig = (opts?: RequestOptions) =>
+  request<RealtimeStatus>('/api/v0/config/services/realtime', {}, opts)
+
+export const putRealtimeConfig = (patch: RealtimePatch, opts?: RequestOptions) =>
+  request<RealtimeStatus>(
+    '/api/v0/config/services/realtime',
+    { method: 'PUT', body: JSON.stringify(patch) },
+    opts,
+  )
+
+export const testRealtimeConfig = (opts?: RequestOptions) =>
+  request<RealtimeProbe>(
+    '/api/v0/config/services/realtime/test',
+    { method: 'POST' },
+    { timeoutMs: 15000, ...opts },
+  )
+
+export const startS2sChat = (device: string, opts?: RequestOptions) =>
+  request<{ ok: boolean; device: string; s2s: Record<string, unknown> }>(
+    `/api/v0/voice/s2s/${encodeURIComponent(device)}/start`,
+    { method: 'POST' },
+    { timeoutMs: 15000, ...opts },
+  )
+
+export const stopS2sChat = (device: string, opts?: RequestOptions) =>
+  request<{ stopped: boolean; device: string; reason: string }>(
+    `/api/v0/voice/s2s/${encodeURIComponent(device)}/stop`,
+    { method: 'POST' },
+    opts,
+  )

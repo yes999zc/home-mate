@@ -604,6 +604,7 @@ pub fn audio_chunk(seq: u64, samples: &[i16]) -> GatewayFrame {
         layout: "mono".into(),
         vad_speech: None,
         vad_prob: None,
+        echo_gated: None,
     }
 }
 

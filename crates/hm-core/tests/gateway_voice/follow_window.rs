@@ -1174,6 +1174,7 @@ async fn chunks_dropped_during_our_own_voice_are_counted() {
                 layout: "mono".into(),
                 vad_speech: None,
                 vad_prob: None,
+                echo_gated: None,
             })
             .await;
         }

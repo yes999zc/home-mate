@@ -20,6 +20,7 @@ mod news;
 mod openapi;
 mod personal;
 mod profile;
+mod realtime;
 mod reflex;
 mod runtime;
 mod search;
@@ -62,6 +63,12 @@ pub use personal::{
 pub use profile::{
     DeviceLedConfig, UnitAcousticProfile, DEVICE_LED_CONFIGS_KEY, UNIT_ACOUSTIC_PROFILES_KEY,
 };
+pub use realtime::{
+    RealtimeConfig, RealtimeProviderKind, DEFAULT_REALTIME_IDLE_TIMEOUT_SECS,
+    DEFAULT_VOLC_REALTIME_MODEL, DEFAULT_VOLC_REALTIME_URL, DEFAULT_VOLC_REALTIME_VOICE,
+    MAX_REALTIME_IDLE_TIMEOUT_SECS, MIN_REALTIME_IDLE_TIMEOUT_SECS, REALTIME_API_KEY_SECRET,
+    REALTIME_KEY,
+};
 pub use reflex::{
     compile_keywords, default_reflex_words, reflex_intent_map, reflex_label_matches, reflex_tokens,
     reflex_warnings, ReflexConfig, ReflexIntent, ReflexWord, REFLEX_KEY,
@@ -91,7 +98,7 @@ pub const CONFIG_KEY: &str = "services";
 /// They are credentials for THIS node's wiring, not household configuration —
 /// exporting them would spread one node's access around the household, and
 /// importing them would silently point a device at a peer it cannot reach.
-pub const CONFIG_SECRETS: [&str; 15] = [
+pub const CONFIG_SECRETS: [&str; 16] = [
     "llm.api_key",
     "llm_fallback.api_key",
     "asr.api_key",
@@ -103,6 +110,7 @@ pub const CONFIG_SECRETS: [&str; 15] = [
     "openapi.token",
     "search.api_key",
     MASTER_BRAIN_TOKEN_SECRET,
+    REALTIME_API_KEY_SECRET,
     STORY_TOKEN_SECRET,
     JOKE_TOKEN_SECRET,
     RADIO_TOKEN_SECRET,
@@ -359,6 +367,7 @@ impl ConfigService {
         push("openapi.token", "");
         push("search.api_key", "");
         push(MASTER_BRAIN_TOKEN_SECRET, "");
+        push(REALTIME_API_KEY_SECRET, "");
         push(STORY_TOKEN_SECRET, "");
         push(JOKE_TOKEN_SECRET, "");
         push(RADIO_TOKEN_SECRET, "");
@@ -626,6 +635,117 @@ impl ConfigService {
             &payload,
         );
         Ok((cfg, has_token))
+    }
+
+    pub fn realtime(&self) -> Result<RealtimeConfig> {
+        let raw = self.store.config_get(REALTIME_KEY)?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str::<RealtimeConfig>(&s).ok())
+            .unwrap_or_default()
+            .normalized())
+    }
+
+    /// Resolve the effective API key for the S2S realtime provider.
+    ///
+    /// Order:
+    /// 1. Dedicated Vault secret `realtime.api_key`
+    /// 2. For `volc`: reuse existing `tts.api_key` in Vault when TTS is `volc`
+    /// 3. Configured `api_key_env` environment variable (default `VOLC_API_KEY`)
+    pub fn realtime_api_key(&self, cfg: &RealtimeConfig) -> Result<(Option<String>, bool)> {
+        if let Some(k) = self
+            .store
+            .secret_get(REALTIME_API_KEY_SECRET)?
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Ok((Some(k), false));
+        }
+        if matches!(cfg.provider, RealtimeProviderKind::Volc) {
+            let services = self.load().unwrap_or_default();
+            if services.tts.provider == "volc" {
+                if let Some(k) = self
+                    .store
+                    .secret_get("tts.api_key")?
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return Ok((Some(k), true));
+                }
+            }
+        }
+        if !cfg.api_key_env.is_empty() {
+            if let Ok(v) = std::env::var(&cfg.api_key_env) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return Ok((Some(t.to_string()), false));
+                }
+            }
+        }
+        Ok((None, false))
+    }
+
+    pub fn realtime_status(&self) -> Result<serde_json::Value> {
+        let cfg = self.realtime()?;
+        let (key, fallback_tts) = self.realtime_api_key(&cfg)?;
+        let dedicated_set = self
+            .store
+            .secret_get(REALTIME_API_KEY_SECRET)?
+            .is_some_and(|s| !s.trim().is_empty());
+        Ok(serde_json::json!({
+            "enabled": cfg.enabled,
+            "provider": cfg.provider.as_str(),
+            "endpoint": cfg.endpoint,
+            "effective_endpoint": cfg.effective_endpoint(),
+            "model": cfg.model,
+            "effective_model": cfg.effective_model(),
+            "voice": cfg.voice,
+            "effective_voice": cfg.effective_voice(),
+            "idle_timeout_secs": cfg.idle_timeout_secs,
+            "instructions": cfg.instructions,
+            "api_key_env": cfg.api_key_env,
+            "api_key_set": key.is_some(),
+            "dedicated_api_key_set": dedicated_set,
+            "using_tts_key_fallback": fallback_tts,
+            "ready": cfg.is_ready_with_key(key.is_some()),
+            "state": cfg.state_word(key.is_some()),
+        }))
+    }
+
+    pub fn save_realtime(
+        &self,
+        cfg: RealtimeConfig,
+        api_key: Option<&str>,
+        actor: &str,
+    ) -> std::result::Result<serde_json::Value, ConfigError> {
+        let cfg = cfg.normalized();
+        cfg.validate(self.store.allows_loopback_public())?;
+        let json = serde_json::to_string(&cfg).map_err(ConfigError::Json)?;
+        self.store
+            .config_set(REALTIME_KEY, &json)
+            .map_err(ConfigError::Store)?;
+        if let Some(k) = api_key {
+            let trimmed = k.trim();
+            if trimmed.is_empty() {
+                self.store
+                    .secret_delete(REALTIME_API_KEY_SECRET)
+                    .map_err(ConfigError::Store)?;
+            } else {
+                self.store
+                    .secret_set(REALTIME_API_KEY_SECRET, trimmed)
+                    .map_err(ConfigError::Store)?;
+            }
+        }
+        let payload = serde_json::to_value(&cfg).map_err(ConfigError::Json)?;
+        let _ = append_history(
+            &self.store,
+            actor,
+            REALTIME_KEY,
+            &format!(
+                "realtime updated (enabled={}, provider={})",
+                cfg.enabled,
+                cfg.provider.as_str()
+            ),
+            &payload,
+        );
+        self.realtime_status().map_err(ConfigError::Store)
     }
 
     pub fn search_status(&self) -> Result<SearchStatus> {

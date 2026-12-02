@@ -230,16 +230,42 @@ impl ManagementRuntime {
         Some((d["volume"].as_f64()?, d["volume_seq"].as_u64().unwrap_or(0)))
     }
 
-    /// `(effective mode, hub arrival sequence of the ModeReport that said it)`.
-    fn current_mode(&self, device: &str) -> Option<(String, u64)> {
-        let snap = self.voice()?.mode_snapshot();
+    /// Full duplex mode & S2S status snapshot for `device` from `VoicePipeline::mode_snapshot`.
+    /// Returns `None` until the device has delivered at least one confirmed `ModeReport`
+    /// (`duplex_report_seq > 0` and `effective` in `half | full`).
+    fn current_mode_detail(&self, device: &str) -> Option<Value> {
+        let voice = self.voice()?;
+        let snap = voice.mode_snapshot();
         let d = snap["devices"]
             .as_array()?
             .iter()
             .find(|d| d["device"] == json!(device))?;
+        let duplex = d.get("duplex").cloned().unwrap_or(Value::Null);
+        let s2s = d.get("s2s").cloned().unwrap_or(Value::Null);
+        let report_seq = d["duplex_report_seq"].as_u64().unwrap_or(0);
+        let effective = duplex["effective"].as_str()?;
+        if report_seq == 0 || !matches!(effective, "half" | "full") {
+            return None;
+        }
+        Some(json!({
+            "device": device,
+            "capability": duplex["capability"].as_str().unwrap_or("unknown"),
+            "requested": duplex["requested"].as_str().unwrap_or("unknown"),
+            "negotiated": duplex["negotiated"].as_str().unwrap_or("unknown"),
+            "effective": effective,
+            "s2s_active": s2s["active"].as_bool().unwrap_or(false),
+            "s2s_state": s2s["state"].as_str().unwrap_or("idle"),
+            "s2s_provider": s2s["provider"].as_str(),
+            "report_seq": report_seq,
+        }))
+    }
+
+    /// `(effective mode, hub arrival sequence of the ModeReport that said it)`.
+    fn current_mode(&self, device: &str) -> Option<(String, u64)> {
+        let detail = self.current_mode_detail(device)?;
         Some((
-            d["duplex"]["effective"].as_str()?.to_string(),
-            d["duplex_report_seq"].as_u64().unwrap_or(0),
+            detail["effective"].as_str()?.to_string(),
+            detail["report_seq"].as_u64().unwrap_or(0),
         ))
     }
 
@@ -515,6 +541,95 @@ impl Tool for VolumeReadTool {
 
 // --- duplex mode -----------------------------------------------------------
 
+/// Read-only companion to `system.duplex` (user report 2026-12-02: asking
+/// 「你现在是全双工还是半双工」 had no read tool so the model could not
+/// inspect live duplex/S2S status).
+pub struct ModeReadTool {
+    rt: Arc<ManagementRuntime>,
+}
+
+impl ModeReadTool {
+    pub fn new(rt: Arc<ManagementRuntime>) -> Self {
+        Self { rt }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for ModeReadTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: "system.duplex_reading".into(),
+            service: "system".into(),
+            side_effect: SideEffect::Query,
+            description: "查询音箱当前的对话模式（半双工日常模式 / 全双工实时语音模式）、设备是否支持全双工以及全双工 S2S 会话是否活跃。用户询问「现在是全双工还是半双工」「当前什么模式」「全双工开了吗」时调用；只读不修改模式".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "device": { "type": "string", "description": "设备名或房间；不填优先使用当前发问音箱" }
+                }
+            }),
+        }
+    }
+
+    fn availability(&self) -> Availability {
+        Availability::Ready
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolCtx) -> ToolResult {
+        if ctx.is_cancelled() {
+            return ToolResult::cancelled();
+        }
+        let device = match self
+            .rt
+            .resolve_device_for_ctx(args.get("device").and_then(Value::as_str), ctx)
+        {
+            Ok(d) => d,
+            Err(e) => return ToolResult::failed(DEVICE_NOT_FOUND, e, false),
+        };
+        if let Some(denied) = self.rt.check_lan_exempt_device(&device, ctx) {
+            return denied;
+        }
+        let subject = format!("{}的对话模式", self.rt.label(&device));
+        match self.rt.current_mode_detail(&device) {
+            Some(detail) => {
+                let effective = detail["effective"].as_str().unwrap_or("half");
+                let s2s_active = detail["s2s_active"].as_bool().unwrap_or(false);
+                let shown = if effective == "full" && s2s_active {
+                    "全双工实时聊天模式".to_string()
+                } else if effective == "full" {
+                    "全双工模式".to_string()
+                } else {
+                    "半双工日常模式".to_string()
+                };
+                ToolResult {
+                    status: ToolStatus::Completed,
+                    evidence: Evidence::DeviceConfirmed,
+                    result: Some(detail),
+                    error: None,
+                    fact: Some(fact(subject, "get", Some(shown), true, None)),
+                }
+            }
+            None => ToolResult {
+                status: ToolStatus::Unknown,
+                evidence: Evidence::Unknown,
+                result: Some(json!({ "device": device })),
+                error: Some(ToolError {
+                    code: "DUPLEX_NOT_REPORTED".into(),
+                    retryable: true,
+                    detail: "设备还没有回报当前双工模式".into(),
+                }),
+                fact: Some(fact(
+                    subject,
+                    "get",
+                    None,
+                    false,
+                    Some("设备还没有回报当前双工模式".into()),
+                )),
+            },
+        }
+    }
+}
+
 pub struct ModeTool {
     rt: Arc<ManagementRuntime>,
 }
@@ -532,7 +647,7 @@ impl Tool for ModeTool {
             name: "system.duplex".into(),
             service: "system".into(),
             side_effect: SideEffect::Mutate,
-            description: "切换与音箱的对话模式（half=半双工，full=全双工）。与页面同一个校验与变更记录；结果只认设备的模式回报".into(),
+            description: "切换与音箱的对话模式（half=半双工日常模式，full=全双工 S2S 聊天模式；用户说「开启全双工」「开启聊天模式」「聊聊吧」选 full，说「切回半双工」「结束聊天」「退出全双工」选 half）。与页面同一个校验与变更记录；结果只认设备的模式回报".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -617,13 +732,18 @@ impl Tool for ModeTool {
         };
         let reason = applied["reason"].as_str().map(str::to_string);
         match self.rt.wait_for_mode(&device, mode, baseline_seq).await {
-            ModeWait::Matched => ToolResult {
-                status: ToolStatus::Completed,
-                evidence: Evidence::DeviceConfirmed,
-                result: Some(json!({ "device": device, "mode": mode })),
-                error: None,
-                fact: Some(fact(subject, "switch", Some(value), true, None)),
-            },
+            ModeWait::Matched => {
+                if mode == "full" {
+                    voice.schedule_s2s_start_after_voice_turn(&device);
+                }
+                ToolResult {
+                    status: ToolStatus::Completed,
+                    evidence: Evidence::DeviceConfirmed,
+                    result: Some(json!({ "device": device, "mode": mode })),
+                    error: None,
+                    fact: Some(fact(subject, "switch", Some(value), true, None)),
+                }
+            }
             // The device reported a different effective mode (a capability
             // downgrade): this is a FAILED switch, never "已切换".
             ModeWait::Other(effective) => {
@@ -878,5 +998,37 @@ mod playback_reading_tests {
         assert_eq!(v["state"], json!("idle"));
         assert_eq!(v["replace_answer"], json!(true));
         assert_eq!(v["rendered_answer"], json!("当前没有在播放任何内容。"));
+    }
+
+    #[tokio::test]
+    async fn duplex_reading_reports_device_not_found_when_offline() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let hub = DeviceHub::new();
+        let tasks = Arc::new(crate::task::TaskRegistry::new(store.clone()));
+        let rt = ManagementRuntime::new(store.clone(), hub.clone());
+        let env_factory: crate::voice::EnvFactory = Arc::new(|| Err("no env".into()));
+        let tts_factory: crate::voice::TtsFactory = Arc::new(|| Err("no tts".into()));
+        let asr_factory: crate::voice::AsrFactory = Arc::new(|| Err("no asr".into()));
+        let voice = VoicePipeline::new(
+            hub,
+            store,
+            tasks,
+            env_factory,
+            tts_factory,
+            asr_factory,
+            std::env::temp_dir(),
+        );
+        rt.attach_voice(&voice);
+        let tool = ModeReadTool::new(rt);
+        assert_eq!(tool.descriptor().name, "system.duplex_reading");
+        let ctx = ToolCtx::new(
+            "task-d1",
+            "call-d1",
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .with_provenance(Some("dot2-d".into()), None);
+        let res = tool.execute(json!({}), &ctx).await;
+        assert_eq!(res.status, ToolStatus::Failed);
+        assert_eq!(res.error.unwrap().code, DEVICE_NOT_FOUND);
     }
 }

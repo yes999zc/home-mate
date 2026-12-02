@@ -31,7 +31,7 @@
      - **每设备会话与音频完全隔离**：独立上下文、「退下」自动归档历史、统一一键清空当前与归档记录（`DELETE /api/v0/devices/{id}/conversation`）、独立播控与打断路由；
      - **分硬件家族独立 KWS 灵敏度**：Dot2（`0.32 / 2.50`）、LX06（`0.20 / 2.50`）、Android（`0.22 / 3.00`）按硬件类型自动隔离，绝不互相覆盖污染，单设备手动调优优先；
      - **更自然的低延迟交互**：一语直达 `wake_dur_ms` 精准切片、唤醒应答尾音桥接、本地退出词毫秒级打断；安全边界支持家庭 Bearer Token 与局域网私网免密豁免（`lan_gateway_exempt`）。
-     - *（透明说明：日常默认采用稳定的半双工模式 + 唤醒词/本地退出词播中打断；**全双工模式仍在持续开发中**，控制台与 Android 客户端均已明确标注「开发中」。）*
+     - **v0.4.0 重磅更新：按需全双工实时语音聊天模式（S2S）+ 小脑桥接**：日常默认保持稳定半双工（`hm-core` + 本地 KWS + 家庭主脑），对音箱说 **“开启聊天模式” / “开启全双工”**（或在控制台 / Android 端点击切换）即可进入 **全双工端到端实时语音聊天**（支持火山豆包实时语音 3.0 `1.2.6.1` 与 OpenAI Realtime 协议兼容本地服务）；在 Echo Dot 2、小米 LX06 256 MB 与 Android 三端实机验收 **~18–19 ms 播中随时打断 + 硬件参考回声门控（`audio_chunk.echo_gated`）+ 160 ms 抢话前滚零吞字**，通过唯一桥接工具 `dispatch_home_command` 无缝回连 Home Assistant 控家、音乐、提醒、天气与家庭主脑，并支持实时双工状态查询（`system.duplex_reading`）与「退下吧」毫秒级退场。
 
 > [!IMPORTANT]
 > **硬件研究用途声明与自研定制音箱计划**
@@ -76,11 +76,11 @@ flowchart TD
     LX06 --> L0["前提：open-xiaoai 开 Root SSH → 查 MemTotal"]
     L0 -->|"≥ 180,000 kB (256 MB · 已实机验收)"| L256["本机满血双唤醒（无需 NAS）<br/>👉 轨道 A1 &amp; LX06 AI 提示词"]
     L0 -->|"< 180,000 kB (128 MB · 实验性)"| L128{"实验性支持：家里有常开 NAS 吗？"}
-    L128 -->|"有（实验性 --thin）"| LThin["轨道 C 全量 Docker Core + v0.0.57 --thin（实验性）<br/>👉 轨道 A2 &amp; LX06 AI 提示词"]
-    L128 -->|"无（不推荐日常使用）"| LAsr["v0.0.57 --standalone-asr（内存极紧·仅作实验参考）<br/>👉 轨道 A3（更推荐 256 MB 或安卓终端）"]
+    L128 -->|"有（实验性 --thin）"| LThin["轨道 C 全量 Docker Core + v0.1.0 --thin（实验性）<br/>👉 轨道 A2 &amp; LX06 AI 提示词"]
+    L128 -->|"无（不推荐日常使用）"| LAsr["v0.1.0 --standalone-asr（内存极紧·仅作实验参考）<br/>👉 轨道 A3（更推荐 256 MB 或安卓终端）"]
 
     Android --> A1["前提：轨道 C 在 NAS/电脑跑全量 Docker Core（或连已有音箱 Core 做管理）"]
-    A1 --> A2["安装 v2.3.19 签名 APK（64位手机 full-arm64 / 32位86屏·R1 universal / 遥控 slim）"]
+    A1 --> A2["安装 v2.4.0 签名 APK（64位手机 full-arm64 / 32位86屏·R1 universal / 遥控 slim）"]
     A2 --> A3["UDP :8933 一键发现配对 → 立即开口<br/>👉 轨道 C (Docker) + 轨道 D (Android)"]
 ```
 
@@ -92,14 +92,14 @@ flowchart TD
 | **小米小爱 Pro (`LX06`, 256 MB · 已实机验收)** | `open-xiaoai` 开 Root SSH，`MemTotal ≥ 180,000 kB` | 音箱本体 `hm-core --slim` + `hm-gateway` + `hm-kws`（免刷机双系统） | **不需要**（100% 音箱本体运行） | [轨道 A (LX06)](#轨道-a小米小爱音箱-pro-lx06--256-mb--128-mb-自适应免刷机部署) |
 | **小米小爱 Pro (`LX06`, 128 MB · 实验性有 NAS)** | `open-xiaoai` 开 Root SSH + 局域网 NAS 全量 Docker Core | 实验性 **瘦网关**（`--thin`）→ **NAS 全量 Docker `hm-core`** *(维护者暂未在 128 MB 真机验收，请降低预期)* | **需要** | [轨道 A](#轨道-a小米小爱音箱-pro-lx06--256-mb--128-mb-自适应免刷机部署) + [轨道 C](#轨道-cnas--服务器全量-docker-部署128-mb-lx06-与全屋安卓终端中枢) |
 | **小米小爱 Pro (`LX06`, 128 MB · 无 NAS 不推荐)** | `open-xiaoai` 开 Root SSH，`/data ≥ 5.5 MiB` | 实验性 **纯 ASR 模式**（`--standalone-asr`）：开机仅剩 ~51 MiB 内存，极易高负载卡顿与唤醒困难 | **不需要** *(不推荐日常折腾)* | [轨道 A (LX06)](#轨道-a小米小爱音箱-pro-lx06--256-mb--128-mb-自适应免刷机部署) |
-| **安卓带屏音箱 / 86 屏 / 平板 / 废旧手机 / 斐讯 R1** | Android 5–16（零硬件刷机！） | **NAS / 电脑全量 Docker `hm-core`** + **Android 通用 APK**（`v2.3.19`） | **需要** *(或仅管理模式连音箱 Core)* | [轨道 C](#轨道-cnas--服务器全量-docker-部署128-mb-lx06-与全屋安卓终端中枢) + [轨道 D](#轨道-dandroid-通用终端带屏音箱--86-墙面屏--平板--废旧安卓手机) |
+| **安卓带屏音箱 / 86 屏 / 平板 / 废旧手机 / 斐讯 R1** | Android 5–16（零硬件刷机！） | **NAS / 电脑全量 Docker `hm-core`** + **Android 通用 APK**（`v2.4.0`） | **需要** *(或仅管理模式连音箱 Core)* | [轨道 C](#轨道-cnas--服务器全量-docker-部署128-mb-lx06-与全屋安卓终端中枢) + [轨道 D](#轨道-dandroid-通用终端带屏音箱--86-墙面屏--平板--废旧安卓手机) |
 
 > [!WARNING]
 > **关于 128 MB 批次小米 LX06（`MemTotal < 180,000 kB`）的如实说明（请降低预期）**：
 > 维护者手头目前只有并长期验收了 **256 MB 批次 LX06**，**所有 128 MB 模式目前均属实验性支持，尚未经过 128 MB 真机压测与验收**。128 MB 批次跑完原厂小爱服务后可用内存仅剩约 **51 MiB**；已有 128 MB 真机社区用户反馈，在保留原厂小爱共存的情况下容易出现 **卡顿、CPU load 严重过载、内存吃紧、唤醒困难（甚至连原厂“小爱同学”都变难唤醒）**。
 > - **无 NAS 单机模式（`--standalone-asr`）不推荐日常使用**：`/tmp` 是内存盘，解包 `hm-core`（~13.6 MiB）+ 运行态会把剩余内存压到极限，容易触发闪存反复换页导致卡死；仅保留作实验参考。
 > - **有 NAS 瘦网关模式（`--thin`）属实验性**：虽然音箱端内存占用低得多，但当前网关仍与原厂小爱共用麦克风且待机期默认运行实时采音/AEC、缺少本机 KWS，流畅度与唤醒体验仍明显不如 256 MB 批次。
-> - **务实建议**：想体验稳定顺滑的 LX06 双唤醒，**强烈建议使用 256 MB 批次**；如果手头只有 128 MB 且不想折腾调优，用闲置安卓手机 / 平板 / 86 墙面屏跑 **Android APK（`v2.3.19`）+ NAS Docker Core** 体验会好得多（已装到 128 MB LX06 随时可执行 `rm -rf /data/hm /data/init.sh && reboot` 一键恢复纯原厂）。
+> - **务实建议**：想体验稳定顺滑的 LX06 双唤醒，**强烈建议使用 256 MB 批次**；如果手头只有 128 MB 且不想折腾调优，用闲置安卓手机 / 平板 / 86 墙面屏跑 **Android APK（`v2.4.0`）+ NAS Docker Core** 体验会好得多（已装到 128 MB LX06 随时可执行 `rm -rf /data/hm /data/init.sh && reboot` 一键恢复纯原厂）。
 
 ---
 
@@ -210,13 +210,13 @@ python3 -m http.server 18089 --directory build/lx06 &
 
 # 情况 A2：128 MB 小内存批次 + 有 NAS（推荐，免编译下载瘦网关包直连 NAS 全量 Docker Core）
 mkdir -p build/lx06 && for f in hm-lx06-thin.tar.xz hm-lx06-thin.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.57/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.0/$f" -o "build/lx06/$f"
 done && chmod +x build/lx06/init.sh build/lx06/unxz
 ./deploy/lx06/install-lx06.sh --thin --device-ip 192.168.1.50 --core-addr 192.168.1.10:8932 --device-id lx06-living --core-token "<TOKEN>"
 
 # 情况 A3：128 MB 小内存批次 + 无 NAS（单机纯 ASR 尝鲜，免编译下载主包，不跑本地 KWS）
 mkdir -p build/lx06 && for f in hm-bundle.tar.xz hm-bundle.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.57/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.0/$f" -o "build/lx06/$f"
 done && chmod +x build/lx06/init.sh build/lx06/unxz
 ./deploy/lx06/install-lx06.sh --standalone-asr --device-ip 192.168.1.50 --device-id lx06-standalone
 ```

@@ -7,7 +7,15 @@
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { getAuthStatus, getStatus, isAbort, postChat, provisionAuth, resolveWifiProvisioningForDevice } from '../api'
+import {
+  getAuthStatus,
+  getRealtimeConfig,
+  getStatus,
+  isAbort,
+  postChat,
+  provisionAuth,
+  resolveWifiProvisioningForDevice,
+} from '../api'
 import { authToken, setAuthToken } from '../auth'
 import { t } from '../i18n'
 import { useResource } from '../hooks/useResource'
@@ -46,11 +54,12 @@ const status = useResource(
   (signal) => getStatus({ signal, device: wifiId.value || selected.value?.device || undefined }),
   { timeoutMs: 6000, retries: 1 },
 )
+const realtime = useResource((signal) => getRealtimeConfig({ signal }), { timeoutMs: 5000, retries: 0 })
 const provisioning = ref(false)
 const authError = ref('')
 
 async function reload(): Promise<void> {
-  await Promise.all([auth.load(), status.load(), refreshDevices()])
+  await Promise.all([auth.load(), status.load(), realtime.load(), refreshDevices()])
 }
 void reload()
 
@@ -128,6 +137,18 @@ const llm = computed(() => status.data.value?.services.llm ?? null)
 const asr = computed(() => status.data.value?.services.asr ?? null)
 const tts = computed(() => status.data.value?.services.tts ?? null)
 const voiceReady = computed(() => !!asr.value?.configured && !!tts.value?.configured)
+const realtimeSummary = computed(() => {
+  const rt = realtime.data.value
+  if (!rt) return t('setupS2sUnconfigured')
+  if (rt.ready) {
+    return t('setupS2sReady', {
+      provider: rt.provider,
+      model: rt.effective_model || rt.model || '-',
+    })
+  }
+  if (!rt.enabled) return t('setupS2sDisabled')
+  return t('setupS2sUnconfigured')
+})
 
 const wifiNotice = computed(() => {
   const resolved = resolveWifiProvisioningForDevice(
@@ -350,9 +371,25 @@ const firstError = computed(() => status.error.value)
         <RouterLink to="/services" class="wiz__link">{{ t('setupOpenServices') }}</RouterLink>
       </div>
 
+      <div class="s2s-card" role="region" :aria-label="t('setupS2sTitle')">
+        <div class="s2s-card__head">
+          <strong>{{ t('setupS2sTitle') }}</strong>
+          <span class="s2s-card__state" :class="{ 's2s-card__state--ok': realtime.data.value?.ready }">
+            {{ realtimeSummary }}
+          </span>
+        </div>
+        <p>{{ t('setupS2sBody') }}</p>
+        <div class="s2s-card__links">
+          <RouterLink to="/services" class="wiz__link">{{ t('setupS2sConfigureLink') }}</RouterLink>
+          <RouterLink to="/interaction" class="wiz__link">{{ t('setupS2sInteractionLink') }}</RouterLink>
+        </div>
+      </div>
+
       <p class="page__optional">
         {{ t('setupOptionalHint') }}
         <RouterLink to="/services">{{ t('setupOpenServices') }}</RouterLink>
+        /
+        <RouterLink to="/interaction">{{ t('setupOpenInteraction') }}</RouterLink>
         /
         <RouterLink to="/tools">{{ t('setupOpenTools') }}</RouterLink>.
       </p>
@@ -475,6 +512,40 @@ const firstError = computed(() => status.error.value)
 }
 
 .voice-check__list {
+  display: flex;
+  gap: var(--sp-4);
+  flex-wrap: wrap;
+}
+
+.s2s-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  border-radius: var(--r-md);
+  font-size: var(--fs-sm);
+}
+
+.s2s-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.s2s-card__state {
+  color: var(--muted);
+  font-size: var(--fs-xs);
+}
+
+.s2s-card__state--ok {
+  color: var(--ok);
+}
+
+.s2s-card__links {
   display: flex;
   gap: var(--sp-4);
   flex-wrap: wrap;

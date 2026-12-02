@@ -242,4 +242,8 @@ export default {
   followTone: '关窗播报',
   followToneHint: '开启后，跟随窗超时使用「短语」卡的「关窗播报词」；主动退出使用该卡的「退下应答词」，两者独立设置。',
   duplexReason: '协商说明',
+  s2sActiveBadge: 'S2S 聊天中',
+  s2sStartBtn: '开启 S2S 聊天',
+  s2sStopBtn: '结束 S2S 回半双工',
+  s2sMeta: '引擎：{provider} · 对话轮次：{turns} · 小脑执行：{tools}',
 } as const

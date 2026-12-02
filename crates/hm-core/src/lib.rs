@@ -24,6 +24,7 @@ pub mod memory;
 pub mod mic;
 pub mod mics;
 pub mod net;
+pub mod realtime;
 pub mod release;
 pub mod reminder;
 pub mod run_housekeeper;

@@ -380,6 +380,7 @@ fn audio_chunk_frame(device: &str, pcm_b64: String, ts: u64, seq: u64) -> Gatewa
         layout: "mono".into(),
         vad_speech: None,
         vad_prob: None,
+        echo_gated: None,
     }
 }
 

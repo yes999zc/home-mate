@@ -18,6 +18,7 @@ impl VoicePipeline {
         self.feed_chunk_with_vad(device, pcm, sample_rate, channels, ts, provenance, None);
     }
 
+    #[cfg(test)]
     pub(super) fn feed_chunk_with_vad(
         self: &Arc<Self>,
         device: String,
@@ -36,6 +37,7 @@ impl VoicePipeline {
             ts,
             provenance,
             remote_vad,
+            None,
             0,
         );
     }
@@ -50,6 +52,7 @@ impl VoicePipeline {
         ts: u64,
         provenance: crate::gateway::InputProvenance,
         remote_vad: Option<bool>,
+        echo_gated: Option<bool>,
         seq: u64,
     ) {
         let chunk_hook =
@@ -150,6 +153,25 @@ impl VoicePipeline {
         };
         if muted {
             return; // hardware mute: nothing usable can arrive
+        }
+        // Full-duplex S2S chat port: stream post-AEC 16 kHz PCM directly to the
+        // active realtime S2S provider (with hardware-reference echo gating)
+        // and bypass half-duplex VAD/ASR.
+        if self.forward_audio_to_s2s(&device, &pcm, channels, sample_rate, remote_vad, echo_gated) {
+            let mut states = crate::lock_or_recover(&self.states, "voice.states");
+            let st = states.entry(device.clone()).or_default();
+            st.last_chunk_ms = Some(now);
+            let span = now.saturating_sub(st.chunk_window_start_ms);
+            if st.chunk_window_start_ms == 0 {
+                st.chunk_window_start_ms = now;
+            } else if span >= 1000 {
+                st.chunks_per_sec =
+                    Some(st.chunk_window_count as f64 * 1000.0 / span.max(1) as f64);
+                st.chunk_window_start_ms = now;
+                st.chunk_window_count = 0;
+            }
+            st.chunk_window_count += 1;
+            return;
         }
         match barge_phase {
             BargePhase::Stopped(utterance_from) => {

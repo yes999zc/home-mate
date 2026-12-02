@@ -241,6 +241,7 @@ pub fn build_config_document(state: &AppState, include_secrets: bool) -> Result<
             "timeout_ms": state.master_brain.config().0.timeout_ms,
             "bearer_token_set": state.master_brain.config().1.is_some(),
         },
+        "realtime": state.config.realtime_status().map_err(|e| e.to_string())?,
         "story": personal_doc(crate::config::STORY_KEY, crate::config::STORY_TOKEN_SECRET),
         "joke": personal_doc(crate::config::JOKE_KEY, crate::config::JOKE_TOKEN_SECRET),
         "radio": personal_doc(crate::config::RADIO_KEY, crate::config::RADIO_TOKEN_SECRET),
@@ -367,6 +368,10 @@ pub struct ConfigImportBody {
     /// Bearer token travels in `secrets["master_brain_token"]` only (`?secrets=1` backups).
     #[serde(default)]
     pub master_brain: Option<Value>,
+    /// Full-duplex S2S realtime voice chat config.
+    /// Dedicated API key travels in `secrets["realtime.api_key"]` only (`?secrets=1` backups).
+    #[serde(default)]
+    pub realtime: Option<Value>,
     /// Personal media & learning endpoints (`story`, `joke`, `radio`, `learning`).
     #[serde(default)]
     pub story: Option<Value>,
@@ -683,6 +688,14 @@ fn prevalidate_config_import(
                 .normalized();
         cfg.validate(allow_loopback)
             .map_err(|e| bad_section("master_brain", e))?;
+    }
+    if let Some(rt) = &body.realtime {
+        let cfg: crate::config::RealtimeConfig =
+            serde_json::from_value::<crate::config::RealtimeConfig>(rt.clone())
+                .map_err(|e| bad_section("realtime", e))?
+                .normalized();
+        cfg.validate(allow_loopback)
+            .map_err(|e| bad_section("realtime", e))?;
     }
     for (name, val_opt) in [
         (crate::config::STORY_KEY, &body.story),
@@ -1080,6 +1093,23 @@ pub async fn apply_config_import(
                 .save_master_brain(cfg, tok.as_deref(), actor)
                 .map_err(|e| bad_section("master_brain", e))?;
             applied.push("master_brain".into());
+        }
+
+        if let Some(rt) = &body.realtime {
+            let cfg: crate::config::RealtimeConfig = serde_json::from_value(rt.clone())
+                .map_err(|e| bad_section("realtime", e))?;
+            let key = secret(crate::config::REALTIME_API_KEY_SECRET);
+            if key.is_none() && rt["dedicated_api_key_set"].as_bool().unwrap_or(false) {
+                warnings.push(
+                    "realtime: backup had a stored api_key but no secret value; the current stored api_key was kept"
+                        .into(),
+                );
+            }
+            state
+                .config
+                .save_realtime(cfg, key.as_deref(), actor)
+                .map_err(|e| bad_section("realtime", e))?;
+            applied.push("realtime".into());
         }
 
         for (key, secret_key, val_opt) in [

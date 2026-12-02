@@ -202,3 +202,75 @@ pub(in crate::api) async fn config_master_brain_test(
 ) -> Json<Value> {
     Json(state.master_brain.test_connection().await)
 }
+
+#[derive(Deserialize)]
+pub(in crate::api) struct RealtimePut {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    provider: Option<crate::config::RealtimeProviderKind>,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    voice: Option<String>,
+    #[serde(default)]
+    idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    /// Write-only API key stored in Vault (`realtime.api_key`). Empty string clears it
+    /// (letting `volc` fall back to `tts.api_key` / `VOLC_API_KEY`).
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+pub(in crate::api) async fn config_realtime_get(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(
+        state
+            .config
+            .realtime_status()
+            .unwrap_or_else(|e| json!({ "error": e.to_string() })),
+    )
+}
+
+pub(in crate::api) async fn config_realtime_put(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<RealtimePut>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let existing = state.config.realtime().unwrap_or_default();
+    let cfg = crate::config::RealtimeConfig {
+        enabled: body.enabled,
+        provider: body.provider.unwrap_or(existing.provider),
+        endpoint: body.endpoint.unwrap_or(existing.endpoint),
+        model: body.model.unwrap_or(existing.model),
+        voice: body.voice.unwrap_or(existing.voice),
+        idle_timeout_secs: body.idle_timeout_secs.unwrap_or(existing.idle_timeout_secs),
+        instructions: body.instructions.unwrap_or(existing.instructions),
+        api_key_env: body.api_key_env.unwrap_or(existing.api_key_env),
+    };
+    let status = state
+        .config
+        .save_realtime(cfg, body.api_key.as_deref(), "console")
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+        })?;
+    Ok(Json(status))
+}
+
+pub(in crate::api) async fn config_realtime_test(
+    State(state): State<Arc<AppState>>,
+) -> Json<Value> {
+    let cfg = state.config.realtime().unwrap_or_default();
+    let key = state
+        .config
+        .realtime_api_key(&cfg)
+        .ok()
+        .and_then(|(k, _)| k);
+    Json(crate::realtime::test_connection(&cfg, key.as_deref()).await)
+}

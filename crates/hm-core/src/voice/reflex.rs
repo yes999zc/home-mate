@@ -826,6 +826,16 @@ impl VoicePipeline {
                 self.note("keyword_ignored", json!({"device":device,"keyword":keyword,"reason":"self_heard_retreat_overlap"}));
                 return;
             }
+            self.cancel_pending_s2s_start(device);
+            if self.is_s2s_active(device) {
+                self.stop_s2s_session(device, "kws_retreat", true);
+                self.bump_reflex(device, keyword, true);
+                self.note(
+                    "reflex_retreat",
+                    json!({"device":device,"keyword":keyword,"via":"keyword","s2s_exit":true}),
+                );
+                return;
+            }
             if !self.has_active_session_or_playback(device) {
                 self.bump_reflex(device, keyword, false);
                 if let Some(st) =
@@ -860,6 +870,17 @@ impl VoicePipeline {
                 self.note("reflex_retreat", json!({"device":device,"keyword":keyword,"via":"keyword",
                     "precondition":{"listening":listening,"bookmark":bookmark,"idle":!listening && !bookmark}}));
             }
+            return;
+        }
+        if self.is_s2s_active(device) {
+            self.bump_reflex(device, keyword, false);
+            if let Some(st) = crate::lock_or_recover(&self.states, "voice.states").get_mut(device) {
+                st.keyword_ignored += 1;
+            }
+            self.note(
+                "keyword_ignored",
+                json!({ "device": device, "keyword": keyword, "reason": "s2s_active", "fed_ms": fed_ms }),
+            );
             return;
         }
         let enabled = crate::lock_or_recover(&self.settings, "voice.settings")
@@ -1437,6 +1458,10 @@ impl VoicePipeline {
         match intent {
             interaction::KeywordIntent::Wake => Ok(json!({ "note": "wake uses the matrix path" })),
             interaction::KeywordIntent::Retreat => {
+                if self.is_s2s_active(device) {
+                    self.stop_s2s_session(device, "text_retreat", true);
+                    return Ok(json!({ "s2s_exit": true }));
+                }
                 if !self.has_active_session_or_playback(device) {
                     return Err("reflex_precondition:no_session");
                 }
@@ -1784,6 +1809,12 @@ impl VoicePipeline {
         residual_db: f32,
         ref_locked: bool,
     ) {
+        if self.is_s2s_active(device) {
+            // While an S2S realtime chat session is active, interruption is driven
+            // directly by the S2S provider on the continuous post-AEC audio stream;
+            // ignore legacy half-duplex acoustic BargeIn state-machine transitions.
+            return;
+        }
         let (enabled, protect_ms) = {
             let s = crate::lock_or_recover(&self.settings, "voice.settings");
             let eff = s.effective_for(device);

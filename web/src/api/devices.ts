@@ -212,6 +212,19 @@ export interface ModeDevice {
   media_guard?: { play_id: string; connection_generation: number; uncertain: boolean; last_media_end_ms: number | null; guard_remaining_ms: number } | null
   device: string
   duplex: { capability: string; requested: string; negotiated: string; effective: string }
+  s2s?: {
+    active: boolean
+    state: string
+    generation: number
+    provider: string | null
+    session_id: string | null
+    started_at_ms: number | null
+    last_activity_ms: number | null
+    idle_timeout_secs: number | null
+    turns: number
+    tool_dispatches: number
+    last_error: string | null
+  }
   aec?: { owner: string; reference: string } | null
   muted?: boolean | null
   mute_source?: string | null

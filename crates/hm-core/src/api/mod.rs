@@ -654,6 +654,14 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(config_master_brain_test),
         )
         .route(
+            "/api/v0/config/services/realtime",
+            get(config_realtime_get).put(config_realtime_put),
+        )
+        .route(
+            "/api/v0/config/services/realtime/test",
+            post(config_realtime_test),
+        )
+        .route(
             "/api/v0/config/services/search",
             get(config_search_get).put(config_search_put),
         )
@@ -803,6 +811,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v0/session/close", post(session_close))
         .route("/api/v0/prompts", put(prompts_put))
         .route("/api/v0/mode/{device}", put(mode_put))
+        .route("/api/v0/voice/s2s/{device}/start", post(voice_s2s_start))
+        .route("/api/v0/voice/s2s/{device}/stop", post(voice_s2s_stop))
         .route("/api/v0/voice/log", get(voice_log))
         .route("/api/v0/voice/events", get(voice_events))
         .route(

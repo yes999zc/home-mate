@@ -258,25 +258,28 @@ mod tests {
             layout: "mono".into(),
             vad_speech: None,
             vad_prob: None,
+            echo_gated: None,
         };
         let line = serde_json::to_string(&g).unwrap();
         assert!(line.starts_with("{\"type\":\"audio_chunk\""), "{line}");
         assert!(
-            !line.contains("vad_speech"),
-            "None vad fields omitted on wire: {line}"
+            !line.contains("vad_speech") && !line.contains("echo_gated"),
+            "None optional AudioChunk fields omitted on wire: {line}"
         );
         assert_eq!(serde_json::from_str::<GatewayFrame>(&line).unwrap(), g);
 
-        // Stage 2: AudioChunk with optional gateway neural VAD fields parses cleanly.
-        let with_vad = r#"{"type":"audio_chunk","device":"lx06","ts":1,"seq":2,"pcm_b64":"AAA=","format":"s16le","sample_rate":16000,"channels":1,"layout":"mono","vad_speech":true,"vad_prob":0.91}"#;
+        // Stage 2: AudioChunk with optional gateway neural VAD & echo_gated fields parses cleanly.
+        let with_vad = r#"{"type":"audio_chunk","device":"lx06","ts":1,"seq":2,"pcm_b64":"AAA=","format":"s16le","sample_rate":16000,"channels":1,"layout":"mono","vad_speech":true,"vad_prob":0.91,"echo_gated":true}"#;
         match serde_json::from_str::<GatewayFrame>(with_vad).unwrap() {
             GatewayFrame::AudioChunk {
                 vad_speech,
                 vad_prob,
+                echo_gated,
                 ..
             } => {
                 assert_eq!(vad_speech, Some(true));
                 assert_eq!(vad_prob, Some(0.91));
+                assert_eq!(echo_gated, Some(true));
             }
             other => panic!("expected AudioChunk, got {other:?}"),
         }

@@ -270,7 +270,69 @@ pub(super) async fn mode_put(
             Json(json!({ "error": format!("unknown device '{device}'") })),
         ));
     }
-    apply_mode_put(&state, &device, body)
+    let want_full = body.duplex_requested.as_deref() == Some("full");
+    let mut resp = apply_mode_put(&state, &device, body)?;
+    if want_full && state.config.realtime().is_ok_and(|c| c.is_ready()) {
+        match state.voice.start_s2s_session(&device, "console_mode").await {
+            Ok(s2s_snap) => {
+                if let Some(obj) = resp.0.as_object_mut() {
+                    obj.insert("s2s".into(), s2s_snap);
+                }
+            }
+            Err(err) => {
+                state
+                    .voice
+                    .revert_duplex_to_half(&device, "console_s2s_start_failed");
+                if let Some(obj) = resp.0.as_object_mut() {
+                    obj.insert("s2s_error".into(), json!(err));
+                }
+            }
+        }
+    }
+    Ok(resp)
+}
+
+pub(super) async fn voice_s2s_start(
+    State(state): State<Arc<AppState>>,
+    Path(device): Path<String>,
+    lan_exempt: Option<axum::Extension<super::LanExemptUnauthenticated>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    super::reject_lan_exempt_loopback_device(&state, lan_exempt.as_ref(), &device)?;
+    if !state.hub.device_exists(&device) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("unknown device '{device}'") })),
+        ));
+    }
+    match state.voice.start_s2s_session(&device, "api").await {
+        Ok(snap) => Ok(Json(json!({ "ok": true, "device": device, "s2s": snap }))),
+        Err(e) => {
+            // The live ModeSet(full) may already be on the wire: put the speaker
+            // back to everyday half duplex instead of leaving it half-negotiated.
+            if !state.voice.is_s2s_active(&device) {
+                state
+                    .voice
+                    .revert_duplex_to_half(&device, "api_s2s_start_failed");
+            }
+            Err((StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))
+        }
+    }
+}
+
+pub(super) async fn voice_s2s_stop(
+    State(state): State<Arc<AppState>>,
+    Path(device): Path<String>,
+    lan_exempt: Option<axum::Extension<super::LanExemptUnauthenticated>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    super::reject_lan_exempt_loopback_device(&state, lan_exempt.as_ref(), &device)?;
+    if !state.hub.device_exists(&device) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("unknown device '{device}'") })),
+        ));
+    }
+    let out = state.voice.stop_s2s_session(&device, "api_stop", true);
+    Ok(Json(out))
 }
 
 fn apply_mode_put(

@@ -327,6 +327,7 @@ async fn p0_1_keyword_awaits_preceding_preroll_audio_drain_before_sampling_curso
             pcm_b64: loud_b64.clone(),
             vad_speech: None,
             vad_prob: None,
+            echo_gated: None,
         });
         seq += 1;
     }
@@ -385,6 +386,7 @@ async fn p0_1_keyword_awaits_preceding_preroll_audio_drain_before_sampling_curso
             pcm_b64: quiet_b64.clone(),
             vad_speech: None,
             vad_prob: None,
+            echo_gated: None,
         });
         seq += 1;
     }

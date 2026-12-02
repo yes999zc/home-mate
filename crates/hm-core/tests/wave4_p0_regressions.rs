@@ -339,6 +339,7 @@ impl MockGw {
                 layout: "mono".into(),
                 vad_speech: None,
                 vad_prob: None,
+                echo_gated: None,
             });
         }
     }

@@ -5,7 +5,7 @@
  * interaction matrix will read and never derives it.
  */
 import { ref } from 'vue'
-import { putMode, type ModeDevice, type ModeSnapshot } from '../../api'
+import { putMode, startS2sChat, stopS2sChat, type ModeDevice, type ModeSnapshot } from '../../api'
 import { t } from '../../i18n'
 import { useSave } from '../../hooks/useSave'
 import Panel from '../Panel.vue'
@@ -24,8 +24,30 @@ const reasons = ref<Record<string, string>>({})
 async function request(device: ModeDevice, value: 'half' | 'full'): Promise<void> {
   reasons.value = { ...reasons.value, [device.device]: '' }
   await run(async () => {
-    const result = await putMode(device.device, { duplex_requested: value })
-    reasons.value = { ...reasons.value, [device.device]: result.reason ?? '' }
+    const result = await putMode(device.device, { duplex_requested: value }) as {
+      reason?: string
+      s2s_error?: string
+    }
+    reasons.value = {
+      ...reasons.value,
+      [device.device]: result.s2s_error || result.reason || '',
+    }
+    await props.refresh()
+  })
+}
+
+async function startS2s(device: ModeDevice): Promise<void> {
+  reasons.value = { ...reasons.value, [device.device]: '' }
+  await run(async () => {
+    await startS2sChat(device.device)
+    await props.refresh()
+  })
+}
+
+async function stopS2s(device: ModeDevice): Promise<void> {
+  reasons.value = { ...reasons.value, [device.device]: '' }
+  await run(async () => {
+    await stopS2sChat(device.device)
     await props.refresh()
   })
 }
@@ -42,7 +64,20 @@ async function request(device: ModeDevice, value: 'half' | 'full'): Promise<void
         <Pill :tone="device.duplex.effective === 'full' ? 'ok' : 'info'" size="sm" mono>
           {{ t('duplexEffective') }}: {{ device.duplex.effective }}
         </Pill>
+        <Pill v-if="device.s2s?.active" tone="ok" size="sm">
+          {{ t('s2sActiveBadge') }}
+        </Pill>
       </div>
+
+      <p v-if="device.s2s?.active" class="duplex__reason">
+        {{
+          t('s2sMeta', {
+            provider: device.s2s.provider ?? '-',
+            turns: device.s2s.turns,
+            tools: device.s2s.tool_dispatches,
+          })
+        }}
+      </p>
 
       <div class="duplex__grid">
         <StatTile :label="t('duplexCapability')" :value="device.duplex.capability" tone="muted" />
@@ -67,6 +102,24 @@ async function request(device: ModeDevice, value: 'half' | 'full'): Promise<void
           @click="request(device, 'half')"
         >
           {{ t('requestHalf') }}
+        </button>
+        <button
+          v-if="!device.s2s?.active"
+          type="button"
+          class="btn"
+          :disabled="busy"
+          @click="startS2s(device)"
+        >
+          {{ t('s2sStartBtn') }}
+        </button>
+        <button
+          v-else
+          type="button"
+          class="btn"
+          :disabled="busy"
+          @click="stopS2s(device)"
+        >
+          {{ t('s2sStopBtn') }}
         </button>
         <span v-if="reasons[device.device]" class="duplex__reason">
           {{ t('duplexReason') }}: {{ reasons[device.device] }}

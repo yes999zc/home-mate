@@ -2050,6 +2050,7 @@ impl DeviceHub {
                 origin,
                 vad_speech,
                 vad_prob,
+                echo_gated,
             } => {
                 let provenance = InputProvenance {
                     origin,
@@ -2156,6 +2157,7 @@ impl DeviceHub {
                     layout,
                     provenance,
                     remote_vad,
+                    echo_gated,
                 });
             }
             GatewayFrame::MicReport {

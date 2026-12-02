@@ -350,6 +350,12 @@ pub enum GatewayFrame {
         /// `>= 0.5` when `vad_speech` is omitted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vad_prob: Option<f32>,
+        /// Optional gateway hardware-reference echo gate verdict for
+        /// full-duplex S2S uplink (`Some(true)` = echo-dominated or unverified
+        /// playback/reverb tail; `Some(false)` = clean idle or confirmed
+        /// double-talk; omitted on boards without AEC reference).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        echo_gated: Option<bool>,
     },
     /// v0.2: the gateway reports the mic session state it achieved (answer
     /// to mic_session, and honest transitions when the device drops).
@@ -1039,6 +1045,8 @@ pub enum DeviceEvent {
         layout: String,
         /// Resolved gateway/sidecar neural VAD decision, if provided on the wire.
         remote_vad: Option<bool>,
+        /// Optional gateway hardware-reference echo gate verdict, if provided on the wire.
+        echo_gated: Option<bool>,
     },
     /// v0.2: the gateway's achieved mic state (answer to mic_session).
     MicReport {

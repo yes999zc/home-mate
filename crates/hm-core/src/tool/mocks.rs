@@ -398,6 +398,10 @@ pub fn build_registry(
         super::management::SessionCloseTool::new(management.clone()),
     ))
     .expect("valid unique tool registration");
+    reg.register(std::sync::Arc::new(super::management::ModeReadTool::new(
+        management.clone(),
+    )))
+    .expect("valid unique tool registration");
     reg.register(std::sync::Arc::new(super::management::ModeTool::new(
         management,
     )))

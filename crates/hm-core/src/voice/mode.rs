@@ -951,6 +951,12 @@ impl VoicePipeline {
 
         if let Some(req) = &duplex_requested {
             if !is_global {
+                if req == "half" {
+                    self.cancel_pending_s2s_start(device);
+                    if self.is_s2s_active(device) {
+                        self.stop_s2s_session(device, "mode_set_half", true);
+                    }
+                }
                 // Sent for half too: the device's ModeReport then reflects the
                 // CURRENT request instead of a stale one from a previous set.
                 if self.hub.mode_set(device, req).is_err() {
@@ -1004,7 +1010,7 @@ impl VoicePipeline {
         })
     }
 
-    fn edit_settings_checked(
+    pub(super) fn edit_settings_checked(
         &self,
         actor: &str,
         summary: &str,
@@ -1362,6 +1368,7 @@ impl VoicePipeline {
     }
 
     fn clear_runtime_settings(&self) {
+        self.stop_all_s2s_for_reset();
         {
             let mut states = crate::lock_or_recover(&self.states, "voice.states");
             let mut settings = crate::lock_or_recover(&self.settings, "voice.settings");
@@ -1873,6 +1880,7 @@ impl VoicePipeline {
             .collect();
         for dev in devices.iter_mut() {
             let name = dev["device"].as_str().unwrap_or_default().to_string();
+            dev["s2s"] = self.s2s_snapshot_for(&name);
             let eff = settings.effective_for(&name);
             dev["media_trim_db"] = json!(eff.media_trim_db);
             dev["wake_words"] = json!(eff.wake_words);
