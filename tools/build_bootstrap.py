@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a Home Mate bootstrap seed for one dot2 node (M9.5, 2026-11-14).
 
-Design: docs/d/provision-design-20261114.md §2.1. The seed is the *cold start*
+Design: the provisioning design record, §2.1. The seed is the *cold start*
 of the deployment mainline: `hm-release` cannot bootstrap a bare machine (it
 asks the core for device facts before installing), so an empty node needs the
 minimal runtime chain on disk first, and everything after that goes through

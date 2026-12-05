@@ -191,7 +191,10 @@ pub fn build_config_document(state: &AppState, include_secrets: bool) -> Result<
             .unwrap_or(false)
     };
     let reflex = state.config.reflex().unwrap_or_default();
-    let audio_eq = state.config.audio_eq().unwrap_or_default();
+    let audio_eq = state
+        .config
+        .audio_eq()
+        .unwrap_or_else(|_| state.store.runtime_profile().default_audio_eq());
     let personal_doc = |key: &str, secret_key: &str| {
         let cfg = state.config.personal_endpoint(key).unwrap_or_default();
         let token_set = state
@@ -265,6 +268,11 @@ pub fn build_config_document(state: &AppState, include_secrets: bool) -> Result<
         // sound a household chose.
         "reflex": { "words": reflex.words },
         "audio_eq": { "curve": audio_eq.curve, "bands": audio_eq.bands },
+        // C2 slice 2: per-device tone overrides travel with the household
+        // curve (a user preference, unlike the measured unit acoustics which
+        // never leave their node). Entries for devices the receiving node
+        // does not know are refused at import.
+        "device_audio_eqs": state.config.device_audio_eqs().unwrap_or_default(),
         "devices": state.config.device_meta().unwrap_or_default(),
         "mode": state.voice.settings_snapshot(),
     });
@@ -401,6 +409,11 @@ pub struct ConfigImportBody {
     /// silently clamp.
     #[serde(default)]
     pub audio_eq: Option<Value>,
+    /// C2 slice 2: per-device tone overrides keyed by `stable_id`
+    /// ({ stable_id: { curve, bands } }). Entries for unknown devices are
+    /// refused; a device absent from the map keeps its current override.
+    #[serde(default)]
+    pub device_audio_eqs: Option<serde_json::Map<String, Value>>,
     /// Household labels: { stable_id: { name, room } }.
     #[serde(default)]
     pub devices: Option<serde_json::Map<String, Value>>,
@@ -791,6 +804,14 @@ fn prevalidate_config_import(
         let cfg: crate::config::AudioEqConfig =
             serde_json::from_value(audio_eq.clone()).map_err(|e| bad_section("audio_eq", e))?;
         cfg.validate().map_err(|e| bad_section("audio_eq", e))?;
+    }
+    if let Some(eqs) = &body.device_audio_eqs {
+        for (dev, value) in eqs {
+            let sec = format!("device_audio_eqs.{dev}");
+            let cfg: crate::config::AudioEqConfig =
+                serde_json::from_value(value.clone()).map_err(|e| bad_section(&sec, e))?;
+            cfg.validate().map_err(|e| bad_section(&sec, e))?;
+        }
     }
     Ok(())
 }
@@ -1260,6 +1281,76 @@ pub async fn apply_config_import(
             }
         }
 
+        // C2 slice 2: store the per-device overrides BEFORE the household
+        // layer so the household push below skips exactly the devices that
+        // now carry their own tone. Entries for devices this node does not
+        // know are refused: measured room setup never silently lands on the
+        // wrong unit.
+        if let Some(eqs) = &body.device_audio_eqs {
+            let mut device_eqs_changed = false;
+            let (node_id, _) = state.fleet.self_id(None);
+            for (dev, value) in eqs {
+                if dev != &node_id && !state.hub.device_exists(dev) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": format!(
+                            "device_audio_eqs: unknown device '{dev}' on this node"
+                        ) })),
+                    ));
+                }
+                let cfg: crate::config::AudioEqConfig =
+                    serde_json::from_value(value.clone()).map_err(|e| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": format!("device_audio_eqs.{dev}: {e}") })),
+                        )
+                    })?;
+                let current_override = state
+                    .config
+                    .device_audio_eq(dev)
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": format!("device_audio_eqs.{dev}: {e}") })),
+                        )
+                    })?;
+                if current_override.as_ref() != Some(&cfg) {
+                    state
+                        .config
+                        .save_device_audio_eq(dev, cfg, actor)
+                        .map_err(|e| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "error": format!("device_audio_eqs.{dev}: {e}") })),
+                            )
+                        })?;
+                    applied.push(format!("device_audio_eqs.{dev}"));
+                    device_eqs_changed = true;
+                }
+            }
+            if device_eqs_changed {
+                for dev in eqs.keys() {
+                    // Strict caps rule (PR #340): only a device advertising an
+                    // audio-EQ capability can take a tone at all; it must also
+                    // be online for a live push (reconnect reconciliation
+                    // covers the rest).
+                    let eq_cap = state.hub.device_supports(dev, "config_block_audio_eq")
+                        || state.hub.device_supports(dev, "audio_eq");
+                    if !eq_cap
+                        || !(state
+                            .hub
+                            .device_online_with_cap(dev, "config_block_audio_eq")
+                            || state.hub.device_online_with_cap(dev, "audio_eq"))
+                    {
+                        continue;
+                    }
+                    if let Err(e) = state.voice.push_audio_eq(dev) {
+                        warnings.push(format!("device_audio_eqs: {dev}: {e}"));
+                    }
+                }
+            }
+        }
+
         if let Some(audio_eq) = &body.audio_eq {
             let cfg: crate::config::AudioEqConfig =
                 serde_json::from_value(audio_eq.clone()).map_err(|e| {
@@ -1268,7 +1359,10 @@ pub async fn apply_config_import(
                         Json(json!({ "error": format!("audio_eq: {e}") })),
                     )
                 })?;
-            let current = state.config.audio_eq().unwrap_or_default();
+            let current = state
+                .config
+                .audio_eq()
+                .unwrap_or_else(|_| state.store.runtime_profile().default_audio_eq());
             if cfg != current {
                 state.config.save_audio_eq(cfg, actor).map_err(|e| {
                     (
@@ -1277,12 +1371,26 @@ pub async fn apply_config_import(
                     )
                 })?;
                 applied.push("audio_eq".into());
+                // Only a device advertising an audio-EQ capability
+                // (`config_block_audio_eq`, or the legacy `audio_eq` name)
+                // can take the Core tone; anything else (R1/Android, ESP32)
+                // would ignore the frame silently, so it is skipped instead
+                // of logging a push that never changed the sound.
+                // C2 slice 2: a device with its own override does not follow
+                // the household layer, so the household push must not stomp it.
                 for device in state.hub.audio_out_devices() {
-                    if state.hub.device_online_with_cap(&device, "config_apply_v2")
-                        && !state
-                            .hub
-                            .device_online_with_cap(&device, "config_block_audio_eq")
+                    if !state
+                        .hub
+                        .device_online_with_cap(&device, "config_block_audio_eq")
                         && !state.hub.device_online_with_cap(&device, "audio_eq")
+                    {
+                        continue;
+                    }
+                    if state
+                        .config
+                        .device_audio_eq(&device)
+                        .unwrap_or(None)
+                        .is_some()
                     {
                         continue;
                     }

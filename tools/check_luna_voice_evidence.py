@@ -5,9 +5,23 @@ import json
 from pathlib import Path
 
 
+EXPECTED_DEVICE_SID = "dev:fixture-0"
+ROTATED_DEVICE_SID_PREFIX = "dev:context12:fixture-0:"
+
+
 def need(condition, description):
     if not condition:
         raise AssertionError(description)
+
+
+def is_rotated_fixture_sid(sid):
+    # Core names the archived-then-fresh context with id::next("ctx"), so the
+    # suffix must be an actual context id, not an arbitrary suffix on the
+    # fixture device.
+    if not isinstance(sid, str) or not sid.startswith(ROTATED_DEVICE_SID_PREFIX):
+        return False
+    suffix = sid[len(ROTATED_DEVICE_SID_PREFIX):]
+    return len(suffix) > len("ctx") and suffix.startswith("ctx")
 
 
 def validate_inline_capture_transfers(report):
@@ -71,13 +85,14 @@ def validate(report):
     fresh = report["reconnected_status"]["gateway"]
     need(fresh["connected"] and fresh["generation"] > nodes[0]["initial_generation"], "no fresh reconnect generation")
     need(all(not any(partner["http"]["counts"].get(key, 0) for key in
-                     ("invalid_asr_pcm", "unexpected_asr", "asr_barrier_timeout")) for partner in report["partners"]),
+                     ("invalid_asr_pcm", "invalid_asr_metadata", "unexpected_asr", "asr_barrier_timeout")) for partner in report["partners"]),
          "partner rejected or timed out an actual request")
     asr = report["partners"][0]["voice"]["asr"]
     need([row["case"] for row in asr] == ["normal_voice", "late_cancelled_asr", "reconnected_voice"], "unexpected/missing actual ASR requests")
     need(all(row["released"] and row["nonzero_pcm"] and row["rate"] == 16000 and row["samples"] > 0 for row in asr), "missing actual ASR PCM")
     previous_task = None
     previous_play = None
+    previous_sid = None
     for case in ("normal_voice", "reconnected_voice"):
         value = report[case]
         task = value["task"]
@@ -94,12 +109,21 @@ def validate(report):
         need(any(row["kind"] == "turn_audio_end" and row.get("task") == task["id"] and row["played_ms"] > 0 for row in events), "task audio terminal missing")
         need(any(row["kind"] == "mic_utterance" and case in row.get("text", "") for row in events), "ASR case not consumed")
         conversation = value["conversation"]
-        need(task["session_id"] == conversation["session_id"] == conversation["current_context"]["session_id"] == "dev:fixture-0",
+        sid = task["session_id"]
+        need(sid == conversation["session_id"] == conversation["current_context"]["session_id"],
              "task and management conversation identity mismatch")
+        need(sid == EXPECTED_DEVICE_SID or is_rotated_fixture_sid(sid),
+             "unexpected device session identity")
+        if closed_reconnect and case == "reconnected_voice":
+            need(is_rotated_fixture_sid(sid) and sid != previous_sid,
+                 "closed-reconnect did not rotate context session identity")
+        else:
+            need(sid == EXPECTED_DEVICE_SID,
+                 "unexpected session identity rotation")
         need(case in json.dumps(conversation, ensure_ascii=False), "management conversation readback missing")
         llm = report["partners"][0]["voice"]["llm"]
         need(any(any(message.get("role") == "user" and case in str(message.get("content", "")) for message in body.get("messages", [])) for body in llm), "actual LLM did not receive ASR input")
-        previous_task, previous_play = task["id"], play
+        previous_task, previous_play, previous_sid = task["id"], play, sid
 
 
 if __name__ == "__main__":

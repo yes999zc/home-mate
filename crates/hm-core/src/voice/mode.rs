@@ -628,6 +628,9 @@ impl VoicePipeline {
         if let Some(n) = &truncation_notice {
             validate_truncation_notice(n)?;
         }
+        if let Some(ack) = &follow_window.wake_unheard_ack {
+            validate_short_ack("wake_unheard_ack", ack)?;
+        }
         let capability = {
             let states = crate::lock_or_recover(&self.states, "voice.states");
             states
@@ -680,7 +683,9 @@ impl VoicePipeline {
             || tail_blind_ms.is_some()
             || keyword_interrupt.is_some()
             || barge_in.is_some()
-            || barge_protect_ms.is_some();
+            || barge_protect_ms.is_some()
+            || follow_window.media_wake_slice.is_some()
+            || follow_window.wake_unheard_cue.is_some();
         self.edit_settings_checked(actor, &summary, |s| {
             if let Some(req) = &duplex_requested {
                 if !is_global {
@@ -732,6 +737,15 @@ impl VoicePipeline {
                 }
                 if let Some(mode) = follow_window.wake_arbitration {
                     s.wake_arbitration = mode;
+                }
+                if let Some(v) = follow_window.media_wake_slice {
+                    s.media_wake_slice = v;
+                }
+                if let Some(v) = follow_window.wake_unheard_cue {
+                    s.wake_unheard_cue = v;
+                }
+                if let Some(ack) = &follow_window.wake_unheard_ack {
+                    s.wake_unheard_ack = ack.trim().to_string();
                 }
                 if let Some(t) = follow_window_tone {
                     s.follow_window_tone = t;
@@ -800,6 +814,15 @@ impl VoicePipeline {
                 }
                 if let Some(mode) = follow_window.wake_arbitration {
                     ov.wake_arbitration = Some(mode);
+                }
+                if let Some(v) = follow_window.media_wake_slice {
+                    ov.media_wake_slice = Some(v);
+                }
+                if let Some(v) = follow_window.wake_unheard_cue {
+                    ov.wake_unheard_cue = Some(v);
+                }
+                if let Some(ack) = &follow_window.wake_unheard_ack {
+                    ov.wake_unheard_ack = Some(ack.trim().to_string());
                 }
                 if let Some(t) = follow_window_tone {
                     ov.follow_window_tone = Some(t);
@@ -1900,6 +1923,12 @@ impl VoicePipeline {
             dev["asr_wake_fallback"] = json!(eff.proactive_asr_wake);
             dev["proactive_asr_wake"] = json!(eff.proactive_asr_wake);
             dev["wake_arbitration"] = json!(eff.wake_arbitration.as_str());
+            // C3 (inserted here for the same ceiling reason): the media-period
+            // wake slice switch and the wake-unheard feedback, as this device
+            // effectively runs them.
+            dev["media_wake_slice"] = json!(eff.media_wake_slice);
+            dev["wake_unheard"] =
+                json!({ "cue": eff.wake_unheard_cue, "ack": eff.wake_unheard_ack });
             dev["has_device_override"] = json!(settings.device_overrides.contains_key(&name));
             if let Some(st) = states.get(&name) {
                 if let Some(music) = self.music() {
@@ -1922,6 +1951,29 @@ impl VoicePipeline {
                     json!(st.mic_counters.kws_suspect_dropped);
                 dev["mic"]["counters"]["bare_wake_asr_skipped"] =
                     json!(st.mic_counters.bare_wake_asr_skipped);
+                // Contract v0.33 (inserted here for the same ceiling reason):
+                // the KWS input gain the loaded spotter reported, the keyword
+                // classes this core resolved and where they came from, and the
+                // ledger of pauses held for ASR confirmation during media.
+                dev["kws"]["kws_gain"] = match st.kws_gain {
+                    Some(g) => json!(round3(g as f64)),
+                    None => serde_json::Value::Null,
+                };
+                let class_count = |c: &str| st.keyword_by_class.get(c).copied().unwrap_or(0);
+                dev["kws"]["class"] = json!({
+                    "wake": class_count("wake"),
+                    "shortcut": class_count("shortcut"),
+                    "retreat": class_count("retreat"),
+                    "from_gateway": st.keyword_class_from_gateway,
+                    "inferred": st.keyword_class_inferred,
+                });
+                dev["kws"]["held_pauses"] = json!({
+                    "held": st.shortcuts_held,
+                    "confirmed": st.shortcuts_confirmed,
+                    "unconfirmed": st.shortcuts_unconfirmed,
+                    "pending": st.pending_shortcut.is_some(),
+                    "confirm_window_ms": Self::SHORTCUT_CONFIRM_WINDOW_MS,
+                });
                 // Contract v2 §2.5 (#5): the local-exit half of a deploy.
                 // `local_exit` is the DEVICE's armed count, `local_exit_matches`
                 // says it equals what was sent, and `local_exits` counts the
@@ -1940,6 +1992,9 @@ impl VoicePipeline {
                             !d.intents_hash_installed.is_empty()
                                 && d.intents_hash_installed == d.intents_hash
                         );
+                        // Contract v0.33: did the deploy carry the `intents`
+                        // map (only a `kws_intents` gateway gets it)?
+                        dev["reflex"]["deploy"]["intents_carried"] = json!(d.intents_carried);
                         dev["reflex"]["deploy"]["local_exits"] = json!(d.local_exits);
                         // #4: what this deploy asked the spotter to run with,
                         // and what the model reported after loading it.
@@ -2001,6 +2056,11 @@ impl VoicePipeline {
         snap["device_overrides"] = json!(settings.device_overrides);
         snap["proactive_speech"] = json!(top_eff.proactive_speech);
         snap["retreat_intent"] = json!(top_eff.retreat_intent);
+        // C3: wake-unheard feedback defaults and the global slice default (the
+        // slice itself is per device; the default stays OFF everywhere).
+        snap["wake_unheard_cue"] = json!(top_eff.wake_unheard_cue);
+        snap["wake_unheard_ack"] = json!(top_eff.wake_unheard_ack);
+        snap["media_wake_slice"] = json!(top_eff.media_wake_slice);
         snap["wake_ack"] = json!({
             "enabled": top_eff.wake_ack.enabled,
             "phrases": top_eff.wake_ack.phrases,

@@ -50,7 +50,7 @@ const providerOptions = computed(() => [
 const endpointPlaceholder = computed(() =>
   provider.value === 'volc'
     ? 'wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue'
-    : 'ws://<mac-studio-ip>:8950/v1/realtime',
+    : 'wss://your-host:8950/v1/realtime',
 )
 
 watch(
@@ -138,6 +138,9 @@ async function testConn(): Promise<void> {
 
 <template>
   <Panel icon="duplex" apply="immediate" :title="t('realtimeTitle')" :hint="t('realtimeHint')">
+    <template #actions>
+      <Toggle v-model="enabled" :label="t('realtimeEnabled')" />
+    </template>
     <ErrorNotice
       v-if="resource.error.value"
       :error="resource.error.value"
@@ -147,7 +150,7 @@ async function testConn(): Promise<void> {
     <LoadingBlock v-else-if="resource.loading.value && !resource.data.value" :label="t('loading')" />
 
     <div v-else class="rt">
-      <Toggle v-model="enabled" :label="t('realtimeEnabled')" />
+      <p class="rt__note">{{ t('realtimeHelp') }}</p>
 
       <div class="rt__grid">
         <Select
@@ -159,16 +162,19 @@ async function testConn(): Promise<void> {
         <TextInput
           v-model="endpoint"
           :label="t('realtimeEndpoint')"
+          :hint="t('realtimeEndpointHint')"
           :placeholder="endpointPlaceholder"
         />
         <TextInput
           v-model="model"
           :label="t('realtimeModel')"
+          :hint="t('realtimeModelHint')"
           placeholder="1.2.6.1"
         />
         <TextInput
           v-model="voice"
           :label="t('realtimeVoice')"
+          :hint="t('realtimeVoiceHint')"
           placeholder="zh_female_xiaohe_jupiter_bigtts"
         />
         <NumberField
@@ -177,10 +183,12 @@ async function testConn(): Promise<void> {
           :min="30"
           :max="1800"
           :step="10"
+          unit="s"
         />
         <PasswordField
           v-model="apiKey"
           :label="t('realtimeApiKey')"
+          :hint="t('realtimeApiKeyHint')"
           :is-set="apiKeySet"
         />
       </div>
@@ -226,26 +234,6 @@ async function testConn(): Promise<void> {
   align-items: center;
   gap: var(--sp-2);
   flex-wrap: wrap;
-}
-
-.btn {
-  border: 1px solid var(--line-strong);
-  background: var(--surface-2);
-  color: var(--ink);
-  border-radius: var(--r-sm);
-  padding: 0.25rem var(--sp-3);
-  font-size: var(--fs-sm);
-  cursor: pointer;
-}
-
-.btn--primary {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-.btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
 }
 
 .rt__msg--ok {

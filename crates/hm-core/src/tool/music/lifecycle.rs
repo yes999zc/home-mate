@@ -56,8 +56,8 @@ impl MusicRuntime {
             .active
             .insert(device.into(), (fact.clone(), Instant::now()));
         drop(state);
-        if self.hub.device_in_household_acoustic_domain(device) {
-            if let Some(voice) = self.voice() {
+        if let Some(voice) = self.voice() {
+            if voice.device_in_household_acoustic_domain(device) {
                 voice.sovereignty.record_local_music(fact.clone());
             }
         }
@@ -78,10 +78,10 @@ impl MusicRuntime {
         fact.sequence = state.sequence;
         fact.active = false;
         drop(state);
-        if self.hub.device_in_household_acoustic_domain(device) {
-            if let Some(voice) = self.voice() {
-                voice.sovereignty.record_local_music(fact.clone());
-            }
+        if let Some(voice) = self.voice() {
+            // `fact.active == false` only removes an existing entry, so always
+            // retire cleanly even if the device opted out mid-song.
+            voice.sovereignty.record_local_music(fact.clone());
         }
         self.note("music_playback_notice", serde_json::to_value(fact).unwrap());
     }
@@ -260,6 +260,18 @@ impl MusicRuntime {
                 if stream_ended.load(Ordering::SeqCst) {
                     let seen = *stream_end_seen_at.get_or_insert_with(Instant::now);
                     if !terminal && seen.elapsed() >= STALL_AFTER_STREAM_END {
+                        // Contract v0.33: a play that ends here leaves no other
+                        // trace, so the watchdog states what it waited for.
+                        runtime.note(
+                            "music_playback_watchdog",
+                            serde_json::json!({
+                                "device": device, "play_id": play_id,
+                                "cause": { "kind": "no_terminal_fact_after_stream_end",
+                                           "detail": "the stream ended and play_end was accepted, but the device sent neither play_finished nor a confirmed stop" },
+                                "waited_ms": seen.elapsed().as_millis() as u64,
+                                "action": "session_retired",
+                            }),
+                        );
                         runtime.retire_playback(&device, &play_id);
                         runtime.forget(&device, &play_id);
                         if let Some(voice) = runtime.voice() {
@@ -361,5 +373,103 @@ impl MusicRuntime {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::{DeviceHub, GatewayFrame, HelloDevice};
+    use crate::store::Store;
+    use crate::task::TaskRegistry;
+    use crate::voice::VoicePipeline;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn opted_in_android_publishes_and_retires_local_music_sovereignty() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let auth = crate::auth::AuthStore::new(store.clone());
+        let token = auth.provision("test").unwrap();
+        let hub = DeviceHub::new();
+        hub.attach_auth(auth);
+        let tasks = Arc::new(TaskRegistry::new(store.clone()));
+        let voice = VoicePipeline::new(
+            hub.clone(),
+            store.clone(),
+            tasks,
+            Arc::new(|| Err("unused".into())),
+            Arc::new(|| Err("unused".into())),
+            Arc::new(|| Err("unused".into())),
+            std::env::temp_dir().join(crate::id::next("music-lifecycle-test")),
+        );
+        let music = MusicRuntime::new(store.clone(), hub.clone());
+        music.attach_voice(&voice);
+
+        let dev = "android-rk322x-box-3fe5";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub_c = hub.clone();
+        let peer: std::net::SocketAddr = "192.168.10.21:42620".parse().unwrap();
+        let srv = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let _ = hub_c.serve_connection_from(s, Some(peer)).await;
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let hello = GatewayFrame::Hello {
+            protocol: 2,
+            min_protocol: 0,
+            supported_versions: vec![0, 2],
+            gateway: "android-gw".into(),
+            gateway_version: "2.5.0".into(),
+            devices: vec![HelloDevice {
+                stable_id: dev.into(),
+                model: "Android-rk322x-box".into(),
+                firmware: Some("2.5.0".into()),
+                capabilities: vec!["audio_in".into(), "audio_out".into()],
+                audio_profile: "android_farfield_v1".into(),
+                wifi_ssid: None,
+            }],
+            aec_tail_ms: Some(160),
+            profile_version: Some("android-v2".into()),
+            auth_token: Some(token),
+        };
+        let mut line = serde_json::to_string(&hello).unwrap();
+        line.push('\n');
+        client.write_all(line.as_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(hub.online_device_count(), 1);
+
+        // 1. Default isolated mobile android-v2 must NOT enter local_music_snapshot.
+        assert!(!voice.device_in_household_acoustic_domain(dev));
+        music.publish_playback(dev, "play-isolated", 1);
+        assert!(
+            voice.sovereignty.local_music_snapshot().is_empty(),
+            "isolated android-v2 must not populate sovereignty local_music"
+        );
+        music.retire_playback(dev, "play-isolated");
+
+        // 2. Room-assigned stationary android-v2 MUST enter local_music_snapshot.
+        let cfg = crate::config::ConfigService::new(store.clone());
+        cfg.save_device_meta(dev, "安卓盒子", "儿童房盒子", "test")
+            .unwrap();
+        assert!(voice.device_in_household_acoustic_domain(dev));
+        music.publish_playback(dev, "play-opted-in", 1);
+        let snap = voice.sovereignty.local_music_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].device, dev);
+        assert_eq!(snap[0].play_id, "play-opted-in");
+
+        // 3. Even if opted out mid-song, retire_playback must still remove the entry.
+        cfg.save_device_meta(dev, "安卓盒子", "", "test").unwrap();
+        assert!(!voice.device_in_household_acoustic_domain(dev));
+        music.retire_playback(dev, "play-opted-in");
+        assert!(
+            voice.sovereignty.local_music_snapshot().is_empty(),
+            "retire_playback must clear sovereignty entry even after mid-song opt-out"
+        );
+
+        drop(client);
+        srv.abort();
     }
 }

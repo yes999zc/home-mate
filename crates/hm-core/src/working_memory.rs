@@ -653,7 +653,7 @@ mod tests {
         // Set global, per-person, and per-device items with same key.
         let g = s.set("", "", "project_path", "/srv/home-mate").unwrap();
         let p = s
-            .set("alice", "", "project_path", "/Users/alice/workspace")
+            .set("alice", "", "project_path", "/home/alice/workspace")
             .unwrap();
         let _d = s
             .set(
@@ -689,7 +689,7 @@ mod tests {
             .render_for_prompt_scoped(&ScopeContext::default())
             .unwrap();
         assert!(global_only.contains("/srv/home-mate-v2"));
-        assert!(!global_only.contains("/Users/alice/workspace"));
+        assert!(!global_only.contains("/home/alice/workspace"));
         assert!(!global_only.contains("Finished M6 schema and store"));
         assert!(!global_only.contains("Debugging gateway reconnect"));
 
@@ -697,7 +697,7 @@ mod tests {
         assert!(dev_a_prompt.contains("/srv/home-mate-v2"));
         assert!(dev_a_prompt.contains("Finished M6 schema and store"));
         assert!(!dev_a_prompt.contains("Debugging gateway reconnect"));
-        assert!(!dev_a_prompt.contains("/Users/alice/workspace"));
+        assert!(!dev_a_prompt.contains("/home/alice/workspace"));
 
         let bob_b_prompt = s.render_for_prompt(Some("bob"), Some("dot2-b")).unwrap();
         assert!(bob_b_prompt.contains("Debugging gateway reconnect"));

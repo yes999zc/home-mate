@@ -2,7 +2,7 @@
 //! installer, and the boot guard that runs **before** the DB is opened.
 //!
 //! The core never verifies signatures and never writes activation pointers —
-//! that is `hm-release`'s job (docs/d/m8a-design-20261113.md §1). What the
+//! that is `hm-release`'s job (M8a design, §1). What the
 //! core owns here is what it alone can know: the DB snapshot/restore and the
 //! `/status` build identity the health gate compares.
 

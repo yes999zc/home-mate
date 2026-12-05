@@ -696,6 +696,16 @@ async fn unpaired_core_restricts_public_peers_and_high_risk_lan_endpoints() {
             "unpaired LAN peer {lan_peer} must be blocked (401) on POST /api/v0/system/factory-reset"
         );
 
+        // Contract v0.36: OTA reads stay read-class for an unpaired LAN peer.
+        for read_path in ["/api/v0/ota/channel", "/api/v0/devices/dot2-d/ota/status"] {
+            let (code, _, _) = get(&lan_app.base, read_path, None).await;
+            assert_eq!(
+                code, 200,
+                "unpaired LAN peer {lan_peer} may read {read_path}"
+            );
+        }
+        // …but pushing device code to a capable gateway is firmware-class and
+        // MUST be blocked with 401 until the household pairs a token.
         for (method, path) in [
             ("GET", "/api/v0/config/export"),
             ("POST", "/api/v0/config/import"),
@@ -705,11 +715,19 @@ async fn unpaired_core_restricts_public_peers_and_high_risk_lan_endpoints() {
             ("GET", "/api/v0/release"),
             ("POST", "/api/v0/firmware/core"),
             ("GET", "/api/v0/firmware"),
+            ("PUT", "/api/v0/ota/channel"),
+            ("POST", "/api/v0/ota/channel/check"),
+            ("POST", "/api/v0/ota/channel/fetch"),
+            ("POST", "/api/v0/ota/artifacts"),
+            ("POST", "/api/v0/devices/dot2-d/ota/apply"),
         ] {
             let req = match method {
                 "GET" => client.get(format!("{}{path}", lan_app.base)),
                 "POST" => client
                     .post(format!("{}{path}", lan_app.base))
+                    .json(&serde_json::json!({})),
+                "PUT" => client
+                    .put(format!("{}{path}", lan_app.base))
                     .json(&serde_json::json!({})),
                 _ => unreachable!(),
             };

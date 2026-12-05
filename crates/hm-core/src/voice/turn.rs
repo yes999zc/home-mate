@@ -90,6 +90,9 @@ impl VoicePipeline {
             st.follow_open_last_tick = false;
             st.follow_close_pending_at = None;
             st.window_opener = None;
+            st.wake_unheard_armed = None;
+            st.media_slice_until_ms = None;
+            st.answer_expected_since_ms = None;
             st.barge.reset();
             st.suppress_cue_until_ms = None;
             st.last_wake = None;
@@ -137,7 +140,7 @@ impl VoicePipeline {
                             || st.paused_program.is_some()
                             || st.outputs.values().any(|o| stage_is_live(&o.stage))
                     });
-            if !local_has_active_work {
+            if !local_has_active_work && self.device_in_household_acoustic_domain(device) {
                 if let crate::sovereignty::RetreatAuth::DeniedNotOwner {
                     owner_device,
                     owner_room,
@@ -252,6 +255,9 @@ impl VoicePipeline {
             st.follow_open_last_tick = false;
             st.follow_close_pending_at = None;
             st.window_opener = None;
+            st.wake_unheard_armed = None;
+            st.media_slice_until_ms = None;
+            st.answer_expected_since_ms = None;
             st.barge.reset();
             st.suppress_cue_until_ms = None;
             st.last_wake = None;
@@ -1124,7 +1130,15 @@ impl VoicePipeline {
                     st.stop_epoch == ticket.stop_epoch
                         && st.participation.is_active_request(ticket.request)
                 })
-                .map(|st| st.claim_turn())
+                .map(|st| {
+                    // C3 (wake_unheard): a turn RAN in this window — the window
+                    // was heard, whatever entry produced the text (an ASR
+                    // transcript clears the clock earlier; text/protocol wakes
+                    // never produce one). Clear it here so the close sweep
+                    // never calls an answered window unheard.
+                    st.wake_unheard_armed = None;
+                    st.claim_turn()
+                })
         };
         if let Some(turn_id) = claimed {
             self.note(
@@ -1253,6 +1267,79 @@ impl VoicePipeline {
             self.cancel_filler_tracked_at(
                 &device,
                 "clock_local",
+                Some(OutputPermit {
+                    generation: ticket.request.generation,
+                    stop_epoch: turn_epoch,
+                    request,
+                }),
+            );
+            self.speak_inner(&device, &answer, None, "answer", false, request)
+                .await;
+            self.push_assistant_state(&device, false);
+            return;
+        }
+
+        // Unambiguous local Bluetooth toggle ("打开蓝牙" / "关闭蓝牙") routes
+        // through the exact same DeviceHub::set_bluetooth_confirmed management
+        // operation as the Web Console and `system.bluetooth` tool.
+        if let Some(bt_enabled) = crate::tool::management::parse_bluetooth_fast_path(&text) {
+            let lan_exempt_here = self.hub.is_device_lan_exempt(&device);
+            let allowed = !lan_exempt_here || self.hub.device_is_known_lan_device(&device);
+            let answer = if !allowed {
+                "未认证的局域网访问不允许控制本机音箱的蓝牙开关。".to_string()
+            } else {
+                match self
+                    .hub
+                    .set_bluetooth_confirmed(&device, bt_enabled, std::time::Duration::from_secs(3))
+                    .await
+                {
+                    Ok(v) if v["applied"].as_bool() == Some(true) => {
+                        if bt_enabled {
+                            "蓝牙已打开，可以连接了。".to_string()
+                        } else {
+                            "蓝牙已关闭，相关灯效也已关闭。".to_string()
+                        }
+                    }
+                    Ok(_) => "已发送蓝牙开关指令，但没有收到设备确认。".to_string(),
+                    Err(e) if e.contains("bluetooth_sink") => {
+                        "这台设备不支持蓝牙功能。".to_string()
+                    }
+                    Err(_) => "蓝牙控制暂时不可用，请稍后再试。".to_string(),
+                }
+            };
+            let sessions = crate::session::SessionStore::new(self.store.clone());
+            {
+                let states = crate::lock_or_recover(&self.states, "voice.states");
+                if !states.get(&device).is_some_and(|s| {
+                    s.live_turn == Some(turn_id)
+                        && s.stop_epoch == turn_epoch
+                        && s.participation.is_active_request(ticket.request)
+                }) {
+                    return;
+                }
+                let _ = sessions.append(&session, "user", &text);
+                let _ = sessions.append(&session, "assistant", &answer);
+                if let Some(context) = ticket.context {
+                    let _ = sessions.complete_context(&session, context, id::now_ms());
+                }
+            }
+            env.traces.record_local_fast_path(
+                &session,
+                &source,
+                &text,
+                &answer,
+                wake.as_ref().map(|w| w.0.as_str()),
+                wake.as_ref()
+                    .map(|w| w.1.as_str())
+                    .filter(|s| !s.is_empty()),
+            );
+            self.note(
+                "bluetooth_toggled_locally",
+                json!({ "device": device, "enabled": bt_enabled, "text": text, "answer": answer, "source": source }),
+            );
+            self.cancel_filler_tracked_at(
+                &device,
+                "bluetooth_local",
                 Some(OutputPermit {
                     generation: ticket.request.generation,
                     stop_epoch: turn_epoch,
@@ -1758,6 +1845,13 @@ impl VoicePipeline {
                             if let Some(l) = st.live_program.as_mut() {
                                 l.complete = true;
                             }
+                            // C3 (audit E-4.4): an answer that ends with a
+                            // question expects a bare answer next ("好的"/"是的")
+                            // — arm the filler-gate exemption for it.
+                            st.answer_expected_since_ms = text
+                                .trim_end()
+                                .ends_with(['？', '?'])
+                                .then_some(id::now_ms());
                             if let Some(mut p) = st.paused_program.take() {
                                 if p.origin_task.is_none() || p.origin_task == own_task {
                                     if let Some(l) = st.live_program.as_ref() {

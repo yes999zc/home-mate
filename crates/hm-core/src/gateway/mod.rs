@@ -28,7 +28,9 @@ pub(crate) fn resolve_remote_vad(vad_speech: Option<bool>, vad_prob: Option<f32>
 }
 
 mod audio_pump;
+mod bluetooth;
 mod config;
+pub use bluetooth::BluetoothSlot;
 #[cfg(test)]
 mod config_tests;
 mod frames;
@@ -36,7 +38,10 @@ mod negotiation;
 mod northbound;
 #[cfg(test)]
 mod northbound_tests;
+pub(crate) mod ota;
 mod outbound;
+#[cfg(test)]
+mod phase5_tests;
 mod stop;
 #[cfg(test)]
 mod tests;
@@ -203,6 +208,9 @@ struct HubState {
     /// attributed even though the v0.2 frame carries no device field.
     volume_pending: HashMap<String, String>,
     volume_pending_gen: HashMap<String, u64>,
+    /// Contract v0.36: `Hello.gateway_version_code` readback per connection
+    /// (derives OTA "done"; see `gateway/ota.rs`).
+    ota_version_code_by_conn: HashMap<u64, u32>,
     /// Every play submitted on a live connection, any channel — the hub is
     /// the single registry of in-flight plays so stops can reach media
     /// (tool-submitted) plays as well as voice plays. Removed on terminal
@@ -254,6 +262,8 @@ struct DeviceSlot {
     volume_at_ms: Option<u64>,
     /// Hub frame sequence of the last CONFIRMED volume receipt.
     volume_seq: u64,
+    /// Last device-confirmed Bluetooth sink state (for `bluetooth_sink` devices).
+    bluetooth: Option<BluetoothSlot>,
     /// W1 (#72) & #114 (A5): AEC state and tail length reported in Hello.
     aec_enabled: Option<bool>,
     aec_tail_ms: Option<u32>,
@@ -413,6 +423,7 @@ impl HubState {
             self.retired_plays.clear();
         }
         self.pending.retain(|_, w| w.generation != generation);
+        self.ota_version_code_by_conn.remove(&generation);
         self.config_state_waiters
             .retain(|_, w| w.generation != generation);
         self.config_validate_waiters
@@ -596,6 +607,9 @@ pub struct DeviceHub {
     critical_events: Mutex<VecDeque<QueuedDeviceEvent>>,
     /// Household Bearer token store for authenticating non-loopback LAN gateways (#271).
     auth: Mutex<Option<Arc<crate::auth::AuthStore>>>,
+    /// Contract v0.36: `OtaProgress` sink (R1 blocker #2 — never emitted
+    /// under hub.state; see gateway/ota.rs). OtaService owns the receiver.
+    ota_progress_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<DeviceEvent>>>,
     /// True when the gateway listener is bound to a non-loopback interface.
     voice_gateway_open: std::sync::atomic::AtomicBool,
     pub bind_addr: Mutex<String>,
@@ -631,6 +645,7 @@ impl DeviceHub {
                 config_apply_waiters: HashMap::new(),
                 volume_pending: HashMap::new(),
                 volume_pending_gen: HashMap::new(),
+                ota_version_code_by_conn: HashMap::new(),
                 frame_seq: 0,
                 active_plays: HashMap::new(),
                 stop_waiters: HashMap::new(),
@@ -644,6 +659,7 @@ impl DeviceHub {
             audio_pump: audio_pump::AudioPumpRouter::new(),
             pump_seq: std::sync::atomic::AtomicU64::new(0),
             critical_events: Mutex::new(VecDeque::new()),
+            ota_progress_sink: Mutex::new(None),
             auth: Mutex::new(None),
             voice_gateway_open: std::sync::atomic::AtomicBool::new(false),
             bind_addr: Mutex::new(String::new()),
@@ -1292,6 +1308,7 @@ impl DeviceHub {
                             volume: None,
                             volume_at_ms: None,
                             volume_seq: 0,
+                            bluetooth: None,
                             aec_enabled: hello_aec_enabled,
                             aec_tail_ms: hello_aec_tail_ms,
                             aec_tail_samples: hello_aec_tail_samples,
@@ -1335,6 +1352,10 @@ impl DeviceHub {
                         retirement: Some(retirement_tx),
                     },
                 );
+                let hello_gateway_version_code = ota::parse_hello_version_code(&hello_extra);
+                if let Some(vc) = hello_gateway_version_code {
+                    st.ota_version_code_by_conn.insert(gen, vc);
+                }
                 st.refresh_summary_fields();
                 let active_connections = st.connections.len();
                 st.record(
@@ -1349,22 +1370,23 @@ impl DeviceHub {
                         "active_connections": active_connections,
                     }),
                 );
-                Ok((gen, to_retire, dropped_devices))
+                Ok((gen, to_retire, dropped_devices, hello_gateway_version_code))
             }
         };
-        let (generation, superseded_conns, dropped_devices) = match admit {
-            Ok(admitted) => admitted,
-            Err(reserved_id) => {
-                tracing::warn!(
-                    %gateway_name,
-                    ?peer_addr,
-                    device = %reserved_id,
-                    "rejected gateway hello attempting to hijack reserved device_id"
-                );
-                Self::send_hello_reject(&mut wr, "device_id_reserved").await?;
-                return Err("device_id_reserved".into());
-            }
-        };
+        let (generation, superseded_conns, dropped_devices, hello_gateway_version_code) =
+            match admit {
+                Ok(admitted) => admitted,
+                Err(reserved_id) => {
+                    tracing::warn!(
+                        %gateway_name,
+                        ?peer_addr,
+                        device = %reserved_id,
+                        "rejected gateway hello attempting to hijack reserved device_id"
+                    );
+                    Self::send_hello_reject(&mut wr, "device_id_reserved").await?;
+                    return Err("device_id_reserved".into());
+                }
+            };
         if !superseded_conns.is_empty() {
             tracing::warn!(
                 ?superseded_conns,
@@ -1387,6 +1409,7 @@ impl DeviceHub {
                 generation,
                 aec_tail_ms: hello_aec_tail_ms,
                 profile_version: hello_profile_version.clone(),
+                gateway_version_code: hello_gateway_version_code,
             });
         }
 
@@ -1708,6 +1731,31 @@ impl DeviceHub {
                     source,
                     task_id,
                 });
+            }
+            GatewayFrame::BluetoothState {
+                device,
+                ts,
+                seq,
+                enabled,
+                connected,
+                peer_name,
+                discoverable,
+                source,
+                task_id,
+            } => {
+                self.handle_bluetooth_state(
+                    &mut st,
+                    generation,
+                    device,
+                    ts,
+                    seq,
+                    enabled,
+                    connected,
+                    peer_name,
+                    discoverable,
+                    source,
+                    task_id,
+                );
             }
             GatewayFrame::PlayReceipt {
                 task_id: play_id,
@@ -2297,6 +2345,7 @@ impl DeviceHub {
                             volume: None,
                             volume_at_ms: None,
                             volume_seq: 0,
+                            bluetooth: None,
                             aec_enabled: None,
                             aec_tail_ms: None,
                             aec_tail_samples: None,
@@ -2388,6 +2437,7 @@ impl DeviceHub {
                 wake_dur_ms,
                 max_gap_ms,
                 l2_passed,
+                class,
             } => {
                 let provenance = InputProvenance {
                     origin,
@@ -2435,7 +2485,7 @@ impl DeviceHub {
                             "self_heard": self_heard, "rms_dbfs": rms_dbfs, "lag_ms": lag_ms,
                             "bundle_id": bundle_id, "kws_generation": kws_generation,
                             "kws_tier": kws_tier, "wake_dur_ms": wake_dur_ms,
-                            "max_gap_ms": max_gap_ms, "l2_passed": l2_passed,
+                            "max_gap_ms": max_gap_ms, "l2_passed": l2_passed, "class": class,
                             "provenance": provenance }),
                 );
                 self.emit_control(DeviceEvent::Keyword {
@@ -2450,6 +2500,7 @@ impl DeviceHub {
                     wake_dur_ms,
                     max_gap_ms,
                     l2_passed,
+                    class,
                     provenance,
                 });
             }
@@ -2757,6 +2808,23 @@ impl DeviceHub {
                     profile_version,
                 });
             }
+            // Contract v0.36: attribution + republish live in gateway/ota.rs.
+            GatewayFrame::OtaProgress {
+                stage,
+                percent,
+                error,
+                version_code,
+            } => {
+                ota::handle_progress_frame(
+                    self,
+                    &mut st,
+                    generation,
+                    stage,
+                    percent,
+                    error,
+                    version_code,
+                );
+            }
         }
     }
 }
@@ -2832,111 +2900,5 @@ impl<R: tokio::io::AsyncRead + Unpin> CappedLineReader<R> {
                 self.buf.extend_from_slice(&chunk[..n]);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod phase5_tests {
-    use super::*;
-
-    #[test]
-    fn real_wav_playback_streams_play_begin_chunk_end_and_never_whole_wav_play() {
-        let hub = DeviceHub::new();
-        let (tx, mut rx) = outbound::outbound_channel();
-        hub.attach_test_outbound(1, tx);
-
-        // Build a valid 16kHz mono WAV with 20,000 bytes of PCM (>1 chunk).
-        let pcm = vec![0x2Au8; 20_000];
-        let mut wav = Vec::with_capacity(44 + pcm.len());
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&((36 + pcm.len()) as u32).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&16000u32.to_le_bytes());
-        wav.extend_from_slice(&32000u32.to_le_bytes());
-        wav.extend_from_slice(&2u16.to_le_bytes());
-        wav.extend_from_slice(&16u16.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
-        wav.extend_from_slice(&pcm);
-
-        let _ticket = hub
-            .play(PlayRequest {
-                device: "dot2-d".into(),
-                content_ref: "tts:test".into(),
-                audio_meta: AudioMeta {
-                    format: "wav".into(),
-                    sample_rate: 16000,
-                    channels: 1,
-                },
-                audio: Some(wav),
-                channel: "voice".into(),
-                text: Some("测试".into()),
-                simulated_ms: None,
-            })
-            .unwrap();
-
-        let mut frames = Vec::new();
-        while let Ok(f) = rx.try_recv() {
-            frames.push(f);
-        }
-        assert!(
-            !frames.iter().any(|f| matches!(
-                f,
-                CoreFrame::Play {
-                    audio_b64: Some(_),
-                    ..
-                }
-            )),
-            "whole-WAV CoreFrame::Play must never be emitted: {frames:?}"
-        );
-        assert!(matches!(frames.first(), Some(CoreFrame::PlayBegin { .. })));
-        assert!(matches!(frames.last(), Some(CoreFrame::PlayEnd { .. })));
-        let chunk_count = frames
-            .iter()
-            .filter(|f| matches!(f, CoreFrame::PlayChunk { .. }))
-            .count();
-        assert!(
-            chunk_count >= 2,
-            "expected multiple PlayChunk frames, got {chunk_count}"
-        );
-    }
-
-    #[test]
-    fn led_config_frame_serializes_and_sends_via_hub() {
-        let hub = DeviceHub::new();
-        let (tx, mut rx) = outbound::outbound_channel();
-        hub.attach_test_outbound(1, tx);
-
-        hub.send_led_config("dot2-d", true, 1320, 420, 25, 3, true)
-            .unwrap();
-        let frame = rx.try_recv().unwrap();
-        match &frame {
-            CoreFrame::LedConfig {
-                device,
-                night_enabled,
-                night_start_minute,
-                night_end_minute,
-                night_brightness_pct,
-                orientation_rotation,
-                orientation_reverse,
-            } => {
-                assert_eq!(device, "dot2-d");
-                assert!(*night_enabled);
-                assert_eq!(*night_start_minute, 1320);
-                assert_eq!(*night_end_minute, 420);
-                assert_eq!(*night_brightness_pct, 25);
-                assert_eq!(*orientation_rotation, 3);
-                assert!(*orientation_reverse);
-            }
-            other => panic!("expected LedConfig, got {other:?}"),
-        }
-        let wire = serde_json::to_value(&frame).unwrap();
-        assert_eq!(wire["type"], "led_config");
-        assert_eq!(wire["device"], "dot2-d");
-        assert_eq!(wire["night_brightness_pct"], 25);
-        assert_eq!(wire["orientation_rotation"], 3);
     }
 }

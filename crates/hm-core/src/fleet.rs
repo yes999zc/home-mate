@@ -830,7 +830,16 @@ pub fn planned_blocks(doc: &Value) -> Vec<String> {
         }
     }
     for block in [
-        "music", "home", "weather", "news", "search", "openapi", "reflex", "audio_eq",
+        "music",
+        "home",
+        "weather",
+        "news",
+        "search",
+        "openapi",
+        "reflex",
+        "audio_eq",
+        // C2 slice 2: per-device tone overrides ride the same push.
+        "device_audio_eqs",
     ] {
         if doc.get(block).is_some() {
             out.push(block.to_string());

@@ -2142,6 +2142,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(420),
             l2_passed: Some(false),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2208,6 +2209,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2221,8 +2223,16 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             e["kind"] == "kws_suspect_wake_dropped"
                 && e["device"] == d2
                 && e["reason"] == "mid_segment_wake_trigger"
+                && e["asr_verify"] == json!(true)
         }),
-        "must emit mid_segment_wake_trigger"
+        "must emit mid_segment_wake_trigger with asr_verify=true"
+    );
+    assert_eq!(
+        pipe.states.lock().unwrap()[d2]
+            .input
+            .as_ref()
+            .map(|i| i.eligibility),
+        Some("asr_verify")
     );
 
     // 3) Tier-2 wakeup-normal (Bare Wake): real hit + silence -> skip ASR, confirm locally.
@@ -2253,6 +2263,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2333,6 +2344,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2410,6 +2422,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(420),
             l2_passed: Some(false),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2450,6 +2463,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(false),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2488,6 +2502,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2554,6 +2569,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2645,6 +2661,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(150),
             l2_passed: Some(false),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2706,6 +2723,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2762,6 +2780,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: Some(captured_cursor),
+            class: None,
         },
         true,
     );
@@ -2827,6 +2846,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
                 max_gap_ms: Some(120),
                 l2_passed: Some(true),
                 wake_end_cursor: None,
+                class: None,
             },
             false,
         );
@@ -2931,6 +2951,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: None,
+            class: None,
         },
         true,
     );

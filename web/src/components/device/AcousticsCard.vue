@@ -35,6 +35,10 @@ const volumeCap = ref(0.85)
 const mixGain = ref(1.0)
 const vadThreshold = ref(0.5)
 const onsetDbfs = ref<string>('')
+// G2 media-only duck depth: no console control (set via API/tool layer), but
+// the card PUTs the whole `acoustic` object — pass the configured depth
+// through so a console save never silently clears it.
+const mediaDuckDb = ref<number | null>(null)
 const micOffsetDb = ref(0.0)
 const micCalibrated = ref(false)
 const acousticsState = ref<string>('')
@@ -78,6 +82,10 @@ watch(
       res.acoustic.onset_threshold_dbfs !== null
         ? String(res.acoustic.onset_threshold_dbfs)
         : ''
+    mediaDuckDb.value =
+      res.acoustic.media_duck_db !== undefined && res.acoustic.media_duck_db !== null
+        ? Number(res.acoustic.media_duck_db)
+        : null
     micOffsetDb.value = res.acoustic.mic_gain_offset_db ?? 0.0
     micCalibrated.value = Boolean(res.acoustic.mic_calibrated)
     acousticsState.value = res.acoustics_state ?? ''
@@ -101,6 +109,9 @@ async function save(): Promise<void> {
     if (trimmedOnset !== '' && Number.isFinite(Number(trimmedOnset))) {
       acoustic.onset_threshold_dbfs = Number(trimmedOnset)
     }
+    if (mediaDuckDb.value !== null && Number.isFinite(mediaDuckDb.value)) {
+      acoustic.media_duck_db = mediaDuckDb.value
+    }
     const res = await putDeviceProfile(props.device.device, { acoustic })
     volumeCap.value = res.acoustic.volume_cap
     mixGain.value = res.acoustic.mix_gain
@@ -110,6 +121,10 @@ async function save(): Promise<void> {
       res.acoustic.onset_threshold_dbfs !== null
         ? String(res.acoustic.onset_threshold_dbfs)
         : ''
+    mediaDuckDb.value =
+      res.acoustic.media_duck_db !== undefined && res.acoustic.media_duck_db !== null
+        ? Number(res.acoustic.media_duck_db)
+        : null
     micOffsetDb.value = res.acoustic.mic_gain_offset_db ?? 0.0
     micCalibrated.value = Boolean(res.acoustic.mic_calibrated)
     acousticsState.value = res.acoustics_state ?? res.state ?? ''

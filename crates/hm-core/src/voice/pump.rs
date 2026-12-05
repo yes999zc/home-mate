@@ -168,6 +168,9 @@ impl VoicePipeline {
                 ticker.session_sweep_at(now);
                 ticker.apply_capture_revocations();
                 ticker.program_ttl_sweep_at(now);
+                ticker.sweep_pending_shortcuts();
+                ticker.sweep_trigger_evidence();
+                super::media_slice::media_wake_slice_sweep(&ticker, now);
                 ticker.push_all_assistant_states();
                 ticker.follow_window_tone_sweep();
                 ticker.reminder_sweep();
@@ -391,7 +394,7 @@ impl VoicePipeline {
             })
             .collect();
         let mut timed_out_rooms: Vec<(String, String)> = Vec::new();
-        let edges: Vec<(String, Option<usize>)> = {
+        let edges: Vec<(String, Option<usize>, bool)> = {
             let mut states = crate::lock_or_recover(&self.states, "voice.states");
             states
                 .iter_mut()
@@ -419,12 +422,20 @@ impl VoicePipeline {
                     st.follow_open_last_tick = open;
                     if edge {
                         st.follow_close_pending_at = Some(now);
+                        // C3: the deadline of a media-period wake slice belongs
+                        // to the session that opened it.
+                        st.media_slice_until_ms = None;
                     }
+                    // C3 (wake_unheard): the window closed and NO ASR segment
+                    // ever consumed the keyword that opened it — the silence
+                    // the R1 owner reported is now a named fact, and (when the
+                    // cue is on) one short local cue answers it.
+                    let wake_unheard = edge && st.wake_unheard_armed.take().is_some();
                     // The session ended, and a cut answer's offer ends with
                     // it — "it left" must not leave something behind.
                     let dropped =
                         timeout_dropped.or_else(|| if edge { st.drop_system_cut() } else { None });
-                    edge.then(|| (device.clone(), dropped))
+                    edge.then(|| (device.clone(), dropped, wake_unheard))
                 })
                 .collect()
         };
@@ -432,7 +443,7 @@ impl VoicePipeline {
             // #77: silent timeout closes VoiceSession while keeping ContextSession.
             self.release_sovereignty(&device, now, false);
         }
-        for (device, dropped) in &edges {
+        for (device, dropped, _) in &edges {
             if let Some(left) = dropped {
                 self.note(
                     "program_cut_dropped",
@@ -443,9 +454,13 @@ impl VoicePipeline {
         // M7-1: the window closing BY TIMEOUT is a session end too. It runs
         // regardless of the tone setting — the tone is a UX choice, memory
         // extraction is not tied to it (and only proposes, never writes).
-        for (device, _) in &edges {
+        for (device, _, _) in &edges {
             self.start_memory_extraction(device, "follow_timeout");
         }
+        // C3 (wake_unheard + takeover auto-resume): the per-window bookkeeping
+        // of a clean timeout close lives in `media_slice` (the module owns the
+        // media-period wake slice machinery).
+        super::media_slice::on_follow_windows_closed(self, &edges);
         // The switch is a per-device preference; clear pending cues for devices
         // whose effective `follow_window_tone` is false so stale cues never linger.
         {
@@ -827,20 +842,79 @@ impl VoicePipeline {
         devices
     }
 
-    /// M6c-2: push the saved output tone to one device (on connect, and after
-    /// the console saves a new curve). The gateway applies it live.
+    /// C2 slice 2: the tone that applies to ONE device right now — its own
+    /// override, else the household row, else the class/profile default —
+    /// plus where it came from (see [`crate::config::resolve_device_audio_eq`]).
+    pub fn effective_audio_eq(
+        &self,
+        device: &str,
+    ) -> Result<(crate::config::AudioEqConfig, crate::config::AudioEqSource), String> {
+        let config = crate::config::ConfigService::new(self.store.clone());
+        let class = self.hub.kws_device_class(device);
+        let profile_default = self.store.runtime_profile().default_audio_eq();
+        let (cfg, source) = crate::config::resolve_device_audio_eq(
+            config.device_audio_eq(device).map_err(|e| e.to_string())?,
+            config.stored_audio_eq().map_err(|e| e.to_string())?,
+            class,
+            &profile_default,
+        );
+        Ok((cfg, source))
+    }
+
+    /// M6c-2: push the output tone that applies to ONE device (its override,
+    /// else the household/default resolution — on connect, and after the
+    /// console saves a new curve). The gateway applies it live.
     pub fn push_audio_eq(&self, device: &str) -> Result<(), String> {
-        let cfg = crate::config::ConfigService::new(self.store.clone())
-            .audio_eq()
-            .map_err(|e| e.to_string())?;
+        let (cfg, source) = self.effective_audio_eq(device)?;
         let bands: Vec<(f32, f32, f32)> =
             cfg.bands.iter().map(|b| (b.freq, b.gain_db, b.q)).collect();
         self.hub.audio_eq(device, &cfg.curve, &bands)?;
         self.note(
             "audio_eq_sent",
-            json!({ "device": device, "curve": cfg.curve, "bands": bands.len() }),
+            json!({ "device": device, "curve": cfg.curve, "bands": bands.len(), "source": source.as_str() }),
         );
         Ok(())
+    }
+
+    /// C2 slice 2: after a factory reset nothing is stored, so every ONLINE
+    /// EQ-capable device receives its effective default (class/profile
+    /// resolution) again — otherwise each gateway keeps its persisted
+    /// `audio_eq.json` from before the reset while the console shows the
+    /// default. v2 dispatches are spawned (the handler cannot block on the
+    /// gateway round trip); legacy devices take the frame inline.
+    pub fn push_audio_eq_defaults_after_reset(&self) {
+        for device in self.hub.audio_out_devices() {
+            let eq_cap = self.hub.device_supports(&device, "config_block_audio_eq")
+                || self.hub.device_supports(&device, "audio_eq");
+            if !eq_cap {
+                continue;
+            }
+            if self.hub.device_supports(&device, "config_apply_v2") {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let store = self.store.clone();
+                    let hub = self.hub.clone();
+                    let device_id = device.clone();
+                    handle.spawn(async move {
+                        let outcome =
+                            crate::config_delivery::dispatch_audio_eq_v2(&store, &hub, &device_id)
+                                .await;
+                        if outcome.state != "applied" {
+                            tracing::warn!(
+                                device = %device_id,
+                                state = outcome.state,
+                                error = ?outcome.error,
+                                "audio_eq post-reset default dispatch did not apply"
+                            );
+                        }
+                    });
+                }
+            } else if let Err(e) = self.push_audio_eq(&device) {
+                self.note(
+                    "audio_eq_push_failed",
+                    json!({ "device": device, "error": e, "why": "post-reset default" }),
+                );
+            }
+        }
     }
 
     pub(crate) fn push_assistant_state(&self, device: &str, force: bool) {
@@ -950,6 +1024,11 @@ impl VoicePipeline {
         }
         if should_send {
             if self.hub.assistant_state(device, &state).is_ok() {
+                if let Some(st) =
+                    crate::lock_or_recover(&self.states, "voice.states").get_mut(device)
+                {
+                    st.assistant_sent += 1;
+                }
                 self.note(
                     "assistant_state",
                     json!({ "device": device, "state": state }),
@@ -1084,11 +1163,15 @@ impl VoicePipeline {
                 );
             }
             DeviceEvent::ConfigState { .. } | DeviceEvent::ConfigReceipt { .. } => {}
+            // Contract v0.36: consumed by the OtaService state machine, not
+            // by the voice pump.
+            DeviceEvent::OtaProgress { .. } => {}
             DeviceEvent::DeviceJoined {
                 device,
                 generation,
                 aec_tail_ms,
                 profile_version,
+                ..
             } => {
                 {
                     let mut states = crate::lock_or_recover(&self.states, "voice.states");
@@ -1103,6 +1186,7 @@ impl VoicePipeline {
                     st.input_connection_generation = Some(generation);
                     st.acoustics_reconciled = false;
                     st.kws_reconciled = false;
+                    st.audio_eq_reconciled = false;
                 }
                 if let Some(pv) = profile_version {
                     let mut levels = crate::lock_or_recover(&self.mic_levels, "voice.mic_levels");
@@ -1517,6 +1601,7 @@ impl VoicePipeline {
                 wake_dur_ms,
                 max_gap_ms,
                 l2_passed,
+                class,
                 provenance,
             } => {
                 if let Some(db) = rms_dbfs.and_then(crate::gateway::valid_db) {
@@ -1531,6 +1616,7 @@ impl VoicePipeline {
                     max_gap_ms,
                     l2_passed,
                     wake_end_cursor: None,
+                    class,
                 };
                 self.on_keyword_at(
                     &device, &keyword, ts, fed_ms, self_heard, provenance, rms_dbfs, lag_ms,
@@ -1661,6 +1747,10 @@ impl VoicePipeline {
                     // it is running with (0 = an older gateway).
                     st.kws_threshold = threshold;
                     st.kws_score = score;
+                    // Contract v0.33: the input gain the loaded model said it
+                    // applies, read off the spotter's ready line the gateway
+                    // forwards in `detail` (gateway PR #96).
+                    st.kws_gain = crate::gateway::applied_kws_gain(&detail);
                     // R1g/P7: a gateway restart keeps its lifetime counters
                     // while this core's are zeroed. Remember the epoch and the
                     // gateway's count at the moment we first saw it; the two
@@ -1819,6 +1909,27 @@ impl VoicePipeline {
                 }
                 self.notify_s2s_mute(&device, muted);
                 self.push_assistant_state(&device, false);
+            }
+            DeviceEvent::BluetoothState {
+                device,
+                enabled,
+                connected,
+                peer_name,
+                discoverable,
+                source,
+                ..
+            } => {
+                self.note(
+                    "bluetooth_state",
+                    json!({
+                        "device": device,
+                        "enabled": enabled,
+                        "connected": connected,
+                        "peer_name": peer_name,
+                        "discoverable": discoverable,
+                        "source": source,
+                    }),
+                );
             }
             DeviceEvent::PlayStage {
                 play_id,
@@ -2504,11 +2615,18 @@ impl VoicePipeline {
                 }
             }
         }
-        // M6c-2: the output tone is configuration; a reconnected legacy device
-        // (or a v2 device that explicitly advertises legacy `audio_eq`) gets
-        // the saved curve. V2 gateways without EQ capability (e.g. Android)
-        // are skipped cleanly.
-        if !has_v2 || (!has_v2_audio_eq && capabilities.iter().any(|c| c == "audio_eq")) {
+        // M6c-2: the output tone is configuration; a reconnected device gets
+        // the saved curve only if it advertises an audio-EQ capability
+        // (`config_block_audio_eq`, or the legacy `audio_eq` name). A device
+        // with neither — an R1/Android gateway that shapes its own sound, or
+        // an ESP32 descriptor without EQ — would ignore the legacy frame, so
+        // it is skipped instead of logging a push that never took effect.
+        // V2 gateways with `config_block_audio_eq` are served by the v2
+        // dispatch below, not by this legacy frame.
+        if !has_v2
+            && (capabilities.iter().any(|c| c == "config_block_audio_eq")
+                || capabilities.iter().any(|c| c == "audio_eq"))
+        {
             if let Err(e) = self.push_audio_eq(device) {
                 self.note(
                     "audio_eq_push_failed",
@@ -2519,14 +2637,26 @@ impl VoicePipeline {
 
         let v2_duplex = if has_v2_duplex { explicit_duplex } else { None };
         let v2_led = if has_v2_led { saved_led } else { None };
-        let v2_audio_eq = has_v2_audio_eq
-            && self
-                .store
-                .config_get(crate::config::AUDIO_EQ_KEY)
-                .ok()
-                .flatten()
-                .is_some();
         let runtime_handle = tokio::runtime::Handle::try_current().ok();
+        // C2 slice 2: an EQ-capable v2 gateway gets its tone on EVERY fresh
+        // session — its own override when one is stored, otherwise the
+        // class/profile default (owner rule: a fresh install must not keep
+        // playing the gateway's boot default while the console shows another
+        // value). Gated by the once-per-boot flag like the acoustics block;
+        // a failed apply clears the flag again so the next ConfigState /
+        // online event retries (the LX06 state_revision_mismatch lesson).
+        let v2_audio_eq = if has_v2_audio_eq && runtime_handle.is_some() {
+            let mut states = crate::lock_or_recover(&self.states, "voice.states");
+            let st = states.entry(device.to_string()).or_default();
+            if st.audio_eq_reconciled {
+                false
+            } else {
+                st.audio_eq_reconciled = true;
+                true
+            }
+        } else {
+            false
+        };
         let v2_acoustics = if has_v2_acoustics && runtime_handle.is_some() {
             let saved_profile = crate::config::ConfigService::new(self.store.clone())
                 .unit_acoustic_profiles()
@@ -2634,6 +2764,11 @@ impl VoicePipeline {
                             crate::config_delivery::dispatch_audio_eq_v2(&store, &hub, &device_id)
                                 .await;
                         if outcome.state != "applied" {
+                            if let Some(st) = crate::lock_or_recover(&pipe.states, "voice.states")
+                                .get_mut(&device_id)
+                            {
+                                st.audio_eq_reconciled = false;
+                            }
                             tracing::warn!(
                                 device = %device_id,
                                 state = outcome.state,
@@ -2731,6 +2866,7 @@ impl VoicePipeline {
             st.error_flash_until_ms = 0;
             st.acoustics_reconciled = false;
             st.kws_reconciled = false;
+            st.audio_eq_reconciled = false;
         }
         if let Some(arc) = self.mic_arc(device) {
             crate::lock_or_recover(&arc, "voice.mic.dev").reset();
@@ -2741,6 +2877,9 @@ impl VoicePipeline {
                 slot.remove(device);
             }
         }
+        // Contract v0.33: audio from before the disconnect is not evidence
+        // for a hit after it. A capture still open is kept as it stands.
+        self.retire_trigger_ring(device);
         self.clear_learning_wait(device);
         self.push_assistant_state(device, false);
     }

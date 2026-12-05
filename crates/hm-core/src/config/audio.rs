@@ -10,6 +10,38 @@ use serde::{Deserialize, Serialize};
 /// user's own peaking bands on top of it.
 pub const AUDIO_EQ_KEY: &str = "audio_eq";
 
+/// C2 slice 2: the per-device tone overrides, a map keyed by `stable_id`
+/// (the `device_led_configs` pattern). Absent entry = the device follows the
+/// household layer; present entry wins for that one device.
+pub const DEVICE_AUDIO_EQS_KEY: &str = "device_audio_eqs";
+
+/// Where a device's effective tone came from. Reported by the management API
+/// so the console can say "inherited" instead of implying an override exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioEqSource {
+    /// This device has its own saved override (`device_audio_eqs`).
+    Device,
+    /// The household row (`audio_eq`) applies (no per-device override).
+    Node,
+    /// The device-class default applies: LX06 / Android-class devices are
+    /// original-sound passthrough unless they carry their own entry (owner
+    /// rule 2026-12-04: measured acoustics are not copied across models).
+    ClassDefault,
+    /// Nothing is stored anywhere: the hardware profile default applies.
+    ProfileDefault,
+}
+
+impl AudioEqSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::Node => "node",
+            Self::ClassDefault => "class_default",
+            Self::ProfileDefault => "profile_default",
+        }
+    }
+}
+
 /// The EchoMuse biscuit voicing's LINEAR part, for the console's curve
 /// drawing only: the gateway owns the real chain (which also has the bass
 /// guard and the three compressors, so this is not the whole response).
@@ -79,6 +111,32 @@ impl Default for AudioEqConfig {
 pub const AUDIO_CURVES: [&str; 5] = ["echomuse", "official", "rui", "custom", "off"];
 
 impl AudioEqConfig {
+    /// Original-sound passthrough (`curve = "off"`), preserving the default
+    /// reference `bands` so toggling processing back on in the Web Console
+    /// immediately restores a valid curve.
+    pub fn passthrough() -> Self {
+        Self {
+            curve: "off".into(),
+            ..Self::default()
+        }
+    }
+
+    /// Device-class default for the output tone (C2 slice 2, owner decision
+    /// 2026-12-04): an LX06 or Android-class device defaults to original-sound
+    /// passthrough — the EchoMuse voicing was measured on Dot2-class drivers
+    /// and must not be copied onto a different model (AGENTS.md). A standard
+    /// (Dot2-class) device keeps its Core's hardware-profile default, which is
+    /// `echomuse` on `default`/`generic-android` cores and `off` on
+    /// `phicomm-r1`.
+    pub fn class_default(class: crate::voice::DeviceKwsClass, profile_default: &Self) -> Self {
+        match class {
+            crate::voice::DeviceKwsClass::Lx06 | crate::voice::DeviceKwsClass::Android => {
+                Self::passthrough()
+            }
+            crate::voice::DeviceKwsClass::Standard => profile_default.clone(),
+        }
+    }
+
     /// What the gateway would clamp anyway is refused here instead, so the
     /// console shows the error rather than a silently different curve.
     pub fn validate(&self) -> std::result::Result<(), String> {

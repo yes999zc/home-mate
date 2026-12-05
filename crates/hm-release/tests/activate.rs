@@ -1,6 +1,6 @@
 //! Host integration test for the whole M8a release path: pack → install →
 //! activate → health → rollback, against a stub management API and a fake
-//! device root. The real device drills are in docs/d/m8a-20261113.md.
+//! device root. The real device drills are in the M8a drill record.
 //!
 //! A debug build accepts `HM_RELEASE_PUBKEY_OVERRIDE`; this test signs with a
 //! throwaway key so the production private key never enters the repository.
@@ -330,7 +330,7 @@ fn release_lifecycle_install_activate_rollback() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let paths = Paths::for_test(root.join("hm"), root.join("fw"));
-    let stub = start_stub(paths.root.clone(), "aaaa1111", "index-test.js");
+    let stub = start_stub(paths.root.clone(), "aaaa11112222", "index-test.js");
     device(&paths, &stub);
     let paths = Paths {
         root: paths.root,
@@ -339,7 +339,7 @@ fn release_lifecycle_install_activate_rollback() {
     };
 
     // --- R1: pack, install, activate -------------------------------------
-    let r1 = pack_release(&root, "aaaa1111", 1, "AEOBC");
+    let r1 = pack_release(&root, "aaaa11112222", 1, "AEOBC");
     install_fixture(&paths, r1.to_str().unwrap(), false, None).unwrap();
     let id1 = "1-test-1";
     assert!(paths.releases().join(id1).join("manifest.json").is_file());
@@ -352,7 +352,7 @@ fn release_lifecycle_install_activate_rollback() {
     let st = state::State::load(&paths.state_path()).unwrap();
     let active = st.active.as_ref().expect("active release recorded");
     assert_eq!(active.id, id1);
-    assert_eq!(active.build_id, "aaaa1111");
+    assert_eq!(active.build_id, "aaaa11112222");
     assert_eq!(st.previous, None);
     let last = st.last.as_ref().unwrap();
     assert_eq!(last.status, "ok");
@@ -388,7 +388,7 @@ fn release_lifecycle_install_activate_rollback() {
     );
     assert_eq!(
         crypto::sha256_file(&paths.core_bin_dir().join("core_a")).unwrap(),
-        crypto::sha256_bytes(&fake_elf_aarch64("aaaa1111"))
+        crypto::sha256_bytes(&fake_elf_aarch64("aaaa11112222"))
     );
     // Console + model now point into the release; the originals were adopted.
     assert!(std::fs::read_link(paths.web())
@@ -408,7 +408,7 @@ fn release_lifecycle_install_activate_rollback() {
         }));
 
     // --- Rejections: tampered bytes, wrong model, replay ------------------
-    let r2 = pack_release(&root, "bbbb2222", 2, "AEOBC");
+    let r2 = pack_release(&root, "bbbb22223333", 2, "AEOBC");
     let raw = std::fs::read(&r2).unwrap();
     let pos = raw.windows(9).position(|w| w == b"hm-core 0").unwrap();
     let mut bad = raw.clone();
@@ -427,7 +427,7 @@ fn release_lifecycle_install_activate_rollback() {
             == id1
     );
 
-    let wrong_model = pack_release(&root, "cccc3333", 9, "OTHERMODEL");
+    let wrong_model = pack_release(&root, "cccc33334444", 9, "OTHERMODEL");
     let err = install_fixture(&paths, wrong_model.to_str().unwrap(), false, None).unwrap_err();
     assert!(err.contains("model mismatch"), "{err}");
 
@@ -439,7 +439,7 @@ fn release_lifecycle_install_activate_rollback() {
     // the snapshot was taken at 5, so the rollback must schedule a DB restore.
     std::fs::write(
         paths.schema_sidecar(),
-        serde_json::json!({"schema": 6, "build": "bbbb2222", "ms": 1}).to_string(),
+        serde_json::json!({"schema": 6, "build": "bbbb22223333", "ms": 1}).to_string(),
     )
     .unwrap();
     install_fixture(&paths, r2.to_str().unwrap(), false, None).unwrap();
@@ -498,7 +498,7 @@ fn release_lifecycle_install_activate_rollback() {
         &std::fs::read(paths.releases().join("restore-on-boot.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(marker["for_build"], "aaaa1111");
+    assert_eq!(marker["for_build"], "aaaa11112222");
     let manifest: Manifest = Manifest::from_bytes(
         &std::fs::read(paths.releases().join(id1).join("manifest.json")).unwrap(),
     )
@@ -514,7 +514,7 @@ fn verify_rejects_a_package_whose_manifest_was_edited() {
     let root = std::env::temp_dir().join(format!("hm-rel-verify-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let tar = pack_release(&root, "dddd4444", 4, "AEOBC");
+    let tar = pack_release(&root, "dddd44445555", 4, "AEOBC");
     // Editing the manifest inside the archive changes the signed bytes even
     // if the JSON stays parseable.
     let raw = std::fs::read(&tar).unwrap();
@@ -560,7 +560,7 @@ fn a_fresh_node_activates_because_activation_pushes_the_word_list() {
     std::fs::create_dir_all(&root).unwrap();
     let base = Paths::for_test(root.join("hm"), root.join("fw"));
     // kws_running = false: this node has never been given words.
-    let stub = start_stub_with(base.root.clone(), "eeee5555", "index-test.js", false);
+    let stub = start_stub_with(base.root.clone(), "eeee55556666", "index-test.js", false);
     device(&base, &stub);
     let paths = Paths {
         root: base.root,
@@ -568,7 +568,7 @@ fn a_fresh_node_activates_because_activation_pushes_the_word_list() {
         core_url: stub.base.clone(),
     };
 
-    let tar = pack_release(&root, "eeee5555", 5, "AEOBC");
+    let tar = pack_release(&root, "eeee55556666", 5, "AEOBC");
     install_fixture(&paths, tar.to_str().unwrap(), false, None).unwrap();
     let id = "5-test-5";
     let code = activate::run(&paths, Some(id.into()), false, "fresh node").unwrap();
@@ -604,7 +604,7 @@ fn a_healthy_node_is_not_sent_words_again() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let base = Paths::for_test(root.join("hm"), root.join("fw"));
-    let stub = start_stub_with(base.root.clone(), "ffff6666", "index-test.js", true);
+    let stub = start_stub_with(base.root.clone(), "ffff66667777", "index-test.js", true);
     device(&base, &stub);
     let paths = Paths {
         root: base.root,
@@ -612,7 +612,7 @@ fn a_healthy_node_is_not_sent_words_again() {
         core_url: stub.base.clone(),
     };
 
-    let tar = pack_release(&root, "ffff6666", 6, "AEOBC");
+    let tar = pack_release(&root, "ffff66667777", 6, "AEOBC");
     install_fixture(&paths, tar.to_str().unwrap(), false, None).unwrap();
     let code = activate::run(&paths, Some("6-test-6".into()), false, "healthy node").unwrap();
     assert_eq!(code, 0);
@@ -637,7 +637,7 @@ fn a_slim_core_package_is_refused_by_install_admission() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let base = Paths::for_test(root.join("hm"), root.join("fw"));
-    let stub = start_stub_with(base.root.clone(), "11110000", "index-test.js", true);
+    let stub = start_stub_with(base.root.clone(), "111100002222", "index-test.js", true);
     device(&base, &stub);
     let paths = Paths {
         root: base.root,
@@ -647,7 +647,7 @@ fn a_slim_core_package_is_refused_by_install_admission() {
 
     // Turn the fixture's fat core into the slim shape build.rs emits for
     // `--no-default-features`: same bytes, marker says `none`.
-    let dir = build_release_dir(&root, "11110000");
+    let dir = build_release_dir(&root, "111100002222");
     let core_path = dir.join("components/core-aarch64");
     let mut core = std::fs::read(&core_path).unwrap();
     let fat = b"hm-core-vad silero\0";
@@ -660,7 +660,7 @@ fn a_slim_core_package_is_refused_by_install_admission() {
     core[at..at + fat.len()].copy_from_slice(&slim);
     std::fs::write(&core_path, &core).unwrap();
 
-    let tar = pack_release_from(&root, &dir, "11110000", 5, "AEOBC", true);
+    let tar = pack_release_from(&root, &dir, "111100002222", 5, "AEOBC", true);
     let err = install_fixture(&paths, tar.to_str().unwrap(), false, None).unwrap_err();
     assert!(err.contains("vad backend 'none'"), "{err}");
     assert!(

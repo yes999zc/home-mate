@@ -49,7 +49,7 @@ async def run(args):
     root = Path(tempfile.mkdtemp(prefix="voice-system-", dir=args.output_dir.resolve()))
     deadline = time.monotonic() + args.timeout
     report = {"status": "failed", "scope": "real-main-firmware-voice", "checks": [], "failures": [],
-              "case": args.case, "closed_reconnect_same_utterance": {"status": "unexercised", "issue": "https://github.com/yes999zc/home-mate/issues/141"}, "same_utterance_wake": {"status": "unexercised", "scope": "first_normal_voice_only", "issue": "https://github.com/yes999zc/home-mate/issues/138"}, "coverage": {f"P{i:02}": {"status": "unexercised"} for i in range(1, 14)},
+              "case": args.case, "closed_reconnect_same_utterance": {"status": "unexercised", "issue": "private tracking issue 141"}, "same_utterance_wake": {"status": "unexercised", "scope": "first_normal_voice_only", "issue": "private tracking issue 138"}, "coverage": {f"P{i:02}": {"status": "unexercised"} for i in range(1, 14)},
               "limitations": ["No actual KWS model recognition, acoustic/AEC measurements or physical hardware",
                   "No distributed owner/partition acceptance, NAS memory or learning"],
               "sources": {"core": source_manifest(args.core_source), "gateway": source_manifest(args.gateway_source)},
@@ -153,7 +153,8 @@ async def run(args):
         )
         if not inline:
             report.setdefault("wake_preambles", []).append(await prepare_wake(0))
-        provider.enqueue(case, f"请告诉我系统测试结果，编号{case}")
+        transcript = f"你好小瑞，请告诉我系统测试结果，编号{case}" if inline else f"请告诉我系统测试结果，编号{case}"
+        provider.enqueue(case, transcript)
         before_audio = probe(0).get("nonzero_playback_calls", 0)
         before_tasks = {row["id"] for row in (await request(cores[0], "GET", "/api/v0/tasks"))["tasks"]}
         await spoken_segment(0, inline)

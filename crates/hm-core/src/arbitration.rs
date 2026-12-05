@@ -56,9 +56,9 @@ pub const LOUDER_DB: f32 = 3.0;
 pub const MIN_LOUDNESS_EVIDENCE_DBFS: f32 = -50.0;
 /// Minimum near-end SNR (dB) required for a claim's loudness to be trusted.
 pub const MIN_SNR_DB: f32 = 6.0;
-/// How long a node waits for peer claims before acting (200 ms, plus late
+/// How long a node waits for peer claims before acting (320 ms, plus late
 /// claims up to [`COALESCE_MS`] via [`Arbiter::late_claims`]).
-pub const WINDOW_MS: u64 = 200;
+pub const WINDOW_MS: u64 = 320;
 
 /// One node's report of hearing the wake phrase.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -118,6 +118,12 @@ pub struct Claim {
     /// passive claim that must never veto an active KWS wake into dual silence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passive_wake_capable: Option<bool>,
+    /// Explicit household acoustic domain opt-in for stationary/configured
+    /// mobile-profile gateways (e.g. an Android box with per-device
+    /// `wake_arbitration: enforce|observe` or an assigned household room).
+    /// When `None`, peers infer household membership from `profile_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub household_domain: Option<bool>,
 }
 
 impl Claim {
@@ -137,6 +143,7 @@ impl Claim {
             clock_error_ms: None,
             sent_at_ms: None,
             passive_wake_capable: None,
+            household_domain: None,
         }
     }
 
@@ -190,6 +197,12 @@ impl Claim {
 
     pub fn with_passive_wake_capable(mut self, capable: Option<bool>) -> Self {
         self.passive_wake_capable = capable;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_household_domain(mut self, opted_in: Option<bool>) -> Self {
+        self.household_domain = opted_in;
         self
     }
 }
@@ -361,6 +374,9 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
                     .map(str::trim)
                     .is_none_or(str::is_empty)
             }));
+    // Cross-profile claims can compare loudness once every peer in the group
+    // has an explicitly calibrated mic gain (`calibrated == true`).
+    let effective_profile_mismatch = profile_mismatch && !group.iter().all(|c| c.calibrated);
 
     let loudness_eligible = |c: &Claim| -> Option<f32> {
         if c.clipped {
@@ -389,7 +405,7 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
         }
     };
 
-    let mut levels: Vec<(&Claim, f32, f32)> = if profile_mismatch {
+    let mut levels: Vec<(&Claim, f32, f32)> = if effective_profile_mismatch {
         Vec::new()
     } else {
         group
@@ -506,18 +522,18 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
         .collect();
     let sole_contender_vs_blocked_passives =
         contending_levels.len() == 1 && all_others_blocked_passive(&contending_levels[0].0.device);
-    let mut incomplete_evidence = profile_mismatch
+    let mut incomplete_evidence = effective_profile_mismatch
         || levels.len() < 2
         || (contending_levels.len() < 2 && !sole_contender_vs_blocked_passives);
 
     // 3. The loudest two measured claims are within LOUDER_DB (or below
     //    MIN_LOUDNESS_EVIDENCE_DBFS), or peers lack comparable level evidence.
-    //    When heterogeneous hardware profiles mix in the same round (e.g.
-    //    Dot2 + LX06), prune claims that are clearly dominated (>= LOUDER_DB)
-    //    by a SAME-profile peer before falling back to cross-profile arrival
-    //    time, so one mixed-model peer never lets a quiet far-room Dot2 beat a
-    //    loud near-room Dot2.
-    let mut tier: Vec<&Claim> = if profile_mismatch {
+    //    When uncalibrated heterogeneous hardware profiles mix in the same
+    //    round (e.g. Dot2 + LX06), prune claims that are clearly dominated
+    //    (>= LOUDER_DB) by a SAME-profile peer before falling back to
+    //    cross-profile arrival time, so one mixed-model peer never lets a
+    //    quiet far-room Dot2 beat a loud near-room Dot2.
+    let mut tier: Vec<&Claim> = if effective_profile_mismatch {
         let mut dominated: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for pv in &distinct_profiles {
             let pv_max_active_raw = group
@@ -576,6 +592,37 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
             .copied()
             .filter(|c| !dominated.contains(c.device.as_str()))
             .collect();
+        // Cross-profile weak-signal guard for opted-in mobile-profile gateways
+        // (`android-v2`): when a fixed household speaker array hears a clear
+        // above-floor active KWS wake (`>= MIN_LOUDNESS_EVIDENCE_DBFS`), prune
+        // any opted-in mobile-profile claim whose raw level is sub-floor bleed
+        // (`< MIN_LOUDNESS_EVIDENCE_DBFS`, e.g. -63 dBFS AGC-boosted KWS) while
+        // preserving cross-array (`dot2` vs `lx06`) profile isolation untouched.
+        let has_above_floor_fixed_active = survivors.iter().any(|c| {
+            !is_passive(c)
+                && !crate::gateway::DeviceHub::is_mobile_profile_version(
+                    c.profile_version.as_deref(),
+                )
+                && loudness_eligible(c).is_some_and(|raw| raw >= MIN_LOUDNESS_EVIDENCE_DBFS)
+        });
+        let survivors: Vec<&Claim> = if has_above_floor_fixed_active {
+            let kept: Vec<&Claim> = survivors
+                .iter()
+                .copied()
+                .filter(|c| {
+                    !crate::gateway::DeviceHub::is_mobile_profile_version(
+                        c.profile_version.as_deref(),
+                    ) || valid_rms(c).is_none_or(|raw| raw >= MIN_LOUDNESS_EVIDENCE_DBFS)
+                })
+                .collect();
+            if kept.is_empty() {
+                survivors
+            } else {
+                kept
+            }
+        } else {
+            survivors
+        };
         if survivors.is_empty() {
             group.clone()
         } else {
@@ -633,7 +680,7 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
     let tier_has_active_kws = tier.iter().any(|c| !is_passive(c));
     let sticky_has_active_kws = sticky_only.iter().any(|c| !is_passive(c));
     let sticky_beats_tier_active_raw =
-        if !profile_mismatch && tier_has_active_kws && !sticky_has_active_kws {
+        if !effective_profile_mismatch && tier_has_active_kws && !sticky_has_active_kws {
             let best_sticky_raw = sticky_only
                 .iter()
                 .filter_map(|c| loudness_eligible(c))
@@ -1046,7 +1093,12 @@ impl Arbiter {
     }
 
     fn claim_in_household_domain(claim: &Claim) -> bool {
-        !crate::gateway::DeviceHub::is_mobile_profile_version(claim.profile_version.as_deref())
+        match claim.household_domain {
+            Some(v) => v,
+            None => !crate::gateway::DeviceHub::is_mobile_profile_version(
+                claim.profile_version.as_deref(),
+            ),
+        }
     }
 
     /// Collect compatible claims from sibling local devices attached to this
@@ -1435,9 +1487,10 @@ impl Arbiter {
         let body = serde_json::to_value(&claim).unwrap_or(Value::Null);
         let deadline = Instant::now() + window;
         // One budget for the whole exchange, not one per peer: the requests
-        // run concurrently and each is capped at half the window, so the wait
-        // below is the remainder of a bound that cannot grow with the fleet.
-        let per_request = window.min(Duration::from_millis(80));
+        // run concurrently and each is capped below the exchange window, so
+        // higher-RTT peers (e.g. Wi-Fi Android gateways at ~200 ms) still land
+        // inside the window without letting total wait grow with the fleet.
+        let per_request = window.min(Duration::from_millis(280));
         let (answers, replies) = self.fleet.wake_claim(&body, per_request).await;
         // Peers answer with their own claim; inbound POSTs from peers that
         // broadcast first arrive through `inbound`. Both are the same
@@ -1828,14 +1881,31 @@ mod tests {
         assert_eq!(d.winner.device, "dot2-e");
         assert_eq!(d.why, Why::IncompleteFallback);
 
-        // Mismatched profile_version across peers falls back to IncompleteFallback.
+        // Mismatched profile_version with an uncalibrated peer falls back to IncompleteFallback.
         let claims = [
             c("dot2-e", 1000, Some(-35.0)).with_profile_version(Some("v1".into())),
-            c("dot2-c", 1050, Some(-18.0)).with_profile_version(Some("v2".into())),
+            c("dot2-c", 1050, Some(-18.0))
+                .with_profile_version(Some("v2".into()))
+                .with_calibrated(false),
         ];
         let d = decide(&claims, &[]).unwrap();
         assert_eq!(d.winner.device, "dot2-e");
         assert_eq!(d.why, Why::IncompleteFallback);
+
+        // When all peers across different profiles are calibrated, loudness still decides.
+        let claims = [
+            c("dot2-d", 1250, Some(-32.55))
+                .with_snr_db(Some(27.68))
+                .with_profile_version(Some("dot2-array-postaec-v1".into()))
+                .with_calibrated(true),
+            c("r1-study", 1000, Some(-39.82))
+                .with_snr_db(Some(26.62))
+                .with_profile_version(Some("android-v2".into()))
+                .with_calibrated(true),
+        ];
+        let d = decide(&claims, &[]).unwrap();
+        assert_eq!(d.winner.device, "dot2-d");
+        assert_eq!(d.why, Why::Louder);
     }
 
     #[test]
@@ -2123,8 +2193,9 @@ mod stale_claim_tests {
         let dot2_c = c("dot2-c", 1000, Some(-35.0))
             .with_word("你好小智")
             .with_profile_version(Some("dot2-array-postaec-v1".into()));
-        let lx06_passive =
-            c("lx06", 900, Some(-40.0)).with_profile_version(Some("lx06-array-v1".into()));
+        let lx06_passive = c("lx06", 900, Some(-40.0))
+            .with_profile_version(Some("lx06-array-v1".into()))
+            .with_calibrated(false);
 
         let dec = decide(&[dot2_c.clone(), dot2_d.clone(), lx06_passive], &[]).unwrap();
         assert_eq!(
@@ -2136,7 +2207,8 @@ mod stale_claim_tests {
         // and dominated dot2-c (t=1000) stays excluded.
         let lx06_active = c("lx06", 1080, Some(-42.0))
             .with_word("你好小智")
-            .with_profile_version(Some("lx06-array-v1".into()));
+            .with_profile_version(Some("lx06-array-v1".into()))
+            .with_calibrated(false);
         let dec2 = decide(&[dot2_c, dot2_d, lx06_active], &[]).unwrap();
         assert_eq!(dec2.winner.device, "dot2-d");
         assert_eq!(dec2.why, Why::IncompleteFallback);
@@ -2345,7 +2417,8 @@ mod stale_claim_tests {
             .with_profile_version(Some("dot2-array-postaec-v1".into()));
         let lx06_active = c("lx06", 1080, Some(-40.0))
             .with_word("你好小瑞")
-            .with_profile_version(Some("lx06-array-v1".into()));
+            .with_profile_version(Some("lx06-array-v1".into()))
+            .with_calibrated(false);
 
         let dec_3a = decide(
             &[
@@ -2499,7 +2572,8 @@ mod stale_claim_tests {
             .with_profile_version(Some("dot2-array-postaec-v1".into()));
         let lx06_passive = c("lx06", 1080, Some(-40.0))
             .with_passive_wake_capable(Some(true))
-            .with_profile_version(Some("lx06-array-v1".into()));
+            .with_profile_version(Some("lx06-array-v1".into()))
+            .with_calibrated(false);
 
         let dec_3a = decide(
             &[
@@ -2539,5 +2613,77 @@ mod stale_claim_tests {
             "blocked passive sticky dot2-c must not eliminate dot2-b (-19.0) and steal win"
         );
         assert_ne!(dec_3b.why, Why::SessionSticky);
+    }
+
+    #[test]
+    fn mixed_profile_sub_floor_android_bleed_yields_to_clear_dot2() {
+        // Reproduces the 2026-12-03 22:09:06 incident: dot2-e hears "你好小瑞" clearly at
+        // -34.63 dBFS while android-rk322x-box hears -63.21 dBFS far-room bleed with an
+        // earlier heard_ms. Even across mismatched profiles, a sub-floor (< -50 dBFS)
+        // claim must yield to a clear above-floor active KWS claim.
+        let dot2_e = c("dot2-e", 1_000_918, Some(-34.63))
+            .with_word("你好小瑞")
+            .with_snr_db(Some(12.52))
+            .with_echo_health(Some("healthy".into()))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let android_box = c("android-rk322x-box-3fe5", 1_000_573, Some(-63.21))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("android-v2".into()))
+            .with_calibrated(false)
+            .with_household_domain(Some(true));
+
+        let dec = decide(&[dot2_e, android_box], &[]).unwrap();
+        assert_eq!(
+            dec.winner.device, "dot2-e",
+            "clear above-floor dot2-e (-34.63 dBFS) must beat sub-floor cross-room android bleed (-63.21 dBFS)"
+        );
+    }
+
+    #[test]
+    fn opted_in_mobile_android_claim_joins_household_arbiter() {
+        let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let arbiter = Arbiter::new(store);
+        let now = crate::id::now_ms() as i64;
+
+        // Default mobile android-v2 claim (household_domain = None) stays isolated
+        // and omits `household_domain` on the wire for legacy peer compatibility.
+        let mobile_default = c("android-phone", now, Some(-25.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("android-v2".into()));
+        let default_wire = serde_json::to_value(&mobile_default).unwrap();
+        assert!(
+            default_wire.get("household_domain").is_none(),
+            "None household_domain must be omitted on the wire: {default_wire}"
+        );
+        let resp_isolated = arbiter.inbound(mobile_default);
+        assert_eq!(resp_isolated["state"], "no_round");
+
+        // Opted-in stationary android-v2 claim (household_domain = Some(true))
+        // round-trips over JSON, enters peer inbound contention, and sees open Dot2 rounds.
+        let dot2_round = c("dot2-e", now + 50, Some(-34.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let rid = arbiter.begin(dot2_round);
+
+        let android_opt_in = c("android-rk322x-box-3fe5", now, Some(-63.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("android-v2".into()))
+            .with_household_domain(Some(true));
+        let opt_in_wire = serde_json::to_value(&android_opt_in).unwrap();
+        assert_eq!(opt_in_wire["household_domain"], true);
+        let android_opt_in: Claim = serde_json::from_value(opt_in_wire).unwrap();
+        assert_eq!(android_opt_in.household_domain, Some(true));
+        let resp_opted = arbiter.inbound(android_opt_in);
+        assert_eq!(resp_opted["state"], "collected");
+        assert_eq!(resp_opted["claim"]["device"], "dot2-e");
+
+        let claims = arbiter.claims_so_far(&rid);
+        assert!(
+            claims
+                .iter()
+                .any(|cl| cl.device == "android-rk322x-box-3fe5"),
+            "opted-in android claim must merge into open Dot2 round: {claims:?}"
+        );
+        arbiter.finish(&rid);
     }
 }

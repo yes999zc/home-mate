@@ -7,6 +7,7 @@
  */
 import { computed } from 'vue'
 import { t } from '../i18n'
+import { supportsCoreTone } from '../deviceCaps'
 import { advancedMode } from '../stores/advanced'
 import {
   deviceName,
@@ -35,13 +36,19 @@ import VolumeCard from '../components/device/VolumeCard.vue'
 import ToneCard from '../components/device/ToneCard.vue'
 import LedCard from '../components/device/LedCard.vue'
 import MuteCard from '../components/device/MuteCard.vue'
+import BluetoothCard from '../components/device/BluetoothCard.vue'
 import DisplayImageCard from '../components/device/DisplayImageCard.vue'
 import MicCard from '../components/device/MicCard.vue'
 import AcousticsCard from '../components/device/AcousticsCard.vue'
 import ReminderCard from '../components/device/ReminderCard.vue'
+import OtaCard from '../components/device/OtaCard.vue'
 import FirmwareCard from '../components/device/FirmwareCard.vue'
 
 const loadingFirst = computed(() => !mode.value && loading.value)
+// C2 PR1: Core changes the sound only on a device that accepts its EQ
+// (Dot2/LX06). The card is node-wide, so on a device that manages its own
+// sound the honest UI is a note, not a control that changes nothing.
+const toneCapable = computed(() => supportsCoreTone(selectedGateway.value?.capabilities))
 </script>
 
 <template>
@@ -81,14 +88,6 @@ const loadingFirst = computed(() => !mode.value && loading.value)
         />
         <AudioGateCard v-if="advancedMode" :key="`gate-${selected.device}`" :mode="mode" :device="selected" :refresh="refresh" />
 
-        <!-- Audit R2-2: the tone curve is one household-wide setting, so it
-             must not sit inside the selected device's block where it reads as
-             "this speaker's". -->
-        <section class="group">
-          <h2 class="group__title">{{ t('scopeSharedTitle') }}</h2>
-          <p class="group__sub">{{ t('scopeSharedSub') }}</p>
-          <ToneCard />
-        </section>
 
         <section :key="selected.device" class="device">
           <header class="device__head">
@@ -107,9 +106,21 @@ const loadingFirst = computed(() => !mode.value && loading.value)
             :gateway-device-id="selectedGateway?.stable_id ?? null"
             :volume="selectedGateway?.volume ?? null"
           />
+          <!-- C2 slice 2: the tone is a per-device control (the household
+               default shows as inherited). Only a device that accepts Core's
+               EQ gets the card; on R1/Android the note replaces the placebo. -->
+          <ToneCard v-if="toneCapable" :key="`tone-${selected.device}`" :device="selected.device" />
+          <p v-else class="device__note">{{ t('toneUnsupported') }}</p>
+
           <!-- protocol v1 (#8/#13): the remote mute latch — second writer
                beside the physical key, with its own provenance badge. -->
           <MuteCard :device="selected" :gateway-device-id="selectedGateway?.stable_id ?? null" />
+          <BluetoothCard
+            v-if="selectedGateway?.capabilities?.includes('bluetooth_sink')"
+            :key="`bt-${selected.device}`"
+            :gateway-device="selectedGateway"
+            :refresh="refresh"
+          />
           <DisplayImageCard
             v-if="selectedGateway?.capabilities?.includes('display_image')"
             :key="`dimg-${selected.device}`"
@@ -118,6 +129,10 @@ const loadingFirst = computed(() => !mode.value && loading.value)
           />
           <LedCard :device="selected" :gateway-device="selectedGateway" />
           <ReminderCard :key="`rem-${selected.device}`" :device="selected" :devices="devices" />
+          <!-- Contract v0.36: console-driven silent upgrade. The card gates
+               itself (capable → full loop; Android without the capability →
+               fallback note; other devices → renders nothing). -->
+          <OtaCard :key="`ota-${selected.device}`" :device="selected" :gateway-device="selectedGateway" />
           <MicCard v-if="advancedMode" :device="selected" :gateway-device="selectedGateway" />
           <AcousticsCard v-if="advancedMode" :key="`ac-${selected.device}`" :device="selected" />
         </section>
@@ -192,6 +207,12 @@ const loadingFirst = computed(() => !mode.value && loading.value)
 
 .device__name {
   font-size: var(--fs-lg);
+}
+
+.device__note {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--muted);
 }
 
 .device__meta {

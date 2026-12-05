@@ -56,8 +56,6 @@ export default {
   panelStyleSave: '保存播报风格与垫话',
   sectionAdvancedTitle: '高级与诊断',
   wakeTitle: '唤醒词',
-  scopeSharedTitle: '本核心共享的策略',
-  scopeSharedSub: '这些设置影响本核心内所有设备，跨核心需显式下发。历史记录注明修改来源；唤醒词按节点保留。',
   scopeGlobalHint: '节点全局设置：对本核心下所有设备生效。',
   scopeDeviceHint: '单设备覆盖：仅作用于当前设备 {device}，不会覆盖全局或其他设备。',
   followGlobalAcksTitle: '全局应答短语',
@@ -203,8 +201,16 @@ export default {
     '开启（默认）：空闲时的说话也会经过语音识别来匹配唤醒词，唤醒词没听清时仍可能被叫醒。代价是房间里的说话会发送到语音识别服务并记录日志。',
   asrFallbackOffNote:
     '关闭：只有在对话开启期间（已唤醒，或在 {seconds} 秒连续对话窗口内）才进行语音识别。空闲时的说话不识别、不上传。代价是唤醒仅靠固定唤醒词，彻底停止收音请用静音键。',
+  mediaWakeSliceEnabled: '放歌时唤醒：压低音量、保留小窗',
+  mediaWakeSliceHint:
+    '开启：放音乐/故事时喊唤醒词，播放不暂停，音箱自动压低音量完成这次对话，并用灯光确认唤醒（不插话）。关闭（所有设备默认）：唤醒会暂停播放并大声应答。',
+  mediaWakeSliceWarn:
+    '实验功能：压低音量的幅度按台实测调校，由管理员逐台放开。未确认放开前请保持关闭。',
+  wakeUnheardCueEnabled: '唤醒后没听清时轻声提示',
+  wakeUnheardCueHint:
+    '唤醒词打开了聆听窗口但关闭前没有任何语音被识别时，音箱轻声播一次「没听清」提示，不再一声不吭。该事件始终会记录。',
   toneTitle: '声音风格',
-  toneHint: '全局设置：所有音箱一致（音色不按设备分开）。小喇叭的底子是固定的：EchoMuse 在这台机器上实测的喇叭校正＋低音保护＋三段压缩；上面再叠十段图形 EQ（31.5 Hz–16 kHz），保存后立即生效，不需要重启。',
+  toneHint: '调这台音箱的音色：喇叭校正＋低音保护＋压缩是固定的，上面再叠十段图形 EQ（31.5 Hz–16 kHz）。保存后立即生效，不需要重启；没有单独设置过的音箱跟随本核心的默认音效。',
   tonePresetBalanced: '均衡',
   tonePresetTreble: '高音',
   tonePresetBass: '低音',
@@ -219,7 +225,13 @@ export default {
   toneBypassNote:
     '音效处理已关闭，当前为原声直通；推子已锁定但数值已保留，点击「保存并试听」后立即生效。',
   toneSavedNotApplied: '已保存，但设备没有确认生效',
-  toneGlobal: '全局：所有音箱',
+  toneSavedNoEqDevice: '已保存，但当前没有支持核心音效的设备，音箱声音没有变化。',
+  toneUnsupported: '这台设备的音效由设备自身管理，核心不会向它下发音效。',
+  toneScopeDevice: '仅此设备',
+  toneScopeInherited: '默认：跟随本核心',
+  toneResetToDefault: '恢复默认',
+  toneInheritedNote: '这台音箱没有单独的音色设置，当前跟随本核心的默认音效；在这里保存后只对它生效。',
+  toneSavedDeviceUnsupported: '已保存，但这台设备不接受核心音效，声音没有变化。',
   wakeLogTitle: '唤醒记录',
   wakeLogHint: '最近 24 小时内，每次对话是靠哪条路、哪个词启动的。误唤醒时看这里删词或改拼写；「转写未唤醒」那段是擦肩而过的句子，说明某个词太容易撞上。',
   wakeLogWindow: '最近 24 小时',

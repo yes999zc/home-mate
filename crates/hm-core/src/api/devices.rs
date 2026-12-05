@@ -448,6 +448,11 @@ pub struct DeviceMuteBody {
     muted: bool,
 }
 
+#[derive(Deserialize)]
+pub struct DeviceBluetoothBody {
+    pub enabled: bool,
+}
+
 /// v1 mechanism (#8/#13, 2026-11-16): set the device's mute latch remotely —
 /// the ONE management surface allowed to write the latch the physical key
 /// owns. The response carries the DEVICE's `MuteState` fact (correlated by
@@ -518,6 +523,38 @@ pub(super) async fn device_mute(
             "detail": "no correlated MuteState within 5s - check the device link and voice log",
         }))),
     }
+}
+
+/// Capability-gated Bluetooth sink toggle (`bluetooth_sink`).
+/// Calls the same unified `DeviceHub::set_bluetooth_confirmed` operation that
+/// voice control (`system.bluetooth` tool & voice fast-path) uses so Web
+/// Console and voice stay 100% in sync and always reflect the device's own
+/// correlated `BluetoothState` receipt.
+pub(super) async fn device_bluetooth(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    lan_exempt: Option<axum::Extension<super::LanExemptUnauthenticated>>,
+    Json(body): Json<DeviceBluetoothBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    super::reject_lan_exempt_loopback_device(&state, lan_exempt.as_ref(), &id)?;
+    if !state.hub.device_exists(&id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("unknown device '{id}'") })),
+        ));
+    }
+    let result = state
+        .hub
+        .set_bluetooth_confirmed(&id, body.enabled, std::time::Duration::from_secs(5))
+        .await
+        .map_err(|e| {
+            if e.contains("bluetooth_sink") || e.contains("offline") {
+                (StatusCode::CONFLICT, Json(json!({ "error": e })))
+            } else {
+                (StatusCode::BAD_GATEWAY, Json(json!({ "error": e })))
+            }
+        })?;
+    Ok(Json(result))
 }
 
 fn firmware_layout_json(layout: &crate::fwupdate::SlotLayout) -> Value {
@@ -737,6 +774,8 @@ pub(super) struct DeviceProfilePut {
     #[serde(default)]
     onset_threshold_dbfs: Option<f32>,
     #[serde(default)]
+    media_duck_db: Option<f32>,
+    #[serde(default)]
     mic_gain_offset_db: Option<f32>,
     #[serde(default)]
     mic_calibrated: Option<bool>,
@@ -813,6 +852,7 @@ pub(super) async fn device_profile_put(
         || body.mix_gain.is_some()
         || body.vad_threshold.is_some()
         || body.onset_threshold_dbfs.is_some()
+        || body.media_duck_db.is_some()
         || body.mic_gain_offset_db.is_some()
         || body.mic_calibrated.is_some();
     let has_acoustic =
@@ -836,6 +876,9 @@ pub(super) async fn device_profile_put(
         }
         if let Some(v) = body.onset_threshold_dbfs {
             a.onset_threshold_dbfs = Some(v);
+        }
+        if let Some(v) = body.media_duck_db {
+            a.media_duck_db = Some(v);
         }
         if let Some(v) = body.mic_gain_offset_db {
             a.mic_gain_offset_db = v;
@@ -968,6 +1011,182 @@ pub(super) async fn device_profile_put(
         "led": led,
         "led_config": led,
         "led_pushed": led_pushed,
+    })))
+}
+
+/// C2 slice 2: one device's output tone. `audio_eq` is the curve that
+/// APPLIES to this device right now; `source` says where it came from
+/// (`device` override > `node` household row > `class_default` for
+/// LX06/Android > `profile_default`). `audio_eq_state`/`audio_eq_receipt`
+/// report what the DEVICE says is active, so a configured-vs-applied
+/// mismatch (the recorded LX06 `off` vs device `custom` case) is surfaced,
+/// not hidden.
+pub(super) async fn device_audio_get(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let eq_capable = state.hub.device_supports(&id, "config_block_audio_eq")
+        || state.hub.device_supports(&id, "audio_eq");
+    let household = state
+        .config
+        .audio_eq()
+        .unwrap_or_else(|_| state.store.runtime_profile().default_audio_eq());
+    let (cfg, source) = state.voice.effective_audio_eq(&id).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    let override_cfg = state.config.device_audio_eq(&id).map_err(internal_error)?;
+    let (audio_eq_state, audio_eq_receipt) = match state
+        .hub
+        .device_config_blocks(&id)
+        .get(&crate::gateway::ConfigBlock::AudioEq)
+    {
+        Some(block) => {
+            let st = match block.state {
+                crate::gateway::ConfigReceiptStatus::Active => "applied",
+                crate::gateway::ConfigReceiptStatus::Failed
+                | crate::gateway::ConfigReceiptStatus::Unsupported => "failed",
+                crate::gateway::ConfigReceiptStatus::Superseded => "superseded",
+                crate::gateway::ConfigReceiptStatus::Validated
+                | crate::gateway::ConfigReceiptStatus::Persisted
+                | crate::gateway::ConfigReceiptStatus::Unknown => "saved_pending",
+            };
+            (st, serde_json::to_value(block).unwrap_or(json!(null)))
+        }
+        None => ("saved_pending", json!(null)),
+    };
+    Ok(Json(json!({
+        "device": id,
+        "audio_eq": cfg,
+        "source": source.as_str(),
+        "has_override": override_cfg.is_some(),
+        "override": override_cfg,
+        "household": { "curve": household.curve, "bands": household.bands },
+        "default": crate::config::AudioEqConfig::default(),
+        "curves": crate::config::AUDIO_CURVES,
+        "eq_capable": eq_capable,
+        "audio_eq_state": audio_eq_state,
+        "audio_eq_receipt": audio_eq_receipt,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct DeviceAudioPut {
+    #[serde(default)]
+    curve: Option<String>,
+    #[serde(default)]
+    bands: Option<Vec<crate::config::EqBandCfg>>,
+    /// `true` clears this device's override: the device follows the
+    /// household default again (the class default decides what that is for
+    /// LX06/Android units).
+    #[serde(default)]
+    inherit: Option<bool>,
+}
+
+fn internal_error(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": e.to_string() })),
+    )
+}
+
+fn bad_request_error(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": e.to_string() })),
+    )
+}
+
+pub(super) async fn device_audio_put(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<DeviceAudioPut>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // `inherit` wins over curve/bands: one request shape for "follow the
+    // household default again".
+    if body.inherit == Some(true) {
+        state
+            .config
+            .clear_device_audio_eq(&id, "console")
+            .map_err(bad_request_error)?;
+    } else {
+        let base = state
+            .config
+            .device_audio_eq(&id)
+            .map_err(bad_request_error)?
+            .unwrap_or_else(|| {
+                state
+                    .voice
+                    .effective_audio_eq(&id)
+                    .map(|(cfg, _)| cfg)
+                    .unwrap_or_default()
+            });
+        let cfg = crate::config::AudioEqConfig {
+            curve: body.curve.unwrap_or(base.curve),
+            bands: body.bands.unwrap_or(base.bands),
+        };
+        state
+            .config
+            .save_device_audio_eq(&id, cfg, "console")
+            .map_err(bad_request_error)?;
+    }
+
+    let (cfg, source) = state
+        .voice
+        .effective_audio_eq(&id)
+        .map_err(internal_error)?;
+    let has_override = body.inherit != Some(true);
+
+    // Delivery respects the merged strict caps rule (PR #340) and the v2
+    // preference: the legacy frame would mark pending v2 receipts superseded.
+    let eq_cap = state.hub.device_supports(&id, "config_block_audio_eq")
+        || state.hub.device_supports(&id, "audio_eq");
+    let has_v2 = state.hub.device_supports(&id, "config_apply_v2");
+    let (state_str, reason, sent, errors, receipt) = if has_v2 && eq_cap {
+        let outcome =
+            crate::config_delivery::dispatch_audio_eq_v2(&state.store, &state.hub, &id).await;
+        let sent = if outcome.state == "applied" {
+            vec![id.clone()]
+        } else {
+            Vec::new()
+        };
+        (outcome.state, None, sent, Vec::new(), outcome.receipt)
+    } else if !has_v2 && eq_cap {
+        match state.voice.push_audio_eq(&id) {
+            Ok(()) => ("applied", None, vec![id.clone()], Vec::new(), json!(null)),
+            Err(e) => (
+                "saved_not_applied",
+                None,
+                Vec::new(),
+                vec![json!({ "device": id, "error": e })],
+                json!(null),
+            ),
+        }
+    } else {
+        // Saved, but this device manages its own sound (no EQ capability of
+        // either name) — the honest answer, never a green "applied".
+        (
+            "saved_not_applied",
+            Some("device_not_eq_capable"),
+            Vec::new(),
+            Vec::new(),
+            json!(null),
+        )
+    };
+
+    Ok(Json(json!({
+        "state": state_str,
+        "reason": reason,
+        "device": id,
+        "audio_eq": cfg,
+        "source": source.as_str(),
+        "has_override": has_override,
+        "eq_capable": eq_cap,
+        "sent": sent,
+        "errors": errors,
+        "receipt": receipt,
     })))
 }
 

@@ -43,6 +43,26 @@ export const setDeviceMute = (id: string, muted: boolean, opts?: RequestOptions)
     opts,
   )
 
+export interface DeviceBluetoothResult {
+  applied: boolean
+  stage: string
+  task_id: string
+  device: string
+  enabled?: boolean
+  connected?: boolean
+  peer_name?: string
+  discoverable?: boolean
+  source?: string
+  detail?: string
+}
+
+export const setDeviceBluetooth = (id: string, enabled: boolean, opts?: RequestOptions) =>
+  request<DeviceBluetoothResult>(
+    `/api/v0/devices/${encodeURIComponent(id)}/bluetooth`,
+    { method: 'PUT', body: JSON.stringify({ enabled }) },
+    opts,
+  )
+
 export interface DisplayImageResult {
   ok: boolean
   task_id: string
@@ -96,6 +116,7 @@ export interface UnitAcousticProfile {
   mix_gain: number
   vad_threshold: number
   onset_threshold_dbfs?: number
+  media_duck_db?: number
   mic_gain_offset_db?: number
   mic_calibrated?: boolean
 }
@@ -367,6 +388,8 @@ export interface ModeDevice {
   asr_wake_fallback?: boolean
   proactive_asr_wake?: boolean
   wake_arbitration?: WakeArbitration['mode']
+  media_wake_slice?: boolean
+  wake_unheard?: { cue?: boolean; ack?: string }
   has_device_override?: boolean
   outputs: Array<{
     play_id: string
@@ -428,6 +451,9 @@ export interface ModeSnapshot {
   asr_wake_fallback?: boolean
   proactive_asr_wake?: boolean
   wake_arbitration?: WakeArbitration
+  media_wake_slice?: boolean
+  wake_unheard_cue?: boolean
+  wake_unheard_ack?: string
   sovereignty?: Array<{
     session_id: string
     room: string
@@ -499,6 +525,9 @@ export interface ModePatch {
   asr_wake_fallback?: boolean
   proactive_asr_wake?: boolean
   wake_arbitration?: WakeArbitration['mode']
+  media_wake_slice?: boolean
+  wake_unheard_cue?: boolean
+  wake_unheard_ack?: string
 }
 
 export const putMode = (device: string, patch: ModePatch, opts?: RequestOptions) =>
@@ -602,9 +631,65 @@ export const getAudioEq = (opts?: RequestOptions) =>
   request<AudioEqResponse>('/api/v0/config/audio', {}, opts)
 
 export const putAudioEq = (cfg: AudioEqConfig, opts?: RequestOptions) =>
-  request<{ state: string; curve: AudioCurve; bands: EqBandConfig[]; sent: string[]; errors: unknown[] }>(
+  request<{
+    state: string
+    curve: AudioCurve
+    bands: EqBandConfig[]
+    sent: string[]
+    errors: unknown[]
+    /** Why nothing was applied when state is 'saved_not_applied'. */
+    reason?: string | null
+  }>(
     '/api/v0/config/audio',
     { method: 'PUT', body: JSON.stringify(cfg) },
+    opts,
+  )
+
+/** C2 slice 2: the tone that APPLIES to one device, with its provenance. */
+export interface DeviceAudioResponse {
+  device: string
+  audio_eq: AudioEqConfig
+  /** device override > node household row > class default > profile default. */
+  source: 'device' | 'node' | 'class_default' | 'profile_default'
+  has_override: boolean
+  override: AudioEqConfig | null
+  household: AudioEqConfig
+  default: AudioEqConfig
+  curves: AudioCurve[]
+  eq_capable: boolean
+  /** What the DEVICE reports as active (receipt state), not what is configured. */
+  audio_eq_state: string
+  audio_eq_receipt: unknown
+}
+
+export interface DeviceAudioPutBody {
+  curve?: AudioCurve
+  bands?: EqBandConfig[]
+  /** true = drop this device's override; it follows the household default. */
+  inherit?: boolean
+}
+
+export const getDeviceAudio = (device: string, opts?: RequestOptions) =>
+  request<DeviceAudioResponse>(
+    `/api/v0/devices/${encodeURIComponent(device)}/audio`,
+    {},
+    opts,
+  )
+
+export const putDeviceAudio = (device: string, body: DeviceAudioPutBody, opts?: RequestOptions) =>
+  request<{
+    state: string
+    reason?: string | null
+    device: string
+    audio_eq: AudioEqConfig
+    source: DeviceAudioResponse['source']
+    has_override: boolean
+    eq_capable: boolean
+    sent: string[]
+    errors: unknown[]
+  }>(
+    `/api/v0/devices/${encodeURIComponent(device)}/audio`,
+    { method: 'PUT', body: JSON.stringify(body) },
     opts,
   )
 

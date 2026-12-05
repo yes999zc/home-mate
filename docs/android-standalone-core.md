@@ -39,16 +39,38 @@ Artifact output: `build/android-core/apk/HomeMate-Core-v<VER>-android-<abi>.apk`
 
 ## Deploying All-in-One Mode on Phicomm R1
 
-```bash
-# 1. Install and launch the companion Core APK (stock R1 adbd blocks bare `pm install`, so invoke Pm via app_process)
-adb -s <R1_LAN_IP>:5555 push build/android-core/apk/HomeMate-Core-v*-android-armeabi-v7a.apk /data/local/tmp/hm-core.apk
-adb -s <R1_LAN_IP>:5555 shell "CLASSPATH=/system/framework/pm.jar app_process /system/bin com.android.commands.pm.Pm install -r /data/local/tmp/hm-core.apk && rm -f /data/local/tmp/hm-core.apk"
-adb -s <R1_LAN_IP>:5555 shell "am start -n homes.mymate.core/.CoreMainActivity"
+### Recommended: Double-Click Wizard / `provision_r1.py` (1-Second ADB + Pure-HTTP `BootInstaller`)
 
-# 2. Point the Android gateway on R1 to loopback 127.0.0.1
+For beginners, double-click `tools/install_r1_macos.command` (macOS) or `tools/install_r1_windows.bat` (Windows) in `home-mate-gateway-android`, or run one command to install both Core + Gateway APKs, configure `127.0.0.1`, and auto-disconnect ADB:
+
+```bash
+# 1. Auto-download latest verified Core + Gateway Release APKs (--core-host defaults to 127.0.0.1)
 python3 ../home-mate-gateway-android/tools/provision_r1.py \
-  --ip <R1_LAN_IP> --skip-install --skip-prep --no-verify \
-  --core-host 127.0.0.1 --room "Study"
+  --discover --auto-download --room "Study"
+
+# 2. Or use locally built APKs (--core-host automatically defaults to 127.0.0.1 when --core-apk is given)
+python3 ../home-mate-gateway-android/tools/provision_r1.py \
+  --ip <R1_LAN_IP> \
+  --core-apk build/android-core/apk/HomeMate-Core-v*-android-armeabi-v7a.apk \
+  --gateway-apk ../home-mate-gateway-android/build/outputs/apk/HomeMate-Gateway-*-universal.apk \
+  --room "Study"
 
 # 3. Open http://<R1_LAN_IP>:8930/ in a browser to configure ASR / LLM / TTS
+```
+
+`provision_r1.py` uses ADB for ~1 second only to push the tiny ~25 KB `hm-dl.dex` bootstrapper, immediately executes `adb disconnect` once the R1 posts HTTP `phase=hello`, and performs resumable APK download, SHA-256 verification, sequential `pm install -r`, `CoreMainActivity` startup, and gateway pairing 100% over LAN HTTP — avoiding stock R1 single-threaded `adbd` stalls. Pass `--uninstall-on-sig-mismatch` if an older package signed with a different keystore is already installed.
+
+### Manual Fallback (Troubleshooting Only)
+
+> **Important (Stock R1 `adbd` reliability)**: Do **not** use foreground `adb install -r` or `nohup` on stock R1 (Android 5.1.1). `adbd` is single-threaded and kills session-bound child processes on disconnect (`nohup` does not survive teardown, and foreground `adb install -r` frequently hangs >5 min). When troubleshooting manually, always use the `trap '' HUP` detached `pm install` + `pm.rc` polling pattern below. If `adbd` returns intermittent `error: closed`, run `adb disconnect <R1_LAN_IP>:5555 && adb connect <R1_LAN_IP>:5555` + `adb shell echo alive` until stable (usually 30–60 s), and always run `adb disconnect <R1_LAN_IP>:5555` afterward so Web-OTA is not blocked.
+
+```bash
+# 1. Push and detached-install the companion Core APK (trap '' HUP + poll pm.rc)
+adb -s <R1_LAN_IP>:5555 shell "mkdir -p /data/local/tmp/hm-ota && rm -f /data/local/tmp/hm-ota/hm-core.apk /data/local/tmp/hm-ota/pm.out /data/local/tmp/hm-ota/pm.rc"
+adb -s <R1_LAN_IP>:5555 push build/android-core/apk/HomeMate-Core-v*-android-armeabi-v7a.apk /data/local/tmp/hm-ota/hm-core.apk
+adb -s <R1_LAN_IP>:5555 shell "trap '' HUP; ( CLASSPATH=/system/framework/pm.jar app_process /system/bin com.android.commands.pm.Pm install -r /data/local/tmp/hm-ota/hm-core.apk > /data/local/tmp/hm-ota/pm.out 2>&1; echo \$? > /data/local/tmp/hm-ota/pm.rc ) </dev/null >/dev/null 2>&1 &"
+# Poll every 3 s until pm.rc appears (0 + Success), then clean up and launch:
+adb -s <R1_LAN_IP>:5555 shell "cat /data/local/tmp/hm-ota/pm.rc 2>/dev/null; cat /data/local/tmp/hm-ota/pm.out 2>/dev/null"
+adb -s <R1_LAN_IP>:5555 shell "rm -f /data/local/tmp/hm-ota/hm-core.apk /data/local/tmp/hm-ota/pm.out /data/local/tmp/hm-ota/pm.rc && am start -n homes.mymate.core/.CoreMainActivity"
+adb disconnect <R1_LAN_IP>:5555
 ```

@@ -19,10 +19,10 @@ const refresh = () => services.load()
 usePoll(refresh, 5000)
 
 const providers = computed(() => [
-  { service: 'llm' as const, title: t('serviceLlm') },
-  { service: 'llm_fallback' as const, title: t('serviceLlmFallback') },
-  { service: 'asr' as const, title: t('serviceAsr') },
-  { service: 'tts' as const, title: t('serviceTts') },
+  { service: 'llm' as const, title: t('serviceLlm'), hint: t('serviceLlmHint') },
+  { service: 'llm_fallback' as const, title: t('serviceLlmFallback'), hint: t('serviceLlmFallbackHint') },
+  { service: 'asr' as const, title: t('serviceAsr'), hint: t('serviceAsrHint') },
+  { service: 'tts' as const, title: t('serviceTts'), hint: t('serviceTtsHint') },
 ])
 </script>
 
@@ -52,6 +52,7 @@ const providers = computed(() => [
         :key="provider.service"
         :service="provider.service"
         :title="provider.title"
+        :hint="provider.hint"
         :status="services.data.value?.[provider.service] ?? null"
         :refresh="refresh"
       />
@@ -92,18 +93,4 @@ const providers = computed(() => [
   gap: var(--sp-4);
 }
 
-.btn {
-  border: 1px solid var(--line-strong);
-  background: var(--surface-2);
-  color: var(--ink);
-  border-radius: var(--r-sm);
-  padding: 0.22rem var(--sp-3);
-  font-size: var(--fs-sm);
-  cursor: pointer;
-}
-
-.btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
 </style>

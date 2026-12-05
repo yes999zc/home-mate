@@ -5,7 +5,7 @@ members = ["crates/hm-core", "crates/hm-release"]
 # The on-device core ships through a 16 MB update body limit. tract-onnx
 # registers every ONNX operator in a static table, so its code cannot be
 # dead-code-eliminated: LTO + one codegen unit is the only lever that shrinks
-# it (M1b measured 24.7 MB -> see docs/d/m1b-m5-20261113.md).
+# it (M1b measured 24.7 MB on device; see the M1b measurement record).
 [profile.release]
 lto = "fat"
 codegen-units = 1
@@ -13,5 +13,5 @@ opt-level = "s"
 
 [workspace.package]
 edition = "2021"
-version = "0.5.1"
+version = "0.6.0"
 license-file = "LICENSE"

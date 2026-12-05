@@ -24,6 +24,8 @@ pub mod memory;
 pub mod mic;
 pub mod mics;
 pub mod net;
+pub mod ota;
+pub mod profile;
 pub mod realtime;
 pub mod release;
 pub mod reminder;
@@ -114,8 +116,9 @@ pub fn lock_poison_total() -> u64 {
 
 /// Lock a `std::sync::Mutex`, recovering the inner value if a previous holder
 /// panicked so a single task panic cannot poison-crash the event pump.
+#[track_caller]
 pub(crate) fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, name: &'static str) -> MutexGuard<'a, T> {
-    mutex.lock().unwrap_or_else(|poisoned| {
+    let g = mutex.lock().unwrap_or_else(|poisoned| {
         let count = LOCK_POISON_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
         tracing::warn!(
             mutex = name,
@@ -123,7 +126,18 @@ pub(crate) fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, name: &'static str) ->
             "recovered poisoned mutex"
         );
         poisoned.into_inner()
-    })
+    });
+    // Deadlock canary (R1 blocker #2): with HM_LOCK_TRACE=1 every contested-
+    // lock acquisition logs its thread + call site, so a recurring wedge
+    // names the holding section directly. Zero cost when unset.
+    if name == "hub.state" && std::env::var("HM_LOCK_TRACE").is_ok_and(|v| v == "1") {
+        eprintln!(
+            "HUB-ACQ [{:?}] at {}",
+            std::thread::current().id(),
+            std::panic::Location::caller()
+        );
+    }
+    g
 }
 
 /// The assistant's OWN name (user decision 2026-11-15: every speaker says it

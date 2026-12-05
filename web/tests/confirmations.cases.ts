@@ -5,11 +5,13 @@ import ConfirmationCard from '../src/components/confirmations/ConfirmationCard.v
 import ConfirmationNotice from '../src/components/confirmations/ConfirmationNotice.vue'
 import ConfirmationPage from '../src/views/ConfirmationPage.vue'
 import ChatCard from '../src/components/diagnostics/ChatCard.vue'
+import BluetoothCard from '../src/components/device/BluetoothCard.vue'
 import { authToken } from '../src/auth'
 import { locale } from '../src/i18n'
 import { getConfirmation, transitionConfirmation, type ConfirmationAction } from '../src/api'
-import { confirmationActions, confirmationBusy, confirmationErrors, receiveConfirmation,
-  refreshConfirmation, refreshConfirmations } from '../src/stores/confirmations'
+import { confirmationActions, confirmationBusy, confirmationErrors, confirmationLoaded,
+  receiveConfirmation, refreshConfirmation, refreshConfirmations } from '../src/stores/confirmations'
+import { visibleNavLinks } from '../src/nav'
 
 function node(tag = '', text = ''): any {
   return { tag, text, children: [], parent: null, props: {}, tagName: tag.toUpperCase(),
@@ -256,6 +258,62 @@ for (const [label, transition, terminal] of [['Reject', 'reject', 'rejected'], [
   await button(root, 'Cancel pending task').props.onClick(); await flush()
   assert.equal(cancelled, true); assert.ok(text(root).includes('Cancelled — not executed'))
   assert.equal(composer.value, 'keep my next message'); app.unmount()
+}
+
+// Mounted BluetoothCard: localized source label on confirmation (never raw core_set),
+// and error tone (bt__result--error) when device returns applied: false.
+{
+  reset(); let refreshed = 0
+  let nextReply: any = { applied: true, stage: 'device_confirmed', task_id: 'B1', device: 'spk-bt', enabled: false, source: 'core_set' }
+  handler = (path, method, body) => {
+    if (path === '/api/v0/devices/spk-bt/bluetooth' && method === 'PUT') {
+      assert.equal(typeof body?.enabled, 'boolean')
+      return nextReply
+    }
+    assert.fail(`unexpected ${method} ${path}`)
+  }
+  const gw: any = {
+    stable_id: 'spk-bt', model: 'smart-speaker', online: true, capabilities: ['audio_out', 'bluetooth_sink'],
+    bluetooth: { enabled: true, connected: false, peer_name: '', discoverable: true, source: 'device_boot' },
+  }
+  const { root, app } = await mount(BluetoothCard, { gatewayDevice: gw, refresh: () => { refreshed += 1 } })
+  const offBtn = all(root).find(n => n.tag === 'button' && text(n).includes('Turn Off Bluetooth'))
+  assert.ok(offBtn && !offBtn.props.disabled, 'Turn Off Bluetooth button must be enabled when BT is on')
+  await offBtn.props.onClick(); await flush()
+  assert.equal(refreshed, 1)
+  assert.ok(text(root).includes('console / voice'), `confirmation must localize source: ${text(root)}`)
+  assert.ok(!text(root).includes('core_set'), `confirmation must not leak raw core_set: ${text(root)}`)
+  const okResult = all(root).find(n => n.tag === 'p' && String(n.props.class || '').includes('bt__result'))
+  assert.ok(okResult && !String(okResult.props.class || '').includes('bt__result--error'))
+
+  // Unconfirmed/mismatch reply must surface as error tone with bt__result--error.
+  nextReply = { applied: false, stage: 'unknown', task_id: 'B2', device: 'spk-bt', detail: 'no receipt within 5s' }
+  await offBtn.props.onClick(); await flush()
+  const errResult = all(root).find(n => n.tag === 'p' && String(n.props.class || '').includes('bt__result--error'))
+  assert.ok(errResult && text(errResult).includes('no receipt within 5s'), `unconfirmed toggle must show error tone: ${text(root)}`)
+  app.unmount()
+}
+// C2 slice 1a: the approval inbox stays out of the default navigation until
+// something is waiting (or advanced mode is on), and its empty state explains
+// why it is empty instead of showing one bare sentence.
+{
+  const shellLinks = [
+    { path: '/status', key: 'navStatus' as const, icon: 'status' as const },
+    { path: '/confirmations', key: 'navConfirmations' as const, icon: 'alert' as const, pendingOnly: true },
+    { path: '/releases', key: 'navRelease' as const, icon: 'package' as const, advanced: true },
+  ]
+  assert.deepEqual(visibleNavLinks(shellLinks, false, 0).map(link => link.path), ['/status'])
+  assert.deepEqual(visibleNavLinks(shellLinks, false, 1).map(link => link.path), ['/status', '/confirmations'])
+  assert.deepEqual(visibleNavLinks(shellLinks, true, 0).map(link => link.path), ['/status', '/confirmations', '/releases'])
+
+  reset()
+  confirmationLoaded.value = true
+  handler = () => ({ actions: [], next_cursor: null })
+  const empty = await mount(ConfirmationPage, {}, '/confirmations')
+  const copy = text(empty.root)
+  assert.ok(copy.includes('Nothing is waiting for you.'), copy)
+  assert.ok(copy.includes('marked destructive'), 'the empty state must explain what creates an item')
+  empty.app.unmount()
 }
 assert.equal((globalThis as any).__polls.size, 0, 'all SFC polling and clocks must be disposed')
 console.log('PASS confirmation client, mounted cards, chat, pairing, lifecycle and bilingual behavior')

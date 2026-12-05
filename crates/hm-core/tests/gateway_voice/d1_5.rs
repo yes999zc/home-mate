@@ -155,6 +155,7 @@ async fn retreat_and_window_close_play_distinct_phrases_and_wavs() {
         keyword: "停止播放".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,

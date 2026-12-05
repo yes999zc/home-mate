@@ -4,6 +4,11 @@
 Requires independently built binaries; records their SHA-256 and isolated
 process outcomes. This is decoder/API compatibility evidence, not Firmware,
 audio, distributed ownership or release acceptance.
+
+The old leg must be a pre-bluetooth-fact baseline (the 0.5.1 fleet build
+qualifies): since #284 it already carries the northbound machinery and echoes
+a valid schema1 sample, so the generation marker is the newer additive
+bluetooth device fact, which only the new leg may expose.
 """
 
 import argparse
@@ -89,7 +94,13 @@ def run(args):
             observed = until(core, "/api/v0/devices", lambda v: status_seen(v, "registered"))
             require(observed["gateway"]["protocol_operating"] == 0, "diagnostic extension changed wire negotiation")
             if label == "old":
-                require("northbound" not in device(observed), "old binary unexpectedly exposes new schema")
+                # Since #284 the fleet baseline (0.5.1, c62fdd1d) itself carries
+                # the northbound machinery and faithfully echoes a valid schema1
+                # sample, so a missing "northbound" key can no longer identify
+                # the old leg. The additive bluetooth device fact (contract
+                # v0.33, landed after 0.5.1) is the generation marker instead.
+                require("bluetooth" not in device(observed),
+                        "old binary exposes newer bluetooth facts than the fleet baseline")
                 # The old handler really consumed the enclosing status, rather
                 # than merely keeping its pre-existing Hello device online.
                 offline = dict(fixture, online=False, reason="compat-old-offline")

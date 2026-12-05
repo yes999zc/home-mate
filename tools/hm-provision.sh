@@ -3,7 +3,7 @@
 # node. Implements provisioning design §2.2 (2026-11-14); the parts that touch
 # another project's code are DELEGATED, never reimplemented.
 #
-# The line this script draws (docs/d/provision-design-20261114.md §1):
+# The line this script draws (provisioning design record, §1):
 #
 #   amonet unlock          NOT ours. Pointed at, not automated (bootrom exploit,
 #                          bricking risk). The operator does it; we check it.

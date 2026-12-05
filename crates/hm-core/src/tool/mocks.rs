@@ -403,6 +403,10 @@ pub fn build_registry(
     )))
     .expect("valid unique tool registration");
     reg.register(std::sync::Arc::new(super::management::ModeTool::new(
+        management.clone(),
+    )))
+    .expect("valid unique tool registration");
+    reg.register(std::sync::Arc::new(super::management::BluetoothTool::new(
         management,
     )))
     .expect("valid unique tool registration");

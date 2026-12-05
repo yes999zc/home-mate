@@ -2223,6 +2223,7 @@ async fn keyword_stops_voice_playback_once_and_opens_follow_window() {
         keyword: "你好小瑞".into(),
         fed_ms: Some(2720),
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,

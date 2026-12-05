@@ -2,7 +2,7 @@
 
 Home Mate (小瑞) — Core Brain & Management Console (`yes999zc/home-mate`)  
 Copyright (C) 2026 Bakey Zhang (@yes999zc)  
-Official Website: https://mymate.homes
+Official Website: https://harness.fan
 
 ## 1. Open-Source License (`AGPL-3.0-only`)
 
@@ -17,7 +17,7 @@ The Home Mate Northbound v2 Device Gateway wire protocol specification, JSON sch
 If you wish to pre-install Home Mate on commercial hardware, distribute proprietary/closed-source derivatives, or obtain a commercial license without AGPL-3.0 source-disclosure obligations, please contact the copyright holder:
 
 - Email: `zhangcong1985@gmail.com` / `yes999zc@163.com`
-- Website: https://mymate.homes
+- Website: https://harness.fan
 
 ## 4. Third-Party Components
 
@@ -26,3 +26,4 @@ See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for full attributions, li
 ## 5. Companion Android Core APK (`companion/android-core/`)
 
 The standalone Android Core companion (`companion/android-core/`, package `homes.mymate.core`: the Java companion service, device profiles, and the slim `--no-default-features` packaging of `hm-core` into `libhmcore.so`) is part of this repository and is licensed **`AGPL-3.0-only`**, exactly like the rest of the core. The Northbound v2 protocol exception in section 2 does **not** apply to it: that exception covers the wire protocol specification only, not the companion implementation. Pre-built or redistributed companion APKs therefore carry the AGPL-3.0 obligations (including offer of corresponding source), unless a separate commercial license is agreed under section 3.
+

@@ -571,25 +571,8 @@ impl MicProcessor {
     /// p95 (not max) is the calibration anchor — a single outlier block
     /// (button click, bump) must not set the speech-level estimate.
     pub fn level_stats(&self) -> Option<(usize, f32, f32, f32, f32)> {
-        if self.levels.is_empty() {
-            return None;
-        }
-        let mut sorted: Vec<f32> = self
-            .levels
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .collect();
-        if sorted.is_empty() {
-            return None;
-        }
-        sorted.sort_by(f32::total_cmp);
-        let n = sorted.len();
-        let min = sorted[0];
-        let max = sorted[n - 1];
-        let mean = sorted.iter().sum::<f32>() / n as f32;
-        let p95 = sorted[(n as f32 * 0.95) as usize % n];
-        Some((self.levels.len(), min, mean, p95, max))
+        let levels: Vec<f32> = self.levels.iter().copied().collect();
+        stats_of(&levels)
     }
 
     /// Live threshold adjustment (G4): calibration writes new values through
@@ -1024,6 +1007,28 @@ impl MicProcessor {
     }
 }
 
+/// `(count, min, mean, p95, max)` in dBFS over a set of block levels — the
+/// one definition behind both the mic telemetry ring
+/// ([`MicProcessor::level_stats`]) and the keyword trigger evidence
+/// (contract v0.33), so the two can be read against each other. `None` when
+/// nothing finite was measured.
+pub fn stats_of(levels: &[f32]) -> Option<(usize, f32, f32, f32, f32)> {
+    if levels.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<f32> = levels.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_by(f32::total_cmp);
+    let n = sorted.len();
+    let min = sorted[0];
+    let max = sorted[n - 1];
+    let mean = sorted.iter().sum::<f32>() / n as f32;
+    let p95 = sorted[(n as f32 * 0.95) as usize % n];
+    Some((levels.len(), min, mean, p95, max))
+}
+
 /// RMS energy of a block in dBFS (s16 full scale).
 pub fn block_db(block: &[i16]) -> f32 {
     if block.is_empty() {
@@ -1245,14 +1250,39 @@ pub fn has_speech_chars(text: &str) -> bool {
     text.chars().any(char::is_alphanumeric)
 }
 
-/// A transcript that is only a filler/acknowledgement/laughter particle ("啊。"/"嗯嗯"/"笑。").
+/// Shared shape of the two short-utterance classes below: at most 4
+/// alphanumeric chars, every one from `set`.
+fn is_short_utterance_from(text: &str, set: &[char]) -> bool {
+    let n: Vec<char> = text.chars().filter(|c| c.is_alphanumeric()).collect();
+    !n.is_empty() && n.len() <= 4 && n.iter().all(|c| set.contains(c))
+}
+
+/// A transcript that is only a pure interjection/laughter/breath particle
+/// ("啊。"/"嗯嗯"/"笑。") — noise, never content.
+///
+/// Audit E-4.4 (2026-12): this set used to ALSO hold the answer characters
+/// (好/行/对/是/的/了/吧/呢), so a bare answer to a natural follow-up question
+/// ("要帮你切单曲循环吗？" → 「好的」) was silently dropped as noise. The two
+/// classes are now split: pure interjections stay here; the answer words live
+/// in [`is_answer_utterance`] and may pass through in an open conversation
+/// window. Every string this function accepts today was also accepted before
+/// the split; the union of both functions is exactly the old set.
 pub fn is_filler_utterance(text: &str) -> bool {
     const FILLERS: &[char] = &[
         '啊', '嗯', '哦', '噢', '唉', '呀', '诶', '欸', '哈', '呃', '额', '唔', '嗷', '喔', '恩',
-        '好', '行', '对', '是', '的', '了', '吧', '呢', '笑', '呵', '嘿', '嘻', '咳',
+        '笑', '呵', '嘿', '嘻', '咳',
     ];
-    let n: Vec<char> = text.chars().filter(|c| c.is_alphanumeric()).collect();
-    !n.is_empty() && n.len() <= 4 && n.iter().all(|c| FILLERS.contains(c))
+    is_short_utterance_from(text, FILLERS)
+}
+
+/// A transcript that is only a bare affirmative/backchannel answer word
+/// ("好的"/"是的"/"行"/"对"/"行吧") — an ANSWER, not noise. Dropped outside a
+/// conversation window exactly like a filler (the dot2-d "拜拜"→"是的。"
+/// regression keeps its guard); allowed through after a question per audit
+/// E-4.4.
+pub fn is_answer_utterance(text: &str) -> bool {
+    const ANSWERS: &[char] = &['好', '行', '对', '是', '的', '了', '吧', '呢'];
+    is_short_utterance_from(text, ANSWERS)
 }
 
 /// Strip the wake word (and adjacent filler punctuation) from an utterance
@@ -1305,6 +1335,30 @@ mod tests {
         }
         for t in ["开灯", "停", "继续", "退下"] {
             assert!(!is_filler_utterance(t), "{t} is a command, not noise");
+        }
+    }
+
+    /// Audit E-4.4: the answer words are a SEPARATE class from the pure
+    /// interjections. Their union must equal the pre-split filler set, so the
+    /// split alone cannot let new noise through.
+    #[test]
+    fn answer_words_split_from_pure_interjections() {
+        for t in ["好的。", "是的", "行。", "对", "行吧", "是呢"] {
+            assert!(is_answer_utterance(t), "{t} must be an answer utterance");
+            assert!(!is_filler_utterance(t), "{t} is not a pure interjection");
+        }
+        for t in ["嗯。", "啊", "哦哦", "咳。"] {
+            assert!(is_filler_utterance(t), "{t} must be a pure interjection");
+            assert!(!is_answer_utterance(t), "{t} is not an answer word");
+        }
+        // Mixed interjection+answer ("嗯好") stays in the OLD combined class
+        // via the union at the call site, and in NEITHER single class.
+        assert!(!is_answer_utterance("嗯好"));
+        assert!(!is_filler_utterance("嗯好"));
+        // Real commands are neither.
+        for t in ["开灯", "暂停播放", "给我讲个故事"] {
+            assert!(!is_answer_utterance(t));
+            assert!(!is_filler_utterance(t));
         }
     }
 

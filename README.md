@@ -10,7 +10,7 @@
   <a href="https://harness.fan"><img src="https://img.shields.io/badge/Website-harness.fan-1f6b45?style=flat-square" alt="Website" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-2e7d4f?style=flat-square" alt="AGPL-3.0" /></a>
   <a href="LICENSE-PROTOCOL-APACHE-2.0"><img src="https://img.shields.io/badge/Protocol_v2_Spec-Apache--2.0-245a8d?style=flat-square" alt="Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/Core-Pure_Rust_%2B_Vue_3_(v0.5.1)-175536?style=flat-square" alt="Pure Rust + Vue 3 v0.5.1" />
+  <img src="https://img.shields.io/badge/Core-Pure_Rust_%2B_Vue_3_(v0.6.0)-175536?style=flat-square" alt="Pure Rust + Vue 3 v0.6.0" />
   <img src="https://img.shields.io/badge/Gateways-Linux_(Dot2%2FLX06)_%7C_ESP32--S3_(3.5%22%2FCube%2FHeadless)_%7C_Android_(Pet%2FPanel%2FDisplay)-364239?style=flat-square" alt="Supported Gateways" />
 </p>
 
@@ -31,7 +31,14 @@
      - **Per-device isolated sessions**, retreat context archiving (`退下`), and unified current + archived conversation clear (`DELETE /api/v0/devices/{id}/conversation`);
      - **Per-hardware-family KWS sensitivity isolation** (Dot2 `0.32 / 2.50`, LX06 `0.20 / 2.50`, Android `0.22 / 3.00`, native ESP32-S3 WakeNet9 keyword admission & ASR slicing, with explicit per-device overrides winning — zero cross-family clobbering);
      - **Oneshot `wake_dur_ms` command slicing**, wake-ack tail bridging, millisecond local-exit interruption, and Bearer Token + opt-in private-LAN exemption (`lan_gateway_exempt`) security boundaries.
-     - **Latest `v0.5.1` Ecosystem Release — Multi-Room Arbitration Hardening, 4-Repo Security Audit & Official Android Xiao Rui Desktop Pet (`v2.5.0`)**:
+     - **Latest `v0.6.0` Ecosystem Release — Keyword Classes & Honest Per-Device EQ, Media-Period Wake Slice, Sidecar VAD Alignment, Phicomm R1 Voice Front-End & NEW Standalone Companion Core**:
+       - **Keyword classes & self-hear evidence (`hm-core v0.6.0`)**: the `Keyword` frame carries a keyword class (wake / shortcut / retreat) with intent-tagged KWS deploys; playback-period self-heard wakes are vetoed on recorded trigger-audio evidence; `assistant_state` is pushed after every keyword; `/mode` exposes the applied `kws_gain`.
+       - **Honest per-device audio EQ (`hm-core v0.6.0`, contract v0.35)**: EQ curves move from one-per-core to one-per-device, with device-declared defaults pushed at boot and every change recorded in `config_history`; with no EQ-capable device the save answers `saved_not_applied` + `reason: "no_eq_capable_device"` — the console no longer reports a placebo `applied`.
+       - **Media-period wake slice & `wake_unheard` (`hm-core v0.6.0`)**: an optional per-device slice (default OFF) lets a wake during music keep the music playing (gateway-side duck) with the room light as the ack and a bounded silent close; `wake_unheard` answers a keyword window that closed without hearing anything with one short local cue (default ON). Story auto-advance persists position across restarts, and takeover pause windows auto-resume on a clean close (explicit pause / `退下` never auto-resume).
+       - **Linux Gateway `v0.3.0`**: sidecar VAD block alignment (each 80 ms block carries one causal `vad_speech` verdict — speech edges can no longer skew with sidecar timing) + a media-only duck gain (`media_duck_db`: voice stays bit-exact, only the media path attenuates) + the LX06 360° ring wake fix with a soft-limited `--kws-gain` (`2.5` on LX06; Dot2 stays `1.0`, a bit-exact passthrough).
+       - **Android Gateway `v2.6.0`**: per-class keyword handling (shortcut words forward without opening a wake window), the retreat self-hear guard, block-aligned gateway Silero VAD (`gateway_vad` capability), honest Core `audio_eq` application with a truthful receipt, and a stable provisioned device id (`provision_r1.py --device-id`) for the Phicomm R1.
+       - **NEW Standalone Companion Core (`companion/android-core/`, AGPL-3.0-only)**: one companion APK (`libhmcore.so` + Web Console assets) turns an unrooted **Phicomm R1 speaker, spare Android phone, tablet, or 86 wall panel** into a self-contained all-in-one Home Mate node — `hm-core` + the Android gateway on loopback `:8932` + Web Console `:8930`, with **zero NAS or Docker required** (see **Track F** and [`docs/android-standalone-core.md`](docs/android-standalone-core.md)).
+     - **Previous `v0.5.1` Ecosystem Release — Multi-Room Arbitration Hardening, 4-Repo Security Audit & Official Android Xiao Rui Desktop Pet (`v2.5.0`)**:
        - **Multi-Room Wake Sovereignty Hardening (`v0.5.1`)**: Idle KWS-only peers (`proactive_asr_wake = false`) no longer emit passive presence claims or veto active room wakes into dual silence (including mixed-version fleets); passive & mic-level peak trackers no longer ratchet timestamps forward or drop sticky clipping flags; heterogeneous hardware profiles (`Dot2` + `LX06`) apply per-profile dominance pruning; loudness margins compare against the actual runner-up; and `tools/calibrate_mic_offset.py` uses raw pre-offset `keyword_source` levels with time-window & bleed-spread guards.
        - **Capability-Gated `DisplayImage` / `DismissImage` + Console Push UI**: Push validated PNG / Baseline JPEG (`SOF0`) frames (`POST/DELETE /api/v0/devices/{id}/display/image` & Web Console preview card) directly to ESP32-S3 displays (480×320 paper-and-ink 3.5" box & 240×240 CubeBox) with strict decompression-bomb, dimension, and multi-device isolation guards.
        - **Music-Playback Wake & Retreat Hardening (Issue #13)**: Paired with Linux Gateway `v0.2.1` (dual-output STFT-ERB RES active during half-duplex music playback, LX06 high-band consonant preservation, silent-ref watchdog, and media-only local exit) + refined media cue overlap in `hm-core v0.5.1`.
@@ -57,10 +64,10 @@ We now maintain and publish the complete **4-repository Home Mate ecosystem**:
 
 | Repository | Latest | Role & Highlights | License |
 | :--- | :--- | :--- | :--- |
-| **[yes999zc/home-mate](https://github.com/yes999zc/home-mate)** *(this repo)* | [`v0.5.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.5.1) | **Core Edge Brain & Console**: `hm-core` (Full Docker with Silero VAD & `--slim` speaker build), `DisplayImage` screen-cast API & Console card, ESP32 WakeNet9 keyword admission, Master Brain delegation, Multi-Gateway isolation, the standalone `companion/android-core/` APK for Phicomm R1 & spare Android devices (source already in-tree; prebuilt APK ships with the upcoming `v0.6.0` release), `hm-release` Ed25519 OTA, Vue 3 Console (`web/`), and Northbound v2 protocol contract. | `AGPL-3.0` (`Apache-2.0` Protocol v2 Spec) |
-| **[yes999zc/home-mate-gateway-linux](https://github.com/yes999zc/home-mate-gateway-linux)** *(Unified Linux Gateway)* | [`v0.2.1`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.2.1) | **Unified Linux Smart Speaker Gateway**: Feature-gated Rust gateway for **Echo Dot 2 (`board-dot2`)** and **Xiaomi LX06 (`board-lx06`, 256 MB on-speaker / 128 MB thin)** with Issue #13 music-playback wake & exit hardening and STFT-ERB RES full-duplex S2S. | `AGPL-3.0` |
-| **[yes999zc/home-mate-gateway-esp32](https://github.com/yes999zc/home-mate-gateway-esp32)** *(NEW ESP32-S3 Gateway)* | [`v0.1.1`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.1) | **Clean ESP-IDF 6.1 Multi-Board Gateway**: Connects **CHD 3.5" Paper-and-Ink Desktop Terminal** (Full-Duplex S2S + hardware-ref ES7210 AEC + 0°/180° rotation + `DisplayImage`), **Xingzhi Cube 1.54"** (240×240 + `DisplayImage`), and **Headless ESP32-S3** (zero LVGL) natively to `hm-core v0.5.1+` over UDP `:8933` & TCP `:8932`. | `AGPL-3.0` (`Apache-2.0` Protocol Codec) |
-| **[yes999zc/home-mate-gateway-android](https://github.com/yes999zc/home-mate-gateway-android)** *(Universal Android Gateway)* | [`v2.5.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.5.0) | **One adaptive zero-dependency APK** (Android 5–16) for smart displays, 4-inch 86 wall panels (1:1), tablets, phones & spare phones — with offline KWS, Full-Duplex S2S echo gate, GitHub Releases auto-update, and the **new Xiao Rui (小瑞) Pixel Desktop Pet** (voice orb ↔ pixel mascot, StandBy mode & floating edge-peek overlay). Native **Phicomm R1 support (`device/r1/`)** ships with the upcoming `v2.6.0` release — the `v2.6.0` voice front-end adds per-class keyword handling, the retreat self-hear guard, Silero VAD with the `gateway_vad` capability, hardware AEC measurement tooling, honest Core `audio_eq` application, and a stable provisioned device id (`provision_r1.py --device-id`) for the Phicomm R1. | `AGPL-3.0` |
+| **[yes999zc/home-mate](https://github.com/yes999zc/home-mate)** *(this repo)* | [`v0.6.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.6.0) | **Core Edge Brain & Console**: `hm-core` (Full Docker with Silero VAD & `--slim` speaker build), keyword classes with self-hear evidence, honest per-device audio EQ (contract v0.35), media-period wake slice & `wake_unheard` cue, `DisplayImage` screen-cast API & Console card, ESP32 WakeNet9 keyword admission, Master Brain delegation, Multi-Gateway isolation, the standalone `companion/android-core/` APK, `hm-release` Ed25519 OTA, Vue 3 Console (`web/`), and Northbound v2 protocol contract. | `AGPL-3.0` (`Apache-2.0` Protocol v2 Spec) |
+| **[yes999zc/home-mate-gateway-linux](https://github.com/yes999zc/home-mate-gateway-linux)** *(Unified Linux Gateway)* | [`v0.3.0`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.3.0) | **Unified Linux Smart Speaker Gateway**: Feature-gated Rust gateway for **Echo Dot 2 (`board-dot2`)** and **Xiaomi LX06 (`board-lx06`, 256 MB on-speaker / 128 MB thin)** with Issue #13 music-playback wake & exit hardening, STFT-ERB RES full-duplex S2S, sidecar VAD block alignment, media-only duck (`media_duck_db`), and the LX06 360° ring wake fix (`--kws-gain`). | `AGPL-3.0` |
+| **[yes999zc/home-mate-gateway-esp32](https://github.com/yes999zc/home-mate-gateway-esp32)** *(NEW ESP32-S3 Gateway)* | [`v0.1.1`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.1) | **Clean ESP-IDF 6.1 Multi-Board Gateway**: Connects **CHD 3.5" Paper-and-Ink Desktop Terminal** (Full-Duplex S2S + hardware-ref ES7210 AEC + 0°/180° rotation + `DisplayImage`), **Xingzhi Cube 1.54"** (240×240 + `DisplayImage`), and **Headless ESP32-S3** (zero LVGL) natively to `hm-core v0.6.0+` over UDP `:8933` & TCP `:8932`. | `AGPL-3.0` (`Apache-2.0` Protocol Codec) |
+| **[yes999zc/home-mate-gateway-android](https://github.com/yes999zc/home-mate-gateway-android)** *(Universal Android Gateway)* | [`v2.6.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.0) | **One adaptive zero-dependency APK** (Android 5–16) for smart displays, 4-inch 86 wall panels (1:1), tablets, phones & spare phones — with offline KWS, Full-Duplex S2S echo gate, GitHub Releases auto-update, the **Xiao Rui (小瑞) Pixel Desktop Pet** (voice orb ↔ pixel mascot, StandBy mode & floating edge-peek overlay), native **Phicomm R1 support (`device/r1/`)**, and the `v2.6.0` voice front-end: per-class keyword handling, the retreat self-hear guard, Silero VAD with the `gateway_vad` capability, hardware AEC measurement tooling, honest Core `audio_eq` application, and a stable provisioned device id (`provision_r1.py --device-id`) for the Phicomm R1. | `AGPL-3.0` |
 
 <p align="center">
   <img src="docs/assets/xiaorui-showcase.png" alt="Xiao Rui (小瑞) 48x48 Pixel Desktop Pet — Android v2.5.0 (8 States)" width="82%" />
@@ -90,21 +97,21 @@ flowchart TD
 
     Dot2 --> D0["Prereq 1: Unlock Bootrom via yes999zc/firebreak (backup stock p10)"]
     D0 --> D1["Prereq 2: Flash upstream emOS from wilbowes/EchoMuse (emos/) + run em-wifi"]
-    D1 --> D2["Build: core v0.5.1 + dot2 gateway v0.2.1 + your Ed25519 key -> hm-release pack + build_bootstrap.py"]
+    D1 --> D2["Build: core v0.6.0 + dot2 gateway v0.3.0 + your Ed25519 key -> hm-release pack + build_bootstrap.py"]
     D2 --> D3["Provision: ./tools/hm-provision.sh (--dry-run -> live) -> http://&lt;IP&gt;:8930<br/>👉 Use Track B &amp; Dot 2 AI Prompt"]
 
     LX06 --> L0["Prereq: Root SSH via open-xiaoai -> check MemTotal"]
     L0 -->|"≥ 180,000 kB (256 MB · Verified)"| L256["On-Speaker Dual-Wake (No NAS)<br/>👉 Track A1 &amp; LX06 AI Prompt"]
     L0 -->|"< 180,000 kB (128 MB · Experimental)"| L128{"Experimental — Have a LAN NAS?"}
-    L128 -->|"Yes (Experimental --thin)"| LThin["Track C NAS Full Docker Core + v0.2.1 --thin (Experimental)<br/>👉 Track A2 &amp; LX06 AI Prompt"]
+    L128 -->|"Yes (Experimental --thin)"| LThin["Track C NAS Full Docker Core + v0.3.0 --thin (Experimental)<br/>👉 Track A2 &amp; LX06 AI Prompt"]
     L128 -->|"No (Not Recommended)"| LAsr["v0.2.1 --standalone-asr (Very Tight RAM · Experimental Only)<br/>👉 Track A3 (Consider ESP32-S3 / Android / 256 MB)"]
 
-    ESP32 --> E1["Prereq: Track C Full Docker Core v0.5.1 on NAS/Mac/PC (or existing speaker Core)"]
+    ESP32 --> E1["Prereq: Track C Full Docker Core v0.6.0 on NAS/Mac/PC (or existing speaker Core)"]
     E1 --> E2["Flash v0.1.1 Firmware for CHD 3.5-inch / CubeBox 1.54-inch / Headless (USB)"]
     E2 --> E3["SoftAP Wi-Fi Setup -> UDP :8933 Auto-Discover -> Voice + DisplayImage<br/>👉 Track C (Docker) + Track E (ESP32-S3)"]
 
-    Android --> A1["Prereq: Track C Full Docker Core v0.5.1 on NAS/Mac/PC (or existing speaker Core)"]
-    A1 --> A2["Install Signed APK (v2.5.0+: full-arm64 / universal / slim)"]
+    Android --> A1["Prereq: Track C Full Docker Core v0.6.0 on NAS/Mac/PC (or existing speaker Core)"]
+    A1 --> A2["Install Signed APK (v2.6.0+: full-arm64 / universal / slim)"]
     A2 --> A3["UDP :8933 Auto-Discover -> Pair Token -> Voice &amp; Xiao Rui Pet<br/>👉 Track C (Docker) + Track D (Android)"]
 
     R1s --> R1s0["Install Companion Core APK (companion/android-core, AGPL-3.0)<br/>hm-core + Android gateway on loopback :8932 + Web Console :8930"]
@@ -115,12 +122,12 @@ flowchart TD
 
 | What Hardware You Have | Prerequisites | Recommended Topology | External NAS/Server Needed? | Jump To |
 | :--- | :--- | :--- | :--- | :--- |
-| **Amazon Echo Dot 2 (`RS03QR` / `AEOBC`)** | `firebreak` unlock (`p10` backup) + upstream **EchoMuse `emOS`** + `em-wifi` | On-speaker Full `hm-core v0.5.1` + `hm-gateway v0.2.1` + `hm-kws` (7-mic + 160ms AEC + 12-LED ring) | **No** (100% on-speaker) | [Track B (Dot 2)](#track-b-amazon-echo-dot-2-rs03qr--aeobc--from-stock-to-talking) |
-| **Xiaomi LX06 (256 MB RAM · Verified)** | `open-xiaoai` Root SSH, `MemTotal ≥ 180,000 kB` | On-speaker `hm-core v0.5.1 --slim` + `hm-gateway v0.2.1` + `hm-kws` (Scheme A dual-wake + music-wake fix) | **No** (100% on-speaker) | [Track A (LX06)](#track-a-xiaomi-ai-speaker-pro-lx06--adaptive-256-mb--128-mb-deploy) |
-| **Xiaomi LX06 (128 MB · Experimental w/ NAS)** | `open-xiaoai` Root SSH + LAN NAS Full Docker Core | Experimental **Thin Gateway** (`v0.2.1 --thin`) → **Full Docker `hm-core`** *(not yet hardware-verified by maintainer; lower expectations)* | **Yes** | [Track A](#track-a-xiaomi-ai-speaker-pro-lx06--adaptive-256-mb--128-mb-deploy) + [Track C](#track-c-nas--docker-full-core-multi-gateway-hub-for-esp32-s3-128-mb-lx06--android) |
+| **Amazon Echo Dot 2 (`RS03QR` / `AEOBC`)** | `firebreak` unlock (`p10` backup) + upstream **EchoMuse `emOS`** + `em-wifi` | On-speaker Full `hm-core v0.6.0` + `hm-gateway v0.3.0` + `hm-kws` (7-mic + 160ms AEC + 12-LED ring) | **No** (100% on-speaker) | [Track B (Dot 2)](#track-b-amazon-echo-dot-2-rs03qr--aeobc--from-stock-to-talking) |
+| **Xiaomi LX06 (256 MB RAM · Verified)** | `open-xiaoai` Root SSH, `MemTotal ≥ 180,000 kB` | On-speaker `hm-core v0.6.0 --slim` + `hm-gateway v0.3.0` + `hm-kws` (Scheme A dual-wake + music-wake fix) | **No** (100% on-speaker) | [Track A (LX06)](#track-a-xiaomi-ai-speaker-pro-lx06--adaptive-256-mb--128-mb-deploy) |
+| **Xiaomi LX06 (128 MB · Experimental w/ NAS)** | `open-xiaoai` Root SSH + LAN NAS Full Docker Core | Experimental **Thin Gateway** (`v0.3.0 --thin`) → **Full Docker `hm-core`** *(not yet hardware-verified by maintainer; lower expectations)* | **Yes** | [Track A](#track-a-xiaomi-ai-speaker-pro-lx06--adaptive-256-mb--128-mb-deploy) + [Track C](#track-c-nas--docker-full-core-multi-gateway-hub-for-esp32-s3-128-mb-lx06--android) |
 | **Xiaomi LX06 (128 MB · No-NAS · Not Recommended)** | `open-xiaoai` Root SSH, `/data ≥ 5.5 MiB` | Experimental **Standalone Pure-ASR** (`--standalone-asr`): RAM is extremely tight (~51 MiB free after stock XiaoAi) — prone to high load & poor wake | **No** *(not recommended for daily use)* | [Track A (LX06)](#track-a-xiaomi-ai-speaker-pro-lx06--adaptive-256-mb--128-mb-deploy) |
-| **ESP32-S3 (CHD 3.5" / CubeBox 1.54" / Headless)** | USB-C cable + ESP-IDF 6.1 *(or prebuilt `v0.1.1` flash binaries)* | **Full Docker `hm-core v0.5.1`** + **ESP32-S3 Gateway `v0.1.1`** (Full-Duplex S2S on CHD 3.5" + `DisplayImage`) | **Yes** *(or existing speaker Core)* | [Track C](#track-c-nas--docker-full-core-multi-gateway-hub-for-esp32-s3-128-mb-lx06--android) + [Track E](#track-e-esp32-s3-smart-display--voice-terminal-chd-35--cubebox--headless) |
-| **Android Display / 86 Panel / Tablet / Phone / R1** | Android 5–16 (Zero hardware flashing!) | **Full Docker `hm-core v0.5.1`** on NAS/PC + **Android Universal APK** (`v2.5.0` + Xiao Rui Desktop Pet) | **Yes** *(or Manage-Only on speaker Core)* | [Track C](#track-c-nas--docker-full-core-multi-gateway-hub-for-esp32-s3-128-mb-lx06--android) + [Track D](#track-d-android-universal-terminal-smart-displays-86-panels-tablets--old-phones) |
+| **ESP32-S3 (CHD 3.5" / CubeBox 1.54" / Headless)** | USB-C cable + ESP-IDF 6.1 *(or prebuilt `v0.1.1` flash binaries)* | **Full Docker `hm-core v0.6.0`** + **ESP32-S3 Gateway `v0.1.1`** (Full-Duplex S2S on CHD 3.5" + `DisplayImage`) | **Yes** *(or existing speaker Core)* | [Track C](#track-c-nas--docker-full-core-multi-gateway-hub-for-esp32-s3-128-mb-lx06--android) + [Track E](#track-e-esp32-s3-smart-display--voice-terminal-chd-35--cubebox--headless) |
+| **Android Display / 86 Panel / Tablet / Phone / R1** | Android 5–16 (Zero hardware flashing!) | **Full Docker `hm-core v0.6.0`** on NAS/PC + **Android Universal APK** (`v2.6.0`: Xiao Rui Desktop Pet + R1 per-class keywords, Silero VAD `gateway_vad`, AEC tooling & the stable provisioned R1 device id) | **Yes** *(or Manage-Only on speaker Core)* | [Track C](#track-c-nas--docker-full-core-multi-gateway-hub-for-esp32-s3-128-mb-lx06--android) + [Track D](#track-d-android-universal-terminal-smart-displays-86-panels-tablets--old-phones) |
 | **Phicomm R1 (Standalone · Zero NAS)** | Stock R1 with ADB over Wi-Fi + the companion APK | **All-in-One Node**: `companion/android-core` APK — `libhmcore.so` (`hm-core`) + Android gateway on loopback `:8932` + Web Console `:8930`, `phicomm-r1` low-RAM profile auto-detected | **No** (100% on-device) | [Track F (R1 / Android Standalone)](#track-f-phicomm-r1--android-standalone-core-companionandroid-core--zero-nas-all-in-one-node) |
 | **Spare Android Phone / Tablet / 86 Panel (Standalone · Zero NAS)** | Android 5.1+ and the companion APK | **All-in-One Node**: the same `companion/android-core` APK (`generic-android` profile) | **No** (100% on-device) | [Track F](#track-f-phicomm-r1--android-standalone-core-companionandroid-core--zero-nas-all-in-one-node) |
 
@@ -387,7 +394,7 @@ Follow this exact end-to-end checklist safely:
 
 ### Track C: NAS / Docker Full Core (Multi-Gateway Hub for ESP32-S3, 128 MB LX06 & Android)
 
-Deploy **Full `hm-core v0.5.1`** (with **pre-bundled Silero VAD v4** + Vue 3 Console + `DisplayImage` push UI) on Synology, fnOS, UGREEN, Unraid, Raspberry Pi, Linux, or macOS. With `HM_GATEWAY_ALLOW_LAN=1`, it hosts multiple ESP32-S3 terminals, Android terminals, and 128 MB LX06 thin gateways concurrently while keeping every device's sessions, audio streams, and KWS thresholds strictly isolated.
+Deploy **Full `hm-core v0.6.0`** (with **pre-bundled Silero VAD v4** + Vue 3 Console + `DisplayImage` push UI + honest per-device audio EQ) on Synology, fnOS, UGREEN, Unraid, Raspberry Pi, Linux, or macOS. With `HM_GATEWAY_ALLOW_LAN=1`, it hosts multiple ESP32-S3 terminals, Android terminals, and 128 MB LX06 thin gateways concurrently while keeping every device's sessions, audio streams, and KWS thresholds strictly isolated.
 
 ```bash
 # On Linux NAS/servers, create ./data writable by container UID 1000:1001
@@ -419,10 +426,10 @@ Help me deploy Home Mate Full Docker `hm-core` on my LAN NAS/server at 192.168.1
 
 Turn any Android 5–16 device (smart display, 4-inch 86 wall panel, tablet, primary phone, or spare old phone) into a Home Mate far-field voice terminal & whole-house controller in 3 minutes with **zero hardware unlocking**:
 
-1. **Choose Your APK** from **[yes999zc/home-mate-gateway-android](https://github.com/yes999zc/home-mate-gateway-android/releases)**:
-   - **`full-arm64` (~13 MB)** — Recommended for modern 64-bit phones/tablets (offline KWS included, smallest full package).
-   - **`universal` (~21 MB)** — Includes both `arm64-v8a` + `armeabi-v7a` offline KWS (best for 32-bit 86 wall panels, older tablets, the Phicomm R1, or if unsure).
-   - **`slim` (~225 KB)** — Ultra-lightweight pure-Java client without offline KWS (for pure remote control / tap-to-talk / text chat).
+1. **Choose Your APK** from **[yes999zc/home-mate-gateway-android](https://github.com/yes999zc/home-mate-gateway-android/releases)** (`v2.6.0`):
+   - **`full-arm64` (~15 MB)** — Recommended for modern 64-bit phones/tablets (offline KWS included, smallest full package).
+   - **`universal` (~23 MB)** — Includes both `arm64-v8a` + `armeabi-v7a` offline KWS (best for 32-bit 86 wall panels, older tablets, the Phicomm R1, or if unsure).
+   - **`slim` (~365 KB)** — Ultra-lightweight pure-Java client without offline KWS (for pure remote control / tap-to-talk / text chat).
 2. **Connect**: Tap **Scan LAN** (discovers Cores over UDP `:8933`) or add `http://<CORE_IP>:8930` manually, enter your household token (or enable `lan_gateway_exempt` on your Core), and start talking!
 3. **Auto-Updates**: Checks **GitHub Releases** by default with ABI-aware APK selection (and also supports custom LAN `version.json` mirrors).
 
@@ -441,7 +448,7 @@ Help me connect (or build from source) the Home Mate Android Universal Gateway (
 
 ### Track E: ESP32-S3 Smart Display & Voice Terminal (CHD 3.5" / CubeBox / Headless)
 
-Connect standalone **ESP-IDF 6.1** ESP32-S3 hardware natively to `hm-core v0.5.1+` over Northbound v2 via **[yes999zc/home-mate-gateway-esp32](https://github.com/yes999zc/home-mate-gateway-esp32)** (`v0.1.1`):
+Connect standalone **ESP-IDF 6.1** ESP32-S3 hardware natively to `hm-core v0.6.0+` over Northbound v2 via **[yes999zc/home-mate-gateway-esp32](https://github.com/yes999zc/home-mate-gateway-esp32)** (`v0.1.1`):
 
 1. **Choose Your Board Profile** (prebuilt firmware & `SHA256SUMS.txt` on **[Releases](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.1)**):
    - **`chd-esp32s3-box-lcd35`** — 3.5" 480×320 Paper-and-Ink Desktop Terminal, hardware-referenced ES7210 AEC, **Full-Duplex S2S**, WakeNet9, 0°/180° auto-rotation, and `DisplayImage` screen-cast.
@@ -458,12 +465,12 @@ Connect standalone **ESP-IDF 6.1** ESP32-S3 hardware natively to `hm-core v0.5.1
    # Flash application (preserving NVS @ 0x9000 and assets @ 0x800000):
    esptool.py --chip esp32s3 -p /dev/cu.usbmodem* write_flash @build-chd/flash_args
    ```
-3. **Connect**: Configure Wi-Fi via SoftAP on first boot; the terminal auto-discovers your `hm-core v0.5.1+` via UDP `:8933` and connects to `:8932`. Push PNG/JPEG previews directly from the Web Console's **DisplayImage** card or `POST /api/v0/devices/{id}/display/image`.
+3. **Connect**: Configure Wi-Fi via SoftAP on first boot; the terminal auto-discovers your `hm-core v0.6.0+` via UDP `:8933` and connects to `:8932`. Push PNG/JPEG previews directly from the Web Console's **DisplayImage** card or `POST /api/v0/devices/{id}/display/image`.
 
 #### Let an AI Coding Agent Flash & Pair an ESP32-S3 Terminal
 ```text
-Help me flash and connect my ESP32-S3 board (CHD 3.5" LCD / Xingzhi Cube 1.54" / Headless) using https://github.com/yes999zc/home-mate-gateway-esp32 (`v0.1.1`) to my Home Mate Core `v0.5.1` at 192.168.1.10:
-1. Verify `http://192.168.1.10:8930/api/v0/status` reports `hm-core v0.5.1+` with `HM_GATEWAY_ALLOW_LAN=1` (`:8932` & UDP `:8933`).
+Help me flash and connect my ESP32-S3 board (CHD 3.5" LCD / Xingzhi Cube 1.54" / Headless) using https://github.com/yes999zc/home-mate-gateway-esp32 (`v0.1.1`) to my Home Mate Core `v0.6.0` at 192.168.1.10:
+1. Verify `http://192.168.1.10:8930/api/v0/status` reports `hm-core v0.6.0+` with `HM_GATEWAY_ALLOW_LAN=1` (`:8932` & UDP `:8933`).
 2. Download the matching board firmware bundle from `yes999zc/home-mate-gateway-esp32` Release `v0.1.1` (verify `SHA256SUMS.txt`) or build with ESP-IDF 6.1 using the board's `boards/*.defaults`.
 3. Flash over USB without erasing `nvs` (`0x9000`) or `assets` (`0x800000`), verify serial boot & reconnection to `192.168.1.10:8932`, confirm volume cap <= 65 on CHD 3.5", and test `DisplayImage` push from the Web Console.
 ```
@@ -471,6 +478,30 @@ Help me flash and connect my ESP32-S3 board (CHD 3.5" LCD / Xingzhi Cube 1.54" /
 ---
 
 ### Track F: Phicomm R1 / Android Standalone Core (`companion/android-core/`) — Zero-NAS All-in-One Node
+
+No NAS, no Docker, no speaker unlocking: the **Standalone Companion Core** APK packages a slim Android NDK build of `hm-core` (`libhmcore.so`) plus the Web Console static assets, and turns an unrooted **Phicomm R1 smart speaker, spare Android phone, tablet, or 4-inch 86 wall panel** into a self-contained all-in-one Home Mate node — `hm-core` + the Android gateway talking over loopback `127.0.0.1:8932`, Web Console on `:8930` (see [`docs/android-standalone-core.md`](docs/android-standalone-core.md) / [中文文档](docs/android-standalone-core.zh-CN.md)):
+
+1. **Choose Your Companion APK** (built from this repo via `./tools/build_android_core_apk.sh`):
+   - **`universal` (armeabi-v7a + arm64-v8a)** — dual-ABI dev build for any spare Android device.
+   - **`armeabi-v7a`** — compact build sized for the 32-bit Phicomm R1 (RK3229, 512 MB RAM); the bundled `phicomm-r1.env` profile auto-applies real low-RAM tuning (small SQLite cache/mmap, 2 Tokio workers), auto-detected via `HM_PROFILE` and visible in `/api/v0/status`.
+2. **Install & Launch** on the R1 (stock R1 `adbd` blocks bare `pm install`, so invoke `pm` via `app_process` — exact commands in the doc), or install normally on any spare Android device.
+3. **Pair the built-in Android gateway to loopback** (`provision_r1.py --core-host 127.0.0.1`): the companion defaults to `HM_GATEWAY_BIND=127.0.0.1:8932` with `HM_GATEWAY_ALLOW_LAN=0` + `HM_GATEWAY_LOCK_LOOPBACK=1`, so the gateway stays strictly loopback even after household token pairing (an explicit **Allow LAN gateways** toggle opts out).
+4. **Configure**: open `http://<R1_IP>:8930/` and set ASR / LLM / TTS — the node wakes, talks, and controls Home Assistant entirely on its own.
+5. **Boot auto-start**: a foreground `CoreHostService` + `CoreBootReceiver` supervise `libhmcore.so` from `nativeLibraryDir` with app-private storage; `rustls` + `webpki-roots` keep modern TLS working on Android 5.1's expired CA store.
+
+#### Let an AI Coding Agent Deploy the R1 Standalone Companion
+```text
+Help me deploy the Home Mate Standalone Companion Core (https://github.com/yes999zc/home-mate, companion/android-core/) onto my Phicomm R1 speaker at 192.168.1.60 (ADB over Wi-Fi reachable, stock firmware, NOT rooted):
+1. Build the companion APK from a clone of https://github.com/yes999zc/home-mate: `./tools/build_android_core_apk.sh --abi armeabi-v7a` (or --abi universal for a spare phone/tablet), and verify the emitted SHA256SUMS.txt.
+2. Install the APK on the R1 (use the app_process `pm install` workaround from docs/android-standalone-core.md — stock adbd blocks bare pm install) and start homes.mymate.core/.CoreMainActivity.
+3. Point the on-device Android gateway to loopback: python3 ../home-mate-gateway-android/tools/provision_r1.py --ip <R1_IP> --skip-install --skip-prep --no-verify --core-host 127.0.0.1 --room "Study".
+4. Verify http://<R1_IP>:8930/ loads, /api/v0/status shows "profile":"phicomm-r1" and the gateway connected on 127.0.0.1:8932, then guide me through ASR/LLM/TTS setup.
+5. Never disable the loopback gateway lock or ship real tokens/keystores; the companion stays a local all-in-one node unless I explicitly enable Allow LAN gateways.
+```
+
+---
+
+## First-Time Console Setup: LLM, ASR, TTS & Wake Word
 
 No NAS, no Docker, no speaker unlocking: the **Standalone Companion Core** APK packages a slim Android NDK build of `hm-core` (`libhmcore.so`) plus the Web Console static assets, and turns an unrooted **Phicomm R1 smart speaker, spare Android phone, tablet, or 4-inch 86 wall panel** into a self-contained all-in-one Home Mate node — `hm-core` + the Android gateway talking over loopback `127.0.0.1:8932`, Web Console on `:8930` (see [`docs/android-standalone-core.md`](docs/android-standalone-core.md) / [中文文档](docs/android-standalone-core.zh-CN.md)):
 

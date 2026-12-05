@@ -25,6 +25,9 @@ import Select from '../Select.vue'
 const props = defineProps<{
   service: ServiceName
   title: string
+  /** One short header line (C2 services alignment: the header hint row is
+   * reserved, so every card on a page carries exactly one). */
+  hint?: string
   status: ServiceStatus | null
   refresh: () => void | Promise<void>
 }>()
@@ -194,20 +197,16 @@ const apiKeyEnvPlaceholder = computed(() => {
 
 <template>
   <Panel
-    icon="provider" apply="next-turn" :title="title" :tone="status?.configured ? 'default' : 'warn'">
+    icon="provider" apply="next-turn" :title="title" :hint="hint"
+    :tone="status?.configured ? 'default' : 'warn'">
     <template #actions>
       <Pill :tone="status?.configured ? 'ok' : 'warn'" size="sm">
         {{ status?.configured ? t('configured') : t('unconfigured') }}
       </Pill>
       <Pill :tone="status?.api_key_set ? 'ok' : 'neutral'" size="sm" mono>
-        key: {{ status?.api_key_set ? t('apiKeySet') : t('apiKeyUnset') }}
+        {{ t('providerKeyState', { state: status?.api_key_set ? t('apiKeySet') : t('apiKeyUnset') }) }}
       </Pill>
     </template>
-
-    <p v-if="status" class="provider__current mono">
-      {{ t('current') }}: {{ status.provider || '—' }} · {{ status.model || '—' }}
-      <template v-if="status.voice"> · {{ status.voice }}</template>
-    </p>
 
     <div v-if="draft" class="provider__grid">
       <Select
@@ -287,11 +286,6 @@ const apiKeyEnvPlaceholder = computed(() => {
 </template>
 
 <style scoped>
-.provider__current {
-  font-size: var(--fs-xs);
-  color: var(--muted);
-}
-
 .provider__grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
@@ -304,27 +298,6 @@ const apiKeyEnvPlaceholder = computed(() => {
   align-items: center;
   gap: var(--sp-2);
   flex-wrap: wrap;
-}
-
-.btn {
-  border: 1px solid var(--line-strong);
-  background: var(--surface-2);
-  color: var(--ink);
-  border-radius: var(--r-sm);
-  padding: 0.24rem var(--sp-3);
-  font-size: var(--fs-sm);
-  cursor: pointer;
-}
-
-.btn--primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
-}
-
-.btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
 }
 
 .provider__msg--ok {

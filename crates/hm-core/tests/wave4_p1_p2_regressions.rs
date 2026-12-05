@@ -356,6 +356,7 @@ fn keyword_frame(device: &str, keyword: &str, ts: u64, seq: u64) -> GatewayFrame
         keyword: keyword.into(),
         fed_ms: Some(400),
         self_heard: false,
+        class: None,
         rms_dbfs: Some(-20.0),
         lag_ms: Some(40),
         bundle_id: None,
@@ -1157,10 +1158,20 @@ async fn mg_p1_02_config_delivery_isolates_failures_duplex_offline_and_caps() {
     assert_eq!(rb2["publication"]["state"], "applied", "{rb2}");
     {
         let df = dot2_frames.lock().unwrap();
-        assert_eq!(df.len(), 1, "dot2-d should receive only Duplex: {df:?}");
-        assert_eq!(df[0].0, ConfigBlock::Duplex);
-        assert_eq!(df[0].2["duplex_requested"], "full");
-        assert_eq!(df[0].1, DOT2_ID);
+        // C2 slice 2: the connect-time default AudioEq apply is a legitimate
+        // extra frame; the plan itself must still deliver ONLY Duplex.
+        let plan_frames: Vec<_> = df
+            .iter()
+            .filter(|(b, _, _)| *b != ConfigBlock::AudioEq)
+            .collect();
+        assert_eq!(
+            plan_frames.len(),
+            1,
+            "dot2-d should receive only Duplex: {df:?}"
+        );
+        assert_eq!(plan_frames[0].0, ConfigBlock::Duplex);
+        assert_eq!(plan_frames[0].2["duplex_requested"], "full");
+        assert_eq!(plan_frames[0].1, DOT2_ID);
         let af = and_frames.lock().unwrap();
         assert!(
             af.is_empty(),

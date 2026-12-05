@@ -13,6 +13,7 @@ import MaintenanceCard from '../src/components/settings/MaintenanceCard.vue'
 import ChatCard from '../src/components/diagnostics/ChatCard.vue'
 import LedCard from '../src/components/device/LedCard.vue'
 import ToneCard from '../src/components/device/ToneCard.vue'
+import { supportsCoreTone } from '../src/deviceCaps'
 import VolumeCard from '../src/components/device/VolumeCard.vue'
 import StoryJokeCard from '../src/components/tools/StoryJokeCard.vue'
 import OpenSocketsCard from '../src/components/tools/OpenSocketsCard.vue'
@@ -629,12 +630,44 @@ Object.assign(globalThis, {
   // P1-9: ToneCard passes raw ApiError to ErrorNotice (real message, not Unknown error)
   handler = () => ({ status: 500, body: { error: 'eq backend unreachable' } })
   const toneRoot = node('root')
-  const toneApp = renderer.createApp(ToneCard)
+  const toneApp = renderer.createApp(ToneCard, { device: 'dot2-a' })
   toneApp.mount(toneRoot)
   await flush()
   assert.ok(text(toneRoot).includes('eq backend unreachable'), 'P1-9: ToneCard surfaces real error detail')
   assert.ok(!text(toneRoot).includes('Unknown error'))
   toneApp.unmount()
+
+  // C2 PR1: a save that reached no EQ-capable device must name the honest reason
+  // instead of a green tick, and the capability rule keeps the card off devices
+  // (R1/Android) that shape their own sound.
+  // C2 slice 2: the card now drives the PER-DEVICE endpoint; a save on a
+  // device that cannot take Core's tone still names the honest reason.
+  handler = (path, method) => {
+    if (path === '/api/v0/devices/dot2-a/audio' && method === 'PUT') {
+      return { state: 'saved_not_applied', reason: 'device_not_eq_capable', device: 'dot2-a', audio_eq: { curve: 'echomuse', bands: [] }, source: 'device', has_override: true, sent: [], errors: [] }
+    }
+    if (path === '/api/v0/devices/dot2-a/audio') {
+      return { device: 'dot2-a', audio_eq: { curve: 'echomuse', bands: [] }, source: 'node', has_override: false, override: null, household: { curve: 'echomuse', bands: [] }, default: { curve: 'echomuse', bands: [] }, curves: ['echomuse', 'off'], eq_capable: false, audio_eq_state: 'saved_pending', audio_eq_receipt: null }
+    }
+    return {}
+  }
+  const uneqRoot = node('root')
+  const uneqApp = renderer.createApp(ToneCard, { device: 'dot2-a' })
+  uneqApp.mount(uneqRoot)
+  await flush()
+  await button(uneqRoot, 'Save and listen').props.onClick()
+  await flush()
+  assert.ok(
+    text(uneqRoot).includes('does not accept Core audio processing'),
+    'C2: a save on an EQ-less device must say so'
+  )
+  assert.ok(!text(uneqRoot).includes('Saved, but the device did not confirm it'), 'the specific reason must replace the generic one')
+  uneqApp.unmount()
+  assert.equal(supportsCoreTone(['audio_out', 'config_block_audio_eq']), true)
+  assert.equal(supportsCoreTone(['audio_out', 'audio_eq']), true)
+  assert.equal(supportsCoreTone(['audio_out', 'config_apply_v2', 'config_block_kws']), false)
+  assert.equal(supportsCoreTone(['audio_out']), false)
+  assert.equal(supportsCoreTone(undefined), false)
 
   // Audio processing bypass (curve='off'): toggle locks EQ controls, preserves
   // bands on save, and restores the prior active curve (or server default).
@@ -647,24 +680,30 @@ Object.assign(globalThis, {
   }
   const eqPuts: Array<{ curve: string; bands: Array<{ freq: number; gain_db: number; q: number }> }> = []
   handler = (path, method, body) => {
-    if (path === '/api/v0/config/audio' && method === 'PUT') {
+    if (path === '/api/v0/devices/dot2-a/audio' && method === 'PUT') {
       eqPuts.push(body)
       eqState = { curve: body.curve, bands: body.bands }
-      return { state: 'applied', curve: eqState.curve, bands: eqState.bands, sent: ['dot2-a'], errors: [] }
+      return { state: 'applied', reason: null, device: 'dot2-a', audio_eq: eqState, source: 'device', has_override: true, sent: ['dot2-a'], errors: [] }
     }
-    if (path === '/api/v0/config/audio') {
+    if (path === '/api/v0/devices/dot2-a/audio') {
       return {
-        curve: eqState.curve,
-        bands: eqState.bands,
-        curves: ['echomuse', 'official', 'rui', 'custom', 'off'],
+        device: 'dot2-a',
+        audio_eq: eqState,
+        source: 'device',
+        has_override: true,
+        override: eqState,
+        household: { curve: 'echomuse', bands: [] },
         default: { curve: 'echomuse', bands: [] },
-        devices: ['dot2-a'],
+        curves: ['echomuse', 'official', 'rui', 'custom', 'off'],
+        eq_capable: true,
+        audio_eq_state: 'applied',
+        audio_eq_receipt: null,
       }
     }
     return {}
   }
   const bypassRoot = node('root')
-  const bypassApp = renderer.createApp(ToneCard)
+  const bypassApp = renderer.createApp(ToneCard, { device: 'dot2-a' })
   bypassApp.mount(bypassRoot)
   await flush()
   const bypassSwitch = () => all(bypassRoot).find((n) => n.tag === 'input' && n.props.role === 'switch')!
@@ -713,7 +752,7 @@ Object.assign(globalThis, {
   // Fresh mount already in curve='off' -> starts unchecked, re-enabling restores default ('echomuse')
   eqState = { curve: 'off', bands: [{ freq: 4000, gain_db: 4, q: 1.4 }] }
   const bypassBootRoot = node('root')
-  const bypassBootApp = renderer.createApp(ToneCard)
+  const bypassBootApp = renderer.createApp(ToneCard, { device: 'dot2-a' })
   bypassBootApp.mount(bypassBootRoot)
   await flush()
   const bootSwitch = all(bypassBootRoot).find((n) => n.tag === 'input' && n.props.role === 'switch')!
@@ -731,7 +770,7 @@ Object.assign(globalThis, {
   // must fall back to default active curve ('echomuse') instead of sending invalid custom+[].
   eqState = { curve: 'custom', bands: [{ freq: 1000, gain_db: 3, q: 1.4 }] }
   const customBypassRoot = node('root')
-  const customBypassApp = renderer.createApp(ToneCard)
+  const customBypassApp = renderer.createApp(ToneCard, { device: 'dot2-a' })
   customBypassApp.mount(customBypassRoot)
   await flush()
   const customSwitch = () => all(customBypassRoot).find((n) => n.tag === 'input' && n.props.role === 'switch')!

@@ -887,7 +887,7 @@ async fn rc2_rc3_rc4_serial94_field_audit_regressions() {
         "你好小瑞",
         now + 200,
         Some(1200),
-        true,
+        false,
         InputProvenance::default(),
         Some(-15.9),
         Some(90),

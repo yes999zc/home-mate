@@ -81,6 +81,13 @@
 // 文本输入有自己的不可变 ID，没有音频区间；不能用文本/到达时间猜音频归属。
 {"type":"utterance","device":"dot2-d","ts":123,"seq":41,"source":"text","text":"你好",
  "origin":{"kind":"text","input_id":"console-input-93"}}
+//
+// vad_speech 语义（2026-12-05 起，网关 G2 #98 后为确定性契约）：`audio_chunk` 可携带可选
+// `vad_speech: bool`（该块是否处于语音段；`None`＝侧车不可用）。网关侧保证：块 N 帧上的判定是
+// 已喂入块序列的确定性因果函数（N 帧附带的判定只覆盖 ≤ N−1 的块；同块判定物理不可达——立即
+// 发送设计）；侧车 spawn/exit/error/restart 的每个不连续点恰好一个 `None` 边界块（代际台账防旧
+// 状态跨重启拼接）。Core 侧消费：`None` 退回能量 VAD；段关闭需连续 `end_blocks=8` 个静音判定，
+// 单个 `None` 永不关闭段（mic.rs 前向 provenance 消费）。
 ```
 
 **签发与切换边界**：采集源拥有 `capture_epoch`，在源重启、采样坐标重置、格式/采样率变化或
@@ -358,7 +365,7 @@ The same Core gateway management snapshot exposes counts from its existing colle
 > **状态警告**：本补篇的帧与字段已在两仓实现、单测全绿并随 fw 0.0.17 / core_b 上机，
 > 但 **T5 真机验收失败**（自激循环，用户真人「一直卡」）。用户 2026-11-09 夜指示
 > 「本回合不处理」。**不得把本补篇当作功能验收记录**；失败详录＝网关仓
-> `docs/d/t5-semantic-bargein-20261109.md`。`hello.protocol` 仍为 0（加帧不加版，
+> `internal note t5-semantic-bargein-20261109.md`。`hello.protocol` 仍为 0（加帧不加版，
 > 新帧只在 gateway→core 方向，部署顺序＝固件先；两仓镜像枚举，无共享代码）。
 
 新增 gateway→core 帧（设备只报**事实**，停不停由核心规则决定）：
@@ -379,6 +386,10 @@ The same Core gateway management snapshot exposes counts from its existing colle
 - 每个播放 episode 最多一帧（设备侧锁存，voice 通道转静后复位）。
 - `kws_report` 增加 `guarded`（默认 0）：设备回声守卫抑制掉的自听命中数，
   供控制台显示「自听拦截」。旧核心忽略未知字段。
+- 实际生效的 KWS 输入增益是**设备事实**：网关 `hm-kws` 驱动在其 `ready` 行自报
+  `kws_gain=<x>`，网关把该行原文转发在 `kws_report.detail` 中，核心解析为 `/mode` 的
+  `devices[].kws.kws_gain`（未上报为 `null`）。它是只读的设备事实：不进入任何配置
+  导出，也不参与 `config_apply_v2` 回写；按设备测量的声学参数不跨机复制。
 
 管理 API：`GET /api/v0/mode` 顶层 `barge_in`（全局开关）；每台设备
 `barge{stops,ignored,last_barge_in_ms,preroll_held,window_open}`；
@@ -1159,8 +1170,22 @@ PUT  /api/v0/mode/{device}  { "asr_wake_fallback": false }
 GET  /api/v0/config/audio
 // { curve, bands, curves:["echomuse","official","rui","custom"], default, devices }
 PUT  /api/v0/config/audio  { "curve":"echomuse", "bands":[{"freq":175,"gain_db":-6,"q":0.6}, …] }
-// 200 { state:"applied"|"saved_not_applied", curve, bands, sent:[…], errors:[…] }
+// 200 { state:"applied"|"saved_not_applied", reason: "no_eq_capable_device"|null, curve, bands, sent:[…], errors:[…] }
+// v0.34（2026-12-05，C2 PR1 #340）：音频 EQ 只投递给通告了 `audio_eq` 或 `config_block_audio_eq` 的设备
+//（v2 与否一律按 caps，无 v0 兼容例外；owner 裁定）。三个发送点一致强制：`PUT /config/audio` 保存下发、
+// 设备上线的 legacy push、配置导入/下发。无一可收时 `state=saved_not_applied`、`reason=no_eq_capable_device`；
+// 单台投递失败经 `errors[]` 呈现（控制台对 `no_audio_out_device` 防御性兼容）。旧控制台只读 `state`，加法兼容。
 // 设备协议（核心→网关）：{ "type":"audio_eq", "device":"dot2-d", "curve":"echomuse", "bands":[…] }
+//
+// v0.35（2026-12-05，C2 slice 2 #344）：按设备音频 EQ——存储 `device_audio_eqs`（复用 device_led_configs 模式），
+// 管理 API `GET/PUT /api/v0/devices/{id}/audio`（`{curve?,bands?,inherit?}`；`inherit` 清除覆盖恢复继承；
+// `reason` 恒在、不适用为 null）。解析优先级：设备覆盖 → 类默认（LX06/Android＝off passthrough，Dot2 类＝
+// profile 默认 echomuse）→ 家庭行 → profile 默认。交付仍遵守 v0.34 的严格 caps 规则（四站点一致）；
+// 家庭保存跳过被覆盖设备并如实报 `all_eq_devices_overridden`（附加 `skipped_overrides`）；不可 EQ 设备报
+// `device_not_eq_capable`。开机协调 `audio_eq_reconciled` 每启动一次（join/offline/apply 失败复位并在线重试）；
+// 恢复出厂重推在线 EQ 设备默认。导出携带 `device_audio_eqs`，导入拒绝未知设备。历史：`device_audio` 行
+// （保存/清除）与 `fleet` 行（commit_fleet/commit_at）均带快照。OpenAPI 保存改为 validate-before-fetch
+// （`normalized()` 前置于文档抓取；SSRF 规则不放宽）。
 ```
 
 - **curve**：`echomuse`（EchoMuse 的 biscuit voicing：80 Hz LR4＋65 Hz 陷波＋喇叭校正＋
@@ -1459,6 +1484,65 @@ POST /api/v0/session/close  { "device": "dot2-d", "generation": 7 }
    映射迁移为 `retreat`，旧备份导入同样迁移。
 7. **可解释**：每次接纳/拒绝写 `input_admission{session_generation, input_id, decision, reason, credits}`；
    页面能回答"谁开的窗、还剩几次、何时到期、上次为什么被拒"。
+
+### 控制台驱动的网关 APK 静默升级（v0.36，2026-12-05）
+
+```jsonc
+// 核心→网关命令帧（仅发给 descriptor 声明 `ota_self_install` 的设备；永不按品牌/型号判断）
+ota_upgrade  { "type":"ota_upgrade", "url":"<一次性下载地址>", "sha256":"<64位小写hex>",
+               "version_code":<u32> }   // 无 device 字段：按设备所属连接路由
+// 网关→核心事实帧（连接归属；网关从不发 done）
+ota_progress { "type":"ota_progress", "stage":"downloading|verifying|installing|failed",
+               "percent":<0..100|null>, "error":"<短因|null>", "version_code":"<u32|null>" }
+// 网关 Hello 附加可选字段（加法兼容；旧网关不报即无读回）
+Hello { …, "gateway_version_code": <u32> }
+```
+
+- **目标**：首装之后，R1（Android 网关）的全部升级只在核心 Web 控制台完成——无电脑、无 adb。
+  核心新增：在线渠道 check/fetch、本地上传（软路由模式）、一次性鉴权下载地址、`ota_upgrade`
+  命令、`ota_progress` 事实、每设备状态机与控制台升级卡片（双语）。
+- **done 的推导**：网关**从不发送 done**。包替换重启网关后重连，核心比对 `Hello.gateway_version_code`
+  与下发目标：`>=` 目标 → `done`（已上线）；`<` 目标 → `failed`（带两个版本号）。无该字段的旧网关
+  不会有读回，只能等 5 分钟静默超时并以明确原因 `failed`——同一批次发布的可用网关都会上报。
+- **状态机**（内存态，核心重启后回到 idle，可接受）：`idle → preparing(签发URL) → pushing(帧入队) →
+  device_downloading → device_verifying → device_installing → awaiting_reboot（设备掉线＝重启事实）→
+  done`；任何状态可入 `failed{reason}`；任一非终态静默 >5 min 由清扫判 `failed`（含 reason）。
+- **一次性下载**：`GET /ota/file/{token}`（非 /api 路径，token 即凭据）：单次有效、TTL 10 min、
+  绑定签发设备**及其网关连接的拨入 peer IP**（签发时记录；下载侧能看到请求方 IP 时强制比对，
+  不一致一律 404，token 不被消费；进程内无 ConnectInfo 的测试服务器退化为仅设备绑定）。
+  未知/过期一律 404。URL 主机取网关**实际拨入地址**（standalone 环回保持环回，
+  household 用 LAN IP）；端口取 `HM_BIND`（默认 8930）。另：`/api/v0/ota` 的变更类路由
+  （channel PUT/check/fetch、artifacts 上传、devices/{id}/ota/apply）与 firmware/fleet-push
+  同类——未配对的私网 LAN 端必须先配对 token（401）；`GET /ota/channel` 与 `GET .../ota/status`
+  保持只读类可用。
+- **管理 API**（与 `/api/v0` 同一 Bearer 门）：
+  `GET/PUT /api/v0/ota/channel`（渠道 version.json 地址；持久化 config `ota.channel_url`）；
+  `POST /api/v0/ota/channel/check`（只取 version.json，不下载 apk）；
+  `POST /api/v0/ota/channel/fetch`（流式下载＋SHA-256 校验＋大小核对→入缓存；
+  与 version.json 不符即拒并清理半成品）；
+  `POST /api/v0/ota/artifacts`（multipart 上传 .apk；≤64 MiB；校验 ZIP 魔数＋含
+  `AndroidManifest.xml`＋二进制 AXML 内包名 `homes.mymate.gateway` 字节扫描（UTF-16LE 与 ASCII
+  双编码，分块携带 overlap；无 aapt，约定的扫描方案）→ 内容寻址入缓存）；
+  `POST /api/v0/devices/{id}/ota/apply {artifact_id, version_code?}`（409＝无能力/未连接/已有升级
+  在途；上传包无 version_code 时必须补填）；`GET /api/v0/devices/{id}/ota/status`。
+- **version.json 形状**：`{"version":"x.y.z","version_code":<u32>,"url":"<直链apk>","sha256":"<hex>",
+  "size":<字节>}`——自建镜像与 GitHub Release 附带的静态文件同一形状，无特殊 GitHub API 模式。
+- **缓存**：`<data_dir>/ota-cache/`，按 sha256 内容寻址（`<sha>.apk`＋`<sha>.meta.json` 元数据），
+  LRU 上限默认 256 MiB（超限按 mtime 淘汰最旧，含登记表项）。
+- **续传契约（Android 网关 Range 续传）**：`ota_upgrade` 因传输失败（如 `download_failed`）告 `failed`
+  后，核心**不自动重发**（无法区分传输故障与网关侧拒绝包）；重试＝控制台卡片上的用户动作
+  「重试升级」＝**对同一 artifact 再次 apply**：同一 sha256＋同一 version_code、**新签发的一次性 URL**
+  （token 单次有效是核心侧安全属性，URL 逐次变化）。网关的断点续传 sidecar **必须按 sha256 键控**，
+  不得按 URL 键控，否则续传永不命中（内容不匹配时网关照常删除 .part，不变）。
+- **兼容性**：两帧均为加法扩展。旧核心对未知 `type` 的运行时帧按既定规则**记录日志并跳过**（永不
+  致命）；旧网关同样如此，且核心只对声明 `ota_self_install` 的设备发 `ota_upgrade`——被静默跳过的
+  帧绝不能被读作成功，因此能力门是唯一发放条件。多设备连接上的 `ota_progress` 归属：连接只含一台
+  设备时归属之；否则记 `ota_progress_unattributed`（不猜）。serde `Option` 字段同时接受键缺失与
+  显式 null（Android 侧恒发四键带 null）。
+- **控制台**：设备详情升级卡片按能力三态——有 `ota_self_install`：渠道（保存/检查/下载到缓存）、
+  本地上传（拖拽）、缓存包选择、`version_code` 补填、推送、实时进度（下载中→校验中→安装重启中→
+  已上线，含百分比与失败原因、重试）；Android 无该能力：仅降级说明与缓存包清单（核心不会向其推送）；
+  其余设备：卡片隐藏。中英文案齐全，双语同批。
 
 ## 三、工具合同 v0（大脑 ↔ 工具层）
 

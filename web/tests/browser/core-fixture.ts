@@ -4,7 +4,7 @@ import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { openSync, closeSync, existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, readdir, writeFile, rm } from 'node:fs/promises'
-import { createServer } from 'node:net'
+import { createServer, connect, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { resolve, join } from 'node:path'
 import enConfig from '../../src/i18n/en/config'
@@ -35,6 +35,8 @@ export class RealCore {
   origin = ''
   token = '' // Ephemeral fixture bearer in memory; never an artifact or storageState.
   child!: ChildProcess
+  gatewayPort = 0
+  gatewaySocket?: Socket
   data = ''
   artifact = ''
   observations: Record<string, any> = {}
@@ -61,6 +63,7 @@ export class RealCore {
     // the evidence/upload directory and are removed only after child exit.
     this.data = await mkdtemp(join(tmpdir(), 'hm-browser-data-'))
     const [apiPort, gatewayPort] = await ports()
+    this.gatewayPort = gatewayPort
     this.origin = `http://127.0.0.1:${apiPort}`
     const log = openSync(join(this.artifact, 'core.log'), 'wx')
     this.child = spawn(binary, [], {
@@ -162,10 +165,20 @@ export class RealCore {
     this.watch(page)
     const document = await page.goto(this.origin + '/settings')
     expect(document?.headers()['content-type']).toContain('text/html')
-    // Exercise the actual language control, including a roundtrip for zh.
-    await page.getByRole('button', { name: 'EN', exact: true }).click()
-    if (info.project.name.startsWith('zh')) await page.getByRole('button', { name: '中', exact: true }).click()
+    // Derive the language control from live state; keep a full roundtrip for zh.
     const english = info.project.name.startsWith('en')
+    const langToggle = page.getByRole('button', { name: /^(EN|中)$/ })
+    await expect(langToggle).toBeVisible()
+    const currentToggle = (await langToggle.textContent())?.trim()
+    if (english) {
+      if (currentToggle === 'EN') await langToggle.click()
+    } else {
+      if (currentToggle === 'EN') {
+        await langToggle.click()
+        await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+      }
+      await page.getByRole('button', { name: '中', exact: true }).click()
+    }
     this.labels = { ...(english ? enConfig : zhConfig), ...(english ? enSettings : zhSettings) } as typeof this.labels
     await expect(page.locator('html')).toHaveAttribute('lang', english ? 'en' : 'zh-Hans')
     const issued = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v0/auth/provision' && response.request().method() === 'POST')
@@ -198,6 +211,135 @@ export class RealCore {
       mask: [page.locator('.token__value'), page.locator('input[type=password]')] })
   }
 
+  async attachMockGateway(deviceId = 'fixture-gw-v2') {
+    if (!this.gatewayPort) throw new Error('Mock gateway requires started Core with gatewayPort')
+    const socket = await new Promise<Socket>((resolveSocket, rejectSocket) => {
+      const s = connect({ host: '127.0.0.1', port: this.gatewayPort })
+      const onError = (error: Error) => { s.destroy(); rejectSocket(error) }
+      s.once('error', onError)
+      s.once('connect', () => { s.off('error', onError); resolveSocket(s) })
+    })
+    this.gatewaySocket = socket
+    socket.on('error', error => { if (!this.closing) this.failures.push('mock gateway: ' + error.message) })
+    const send = (frame: Record<string, unknown>) => {
+      if (!socket.destroyed) socket.write(JSON.stringify(frame) + '\n')
+    }
+    const bootId = 'fixture-boot-1'
+    let stateRev = 1
+    let buf = ''
+    socket.setEncoding('utf8')
+    socket.on('data', (chunk: string) => {
+      buf += chunk
+      let nl = buf.indexOf('\n')
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        nl = buf.indexOf('\n')
+        if (!line) continue
+        let frame: any
+        try { frame = JSON.parse(line) } catch { continue }
+        if (frame.type === 'config_state_get') {
+          send({
+            type: 'config_state',
+            request_id: frame.request_id,
+            device: frame.device,
+            gateway_boot_id: bootId,
+            state_revision: stateRev,
+            capability_fingerprint: 'fp-fixture-1',
+            blocks: [],
+            ts: Date.now(),
+          })
+        } else if (frame.type === 'config_validate') {
+          send({
+            type: 'config_validated',
+            request_id: frame.request_id,
+            device: frame.device,
+            block: frame.block,
+            schema_version: frame.schema_version,
+            block_hash: frame.block_hash,
+            ok: true,
+            supported: true,
+            blockers: [],
+            state: 'validated',
+            retryable: false,
+            gateway_boot_id: bootId,
+            state_revision: stateRev,
+            ts: Date.now(),
+          })
+        } else if (frame.type === 'config_apply') {
+          stateRev += 1
+          const baseReceipt = {
+            type: 'config_receipt',
+            device: frame.device,
+            core_node_id: frame.core_node_id,
+            data_epoch: frame.data_epoch,
+            application_id: frame.application_id,
+            operation_id: frame.operation_id,
+            desired_revision: frame.desired_revision,
+            block_generation: frame.block_generation,
+            block: frame.block,
+            schema_version: frame.schema_version,
+            block_hash: frame.block_hash,
+            retryable: false,
+            gateway_boot_id: bootId,
+            state_revision: stateRev,
+            persisted_hash: frame.block_hash,
+          }
+          send({ ...baseReceipt, state: 'persisted', ts: Date.now() })
+          send({
+            ...baseReceipt,
+            state: 'active',
+            active_hash: frame.block_hash,
+            active_values: frame.values,
+            ts: Date.now(),
+          })
+        }
+      }
+    })
+    send({
+      type: 'hello',
+      protocol: 2,
+      min_protocol: 0,
+      supported_versions: [0, 2],
+      gateway: 'mock-gw',
+      gateway_version: '0.2.0',
+      devices: [{
+        stable_id: deviceId,
+        model: 'AEOBC',
+        firmware: null,
+        capabilities: [
+          'audio_out',
+          'config_apply_v2',
+          'config_block_kws',
+          'config_block_audio_eq',
+          'config_block_led',
+          'config_block_duplex',
+          'config_block_acoustics',
+        ],
+        audio_profile: 'p',
+      }],
+    })
+    const until = Date.now() + 10_000
+    let lastGateway: unknown
+    while (Date.now() < until) {
+      try {
+        const response = await fetch(this.origin + '/api/v0/status', { signal: AbortSignal.timeout(1000) })
+        if (response.ok) {
+          const status: any = await response.json()
+          lastGateway = status?.gateway
+          const devices = status?.gateway?.devices
+          const hasDevice = Array.isArray(devices) && devices.some((d: any) =>
+            typeof d === 'string' ? d === deviceId : (d?.stable_id === deviceId || d?.id === deviceId || d?.device === deviceId))
+          if (status?.gateway?.connected === true && hasDevice) return
+        }
+      } catch { /* Bounded poll while gateway Hello registers. */ }
+      await pause(50)
+    }
+    socket.destroy()
+    this.gatewaySocket = undefined
+    throw new Error(`Mock gateway ${deviceId} did not register within 10s (last gateway status: ${JSON.stringify(lastGateway)})`)
+  }
+
   async stop(info: TestInfo, page?: Page) {
     if (!this.artifact) return
     if (page && !page.isClosed() && info.status !== info.expectedStatus) {
@@ -217,6 +359,10 @@ export class RealCore {
     }
     this.closing = true
     await page?.context().close().catch(error => this.failures.push('browser cleanup: ' + error.message))
+    if (this.gatewaySocket) {
+      this.gatewaySocket.destroy()
+      this.gatewaySocket = undefined
+    }
     let forced = false
     if (this.child && this.child.exitCode === null) {
       this.child.kill('SIGINT')

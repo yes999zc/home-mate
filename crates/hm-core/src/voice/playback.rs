@@ -139,6 +139,11 @@ impl VoicePipeline {
         }
         push_unique(s.retreat_ack.trim().to_string());
         push_unique(s.window_close_ack.trim().to_string());
+        // C3: the wake-unheard cue is a local phrase like the others — it
+        // rides the same pre-synthesis pass, never the cloud.
+        if s.wake_unheard_cue {
+            push_unique(s.wake_unheard_ack.trim().to_string());
+        }
         push_unique(s.truncation_notice.trim().to_string());
         for p in s.filler.all_phrases() {
             push_unique(p.trim().to_string());
@@ -763,6 +768,37 @@ impl VoicePipeline {
                     json!({"device":d,"why":why,"ok":outcome.is_ok(),
                     "detail":outcome.map(|o|o.detail).unwrap_or_else(|e|e.code().to_string())}),
                 );
+            });
+            return Some("media");
+        }
+        if media.is_none()
+            && music
+                .as_ref()
+                .is_some_and(|m| m.story_resume_candidate(device))
+        {
+            // C3: no live session — a core restart or device reconnect dropped
+            // it. The persisted story position row (24 h) is the memory: resume
+            // the album at the listened position instead of answering 「没有在播」.
+            // The candidate check keeps the honest refusal when there is no
+            // row: no bookmark and no persisted story claims nothing.
+            let music = music.clone()?;
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            music.register_control(device, cancel.clone());
+            let me = self.clone();
+            let d = device.to_string();
+            let why_owned = why.to_string();
+            tokio::spawn(async move {
+                match music.resume_story_persisted(&d, cancel).await {
+                    Ok((play_id, title, detail)) => me.note(
+                        "media_resumed_persisted_story",
+                        json!({"device":d,"why":why_owned,"ok":true,
+                               "play_id":play_id,"title":title,"detail":detail}),
+                    ),
+                    Err((code, msg)) => me.note(
+                        "media_resumed_persisted_story",
+                        json!({"device":d,"why":why_owned,"ok":false,"code":code,"detail":msg}),
+                    ),
+                }
             });
             return Some("media");
         }
@@ -1907,6 +1943,12 @@ impl VoicePipeline {
             }
             all.push(s.retreat_ack.clone());
             all.push(s.window_close_ack.clone());
+            // C3: the wake-unheard cue rides the same pre-synthesis pass as
+            // every other local phrase — it must appear in the readiness list
+            // AND be synthesized, or `cue_readiness` can never go ready.
+            if s.wake_unheard_cue && !s.wake_unheard_ack.trim().is_empty() {
+                all.push(s.wake_unheard_ack.trim().to_string());
+            }
             if !s.truncation_notice.trim().is_empty() {
                 all.push(s.truncation_notice.trim().to_string());
             }

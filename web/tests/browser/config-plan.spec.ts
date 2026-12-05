@@ -227,6 +227,7 @@ test('Voice policy review publishes runtime values with an explicit unlimited ch
     expect.objectContaining({ path: 'mode.spoken.max_chars', action: 'set', after: 96 }),
   ]))
   expect((await app.api('/api/v0/mode')).assistant_name).toBe(baseline.assistant_name)
+  await app.attachMockGateway()
   const receipt = await submit(app, page)
   await expect.poll(async () => (await app.api('/api/v1/config/applications/' + receipt.application_id + '/readback'))
     .publications.find((value: any) => value.block === 'mode')?.state).toBe('applied')

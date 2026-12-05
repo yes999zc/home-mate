@@ -20,23 +20,26 @@ withDefaults(
 
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
 const id = useId()
+const hintId = useId()
 </script>
 
 <template>
+  <!-- C2 (services alignment): hint after the control, tracks shared via subgrid. -->
   <div class="select" :class="{ 'select--disabled': disabled }">
     <label class="select__label" :for="id">{{ label }}</label>
-    <p v-if="hint" class="select__hint">{{ hint }}</p>
     <select
       :id="id"
       class="select__input"
       :value="modelValue"
       :disabled="disabled"
+      :aria-describedby="hint ? hintId : undefined"
       @change="emit('update:modelValue', ($event.target as HTMLSelectElement).value)"
     >
       <option v-for="option in options" :key="option.value" :value="option.value">
         {{ option.label }}
       </option>
     </select>
+    <p v-if="hint" :id="hintId" class="select__hint">{{ hint }}</p>
   </div>
 </template>
 
@@ -46,6 +49,28 @@ const id = useId()
   flex-direction: column;
   gap: var(--sp-1);
   min-width: 0;
+}
+
+@supports (grid-template-rows: subgrid) {
+  .select {
+    display: grid;
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    row-gap: var(--sp-1);
+  }
+
+  .select__label {
+    grid-row: 1;
+    align-self: end;
+  }
+
+  .select__input {
+    grid-row: 2;
+  }
+
+  .select__hint {
+    grid-row: 3;
+  }
 }
 
 .select--disabled {
@@ -58,6 +83,7 @@ const id = useId()
 }
 
 .select__hint {
+  margin: 0;
   font-size: var(--fs-xs);
   color: var(--muted);
 }

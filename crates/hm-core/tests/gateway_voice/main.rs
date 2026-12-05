@@ -26,6 +26,7 @@ mod helpers;
 use helpers::*;
 
 mod barge_in_and_cues;
+mod c3_interaction;
 mod d0_d1;
 mod d1_5;
 mod d2;

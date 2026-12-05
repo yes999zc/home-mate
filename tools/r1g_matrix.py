@@ -7,7 +7,7 @@ and inspection) and prints PASS/FAIL with the numbers behind it. The policy
 itself is unit/integration tested in the repo; this tool answers "does the
 running core+firmware behave that way on this box".
 
-Cells (docs/d/r1g-20261113.md §6):
+Cells (R1g matrix measurement record, §6):
   kws-idle     KWS with NOTHING playing  -> wake: window opens, no stop
   kws-media    KWS during MEDIA playback -> the media play stops
   unwoken-story story playing + a command WITHOUT the wake word -> nothing stops

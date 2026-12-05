@@ -190,6 +190,19 @@ pub(super) struct ModePut {
     /// other interaction setting.
     #[serde(default)]
     wake_arbitration: Option<String>,
+    /// C3: the media-period wake slice switch (default OFF everywhere — keeps
+    /// today's pause-plus-spoken-ack takeover; the owner enables it per
+    /// device, the R1 first).
+    #[serde(default)]
+    media_wake_slice: Option<bool>,
+    /// C3: whether a keyword window that closes with no ASR segment plays one
+    /// short 「没听清」 cue (default ON).
+    #[serde(default)]
+    wake_unheard_cue: Option<bool>,
+    /// C3: the phrase of that cue, pre-synthesized with every other local
+    /// phrase (never the cloud).
+    #[serde(default)]
+    wake_unheard_ack: Option<String>,
 }
 
 impl ModePut {
@@ -230,6 +243,9 @@ impl ModePut {
             || self.asr_wake_fallback.is_some()
             || self.proactive_asr_wake.is_some()
             || self.wake_arbitration.is_some()
+            || self.wake_unheard_ack.is_some()
+            || self.media_wake_slice.is_some()
+            || self.wake_unheard_cue.is_some()
     }
 }
 
@@ -353,6 +369,9 @@ fn apply_mode_put(
             })
         })
         .transpose()?;
+    patch.media_wake_slice = body.media_wake_slice;
+    patch.wake_unheard_cue = body.wake_unheard_cue;
+    patch.wake_unheard_ack = body.wake_unheard_ack;
     match state.voice.set_mode_with_follow_window(
         device,
         body.duplex_requested,
@@ -417,22 +436,52 @@ pub(super) struct VoiceEventsQuery {
     limit: Option<usize>,
     #[serde(default)]
     tail: bool,
+    /// Contract v0.33: the id of one keyword trigger recording (`TE…`, the
+    /// `trigger_evidence` field of a `keyword_*` note). With it the response
+    /// is that recording with its audio instead of the event list.
+    #[serde(default)]
+    trigger_evidence: Option<String>,
 }
 
 pub(super) async fn voice_events(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(q): axum::extract::Query<VoiceEventsQuery>,
 ) -> Json<Value> {
-    let limit = q.limit.unwrap_or(crate::voice_events::EXPORT_DEFAULT_LIMIT);
+    if let Some(id) = q.trigger_evidence.as_deref().filter(|s| !s.is_empty()) {
+        return match state.voice.trigger_evidence_get(id) {
+            Some(recording) => Json(recording),
+            None => Json(json!({
+                "error": "unknown or already evicted trigger evidence id",
+                "id": id,
+                "retained": state
+                    .voice
+                    .trigger_evidence_list()
+                    .iter()
+                    .map(|r| r["id"].clone())
+                    .collect::<Vec<_>>(),
+            })),
+        };
+    }
+    let limit = q
+        .limit
+        .unwrap_or_else(|| state.voice.default_export_limit());
     // The export parses up to the whole capped directory (32 MiB). That is
     // fine for the acceptance tool but must not park a tokio worker while
     // other requests wait.
     let voice = state.voice.clone();
-    let out = tokio::task::spawn_blocking(move || {
+    let mut out = tokio::task::spawn_blocking(move || {
         voice.export_events_with_tail(q.since, q.since_seq, q.since_epoch, limit, q.tail)
     })
     .await
     .unwrap_or_else(|e| json!({ "events": [], "error": format!("export failed: {e}") }));
+    // Contract v0.33: the recordings still held in memory, without audio —
+    // the level statistics and outcome of each, next to the journal they belong to.
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "trigger_evidence".into(),
+            json!(state.voice.trigger_evidence_list()),
+        );
+    }
     Json(out)
 }
 
@@ -774,15 +823,27 @@ pub(super) struct AudioEqBody {
 }
 
 pub(super) async fn config_audio_get(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = state.config.audio_eq().unwrap_or_default();
+    let profile_default = state.store.runtime_profile().default_audio_eq();
+    let cfg = state
+        .config
+        .audio_eq()
+        .unwrap_or_else(|_| profile_default.clone());
     // The device's applied tone is a device fact: it is in the firmware log
     // and the journal (`audio_eq_sent`), not guessed here.
     let devices: Vec<String> = state.hub.audio_out_devices();
+    // C2 slice 2: this endpoint is the HOUSEHOLD layer. `source` says whether
+    // the answered curve is a stored row or the profile default; the
+    // per-device overrides are listed so the console can show which units no
+    // longer follow it (their own endpoint is /api/v0/devices/{id}/audio).
+    let stored = state.config.stored_audio_eq().ok().flatten();
+    let overrides = state.config.device_audio_eqs().unwrap_or_default();
     Json(json!({
         "curve": cfg.curve,
         "bands": cfg.bands,
         "curves": crate::config::AUDIO_CURVES,
         "default": crate::config::AudioEqConfig::default(),
+        "profile_default_curve": profile_default.curve,
+        "source": if stored.is_some() { "node" } else { "profile_default" },
         // Display-only: the voicing's linear part (the device also runs the
         // bass guard and three compressors, so the chart is not the whole
         // response; the console labels it as such).
@@ -791,6 +852,7 @@ pub(super) async fn config_audio_get(State(state): State<Arc<AppState>>) -> Json
             .map(|&(freq, gain_db, q)| json!({ "freq": freq, "gain_db": gain_db, "q": q }))
             .collect::<Vec<_>>(),
         "devices": devices,
+        "device_overrides": overrides,
     }))
 }
 
@@ -798,7 +860,10 @@ pub(super) async fn config_audio_put(
     State(state): State<Arc<AppState>>,
     Json(body): Json<AudioEqBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let current = state.config.audio_eq().unwrap_or_default();
+    let current = state
+        .config
+        .audio_eq()
+        .unwrap_or_else(|_| state.store.runtime_profile().default_audio_eq());
     let cfg = crate::config::AudioEqConfig {
         curve: body.curve.unwrap_or(current.curve),
         bands: body.bands.unwrap_or(current.bands),
@@ -809,17 +874,29 @@ pub(super) async fn config_audio_put(
             Json(json!({ "error": e.to_string() })),
         )
     })?;
-    // Apply to legacy (pre-v2) audio-out devices and v2 devices that advertise
-    // `config_block_audio_eq` (or `audio_eq`); skip v2 gateways (e.g. Android)
-    // that advertise `config_apply_v2` without EQ support.
+    // The Core tone reaches only a device whose descriptor advertises an
+    // audio-EQ capability: `config_block_audio_eq` (the Linux gateways
+    // advertise it unconditionally in their Hello) or the legacy `audio_eq`
+    // name. A device with neither (R1/Android shapes its own sound in the
+    // app, ESP32 has no EQ at all) would silently ignore the frame, so
+    // treating "not v2" as "supports EQ" made an "applied" answer a lie.
+    // C2 slice 2: a device with its OWN override does not follow the
+    // household layer, so a household save must not stomp it.
+    let mut overridden = Vec::new();
     let devices: Vec<String> = state
         .hub
         .audio_out_devices()
         .into_iter()
         .filter(|d| {
-            !state.hub.device_supports(d, "config_apply_v2")
-                || state.hub.device_supports(d, "config_block_audio_eq")
+            state.hub.device_supports(d, "config_block_audio_eq")
                 || state.hub.device_supports(d, "audio_eq")
+        })
+        .filter(|d| match state.config.device_audio_eq(d) {
+            Ok(Some(_)) => {
+                overridden.push(d.clone());
+                false
+            }
+            _ => true,
         })
         .collect();
     let mut sent = Vec::new();
@@ -830,12 +907,28 @@ pub(super) async fn config_audio_put(
             Err(e) => errors.push(json!({ "device": device, "error": e })),
         }
     }
+    // The save itself always persists; the state reports who took it. With no
+    // EQ-capable device online there is nobody to deliver to, so the honest
+    // answer names that instead of a green "applied" with an empty list.
+    // When every EQ-capable unit follows its own override the save also
+    // changes nobody — named with its own reason, not a fabricated failure.
+    let (state_str, reason) = if !errors.is_empty() {
+        ("saved_not_applied", None)
+    } else if sent.is_empty() && !overridden.is_empty() {
+        ("saved_not_applied", Some("all_eq_devices_overridden"))
+    } else if sent.is_empty() {
+        ("saved_not_applied", Some("no_eq_capable_device"))
+    } else {
+        ("applied", None)
+    };
     Ok(Json(json!({
-        "state": if errors.is_empty() { "applied" } else { "saved_not_applied" },
+        "state": state_str,
+        "reason": reason,
         "curve": saved.curve,
         "bands": saved.bands,
         "sent": sent,
         "errors": errors,
+        "skipped_overrides": overridden,
     })))
 }
 

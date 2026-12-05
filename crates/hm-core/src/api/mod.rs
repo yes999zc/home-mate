@@ -17,11 +17,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 mod devices;
+pub(crate) mod ota;
 pub(crate) mod services;
 mod voice;
 
-pub use devices::DeviceMuteBody;
 use devices::*;
+pub use devices::{DeviceBluetoothBody, DeviceMuteBody};
 use services::*;
 pub use services::{
     apply_config_import, build_config_document, ConfigImportBody, ImportOutcome,
@@ -44,6 +45,9 @@ pub struct AppState {
     pub tasks: Arc<TaskRegistry>,
     pub traces: Arc<TraceRecorder>,
     pub hub: Arc<crate::gateway::DeviceHub>,
+    /// Contract v0.36: the console-driven OTA loop (channel, artifacts,
+    /// one-time tokens, per-device state machine).
+    pub ota: Arc<crate::ota::OtaService>,
     pub voice: Arc<crate::voice::VoicePipeline>,
     /// The user-configured music service (R1e).
     pub music: Arc<crate::tool::music::MusicRuntime>,
@@ -199,6 +203,8 @@ impl AppState {
         let traces = Arc::new(TraceRecorder::new(store.clone()));
         let hub = crate::gateway::DeviceHub::new();
         hub.attach_auth(auth.clone());
+        // Contract v0.36: OTA loop service (state machine, cache, tokens).
+        let ota = crate::ota::OtaService::new(hub.clone(), store.clone(), &data_dir);
 
         // Music (R1e): a real, user-configured service. Its events join the
         // voice event ring below, so the console and the acceptance tools see
@@ -485,6 +491,7 @@ impl AppState {
             master_brain,
             registry,
             hub,
+            ota,
             voice,
             music,
             weather,
@@ -804,6 +811,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v0/devices/{id}/wifi", post(device_wifi))
         .route("/api/v0/devices/{id}/mute", put(device_mute))
         .route(
+            "/api/v0/devices/{id}/bluetooth",
+            put(device_bluetooth).post(device_bluetooth),
+        )
+        .route(
             "/api/v0/devices/{id}/display-image",
             post(device_display_image)
                 .delete(device_dismiss_image)
@@ -814,6 +825,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v0/devices/{id}/profile",
             get(device_profile_get).put(device_profile_put),
+        )
+        .route(
+            "/api/v0/devices/{id}/audio",
+            get(device_audio_get).put(device_audio_put),
         )
         .route("/api/v0/mode", get(mode_get).put(mode_put_global))
         .route("/api/v0/session/close", post(session_close))
@@ -872,6 +887,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v0/release/log", get(release_log))
         .route("/api/v0/release/snapshot", post(release_snapshot))
         .merge(crate::config_delivery::api::routes())
+        .merge(crate::api::ota::routes())
         .merge(crate::execution::api::routes())
         .merge(crate::confirmation::api::routes())
         .fallback(console_fallback)
@@ -1143,6 +1159,14 @@ fn is_unpaired_lan_blocked_route(method: &axum::http::Method, path: &str) -> boo
             | ("PUT", ["api", "v0", "auth", "lan-exempt"])
             | ("POST", ["api", "v0", "fleet", "push"])
             | ("POST", ["api", "v0", "reflex", "deploy"])
+            // Contract v0.36: pushing device code to a capable gateway is the
+            // same class as firmware/fleet-push — an unpaired LAN peer must
+            // pair a household token before touching the OTA loop. Read-class
+            // `GET /ota/channel` and `GET .../ota/status` stay available.
+            | ("PUT", ["api", "v0", "ota", "channel"])
+            | ("POST", ["api", "v0", "ota", "channel", "check" | "fetch"])
+            | ("POST", ["api", "v0", "ota", "artifacts"])
+            | ("POST", ["api", "v0", "devices", _, "ota", "apply"])
     )
 }
 

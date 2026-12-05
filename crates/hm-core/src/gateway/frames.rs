@@ -3,6 +3,39 @@ use serde::{Deserialize, Serialize};
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CONFIG_FRAME_BYTES: usize = 64 * 1024;
 
+/// Contract v0.33: a device-descriptor capability. A gateway that declares it
+/// (1) accepts the `intents` map in its KWS deploy and (2) tags every
+/// `keyword` frame with the resulting `class`. The Linux gateway validates KWS
+/// values with `deny_unknown_fields`, so the map is sent ONLY on this
+/// declaration: every other gateway keeps the byte-identical block it already
+/// has, and its block hash (hence its loaded vocabulary) does not move.
+pub const KWS_INTENTS_CAPABILITY: &str = "kws_intents";
+
+/// Contract v0.36: a gateway-descriptor capability. A gateway that declares it
+/// accepts the `ota_upgrade` command frame and answers with `ota_progress`
+/// facts, installing the APK it downloads from the URL the core hands it.
+/// Core never sends `ota_upgrade` to a device without this declaration — an
+/// older gateway would skip the unknown runtime frame silently (the logged-
+/// and-skipped runtime rule), which must never read as success.
+pub const OTA_SELF_INSTALL_CAPABILITY: &str = "ota_self_install";
+
+/// Contract v0.33: the KWS input gain the LOADED spotter says it applies, read
+/// off the ready line a gateway forwards in `kws_report.detail`
+/// (`ready in 1200ms (threshold=0.20 score=2.50 kws_gain=2.50)`); `None` when
+/// it does not say. Gateway PR #96 appends `kws_gain=` to exactly this text
+/// (older text, e.g. Android's `ready (thr=… score=… · hm-kws sidecar)`, has
+/// no gain), so the text is what there is to parse. A gain that is not a
+/// positive finite number is "not reported", never shown as applied.
+pub fn applied_kws_gain(detail: &str) -> Option<f32> {
+    let tail = detail.split("kws_gain").nth(1)?;
+    let tail = tail.trim_start_matches(|c| c == ' ' || c == '=' || c == ':');
+    let end = tail
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .unwrap_or(tail.len());
+    let gain: f32 = tail[..end].parse().ok()?;
+    (gain.is_finite() && gain > 0.0).then_some(gain)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigBlock {
@@ -261,6 +294,25 @@ pub enum GatewayFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
     },
+    /// Capability-gated Bluetooth sink state fact (`bluetooth_sink`).
+    /// Echoes `BluetoothSet.task_id` when answering a remote toggle command;
+    /// carries `None` for boot reports, hardware buttons, or connection events.
+    BluetoothState {
+        device: String,
+        ts: u64,
+        seq: u64,
+        enabled: bool,
+        #[serde(default)]
+        connected: bool,
+        #[serde(default)]
+        peer_name: String,
+        #[serde(default)]
+        discoverable: bool,
+        #[serde(default)]
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+    },
     PlayReceipt {
         task_id: String,
         stage: String,
@@ -436,6 +488,17 @@ pub enum GatewayFrame {
         max_gap_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         l2_passed: Option<bool>,
+        /// Contract v0.33: the class the reporting gateway assigned to this
+        /// hit — `wake` | `shortcut` | `retreat` | `exit` — taken from the
+        /// `intents` map its KWS deploy carried, so a gateway no longer has to
+        /// guess what a word means (R1 2.5.1 paused external playback on every
+        /// non-retreat hit). A declaration, not a decision: the core still
+        /// resolves the intent from its own table and records any disagreement.
+        /// Absent on an older gateway; the core then infers the class from the
+        /// map it deployed. A raw string on purpose: an unknown value must
+        /// never make the frame fail to decode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<String>,
     },
     /// v0.2.5 (D/T5): the device heard genuine near-end speech while its
     /// voice channel was playing (onset + echo cross-correlation guard),
@@ -714,6 +777,27 @@ pub enum GatewayFrame {
         #[serde(default)]
         ts: u64,
     },
+    /// Contract v0.36: progress fact from a gateway that declares
+    /// `ota_self_install`, while it downloads/verifies/installs the APK the
+    /// core handed it in `ota_upgrade`. The wire frame names no device: a
+    /// gateway connection in this product owns exactly one unit, so the core
+    /// attributes the fact through the owning connection (multi-device
+    /// connections with several in-flight OTAs record the fact as
+    /// unattributable instead of guessing). The gateway NEVER sends `done` —
+    /// the core derives "已上线" from the gateway package version_code
+    /// readback on the post-install reconnect (`Hello.gateway_version_code`,
+    /// additive optional field). `percent` is 0..=100 or null; `error` is a
+    /// short reason or null; `version_code` is the gateway's own readback or
+    /// null. A "failed" stage carries the reason in `error`.
+    OtaProgress {
+        stage: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        percent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version_code: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -858,6 +942,14 @@ pub enum CoreFrame {
         /// the receipt echoes it so "installed" can name both.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         intents_hash: String,
+        /// Contract v0.33: the deployed word→intent map itself —
+        /// `[word, intent]` pairs, enabled words only, in table order (the
+        /// exact lines `intents_hash` covers). It is what lets a gateway
+        /// classify a hit as `Keyword.class` instead of guessing. Sent only to
+        /// a device whose descriptor declares `kws_intents`; every other
+        /// gateway receives the frame it always did.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        intents: Vec<(String, String)>,
         /// Contract v2 #4 (2026-11-16): the spotter's sensitivity. The
         /// gateway passes them to the sidecar as `KWS_THRESHOLD`/`KWS_SCORE`
         /// and reports back the values the MODEL actually loaded.
@@ -891,6 +983,15 @@ pub enum CoreFrame {
         task_id: String,
         device: String,
         muted: bool,
+    },
+    /// Capability-gated Bluetooth sink toggle (`bluetooth_sink`).
+    /// Sent ONLY to online devices advertising `"bluetooth_sink"`; routed on
+    /// `OutboundTier::Control`. `task_id` correlates the answering
+    /// `BluetoothState` fact from the device.
+    BluetoothSet {
+        task_id: String,
+        device: String,
+        enabled: bool,
     },
     /// (#35): configure LED ring night dimming schedule & physical orientation.
     LedConfig {
@@ -963,6 +1064,21 @@ pub enum CoreFrame {
         device: String,
         task_id: String,
     },
+    /// Contract v0.36: hand a capable gateway (`ota_self_install`) the APK it
+    /// should silently self-install. `url` is a one-time, device-bound, TTL-
+    /// limited download served by the core's HTTP server, built on the host
+    /// the gateway actually used to reach the core (loopback stays loopback);
+    /// `sha256` is the 64-char lowercase digest of the cached artifact; the
+    /// gateway answers with `ota_progress` facts — never a `done` (the core
+    /// derives completion from the version_code readback on reconnect).
+    /// Routing is by the device's owning connection (`send_to_device`), so
+    /// the wire frame carries no device field, per the fixed contract.
+    /// Sent ONLY to devices whose descriptor declares `ota_self_install`.
+    OtaUpgrade {
+        url: String,
+        sha256: String,
+        version_code: u32,
+    },
 }
 
 /// One peaking band of the output tone (mirrors the gateway's `EqBand`).
@@ -989,6 +1105,10 @@ pub enum DeviceEvent {
         generation: u64,
         aec_tail_ms: Option<u32>,
         profile_version: Option<String>,
+        /// Contract v0.36: `Hello.gateway_version_code` captured at handshake
+        /// time so `OtaService` can derive completion without a TOCTOU lookup
+        /// against `hub.state`.
+        gateway_version_code: Option<u32>,
     },
     DeviceLeft {
         device: String,
@@ -1020,6 +1140,17 @@ pub enum DeviceEvent {
         muted: bool,
         source: String,
         /// v1 mechanism: `MuteSet.task_id` echo (None = a device fact).
+        task_id: Option<String>,
+    },
+    BluetoothState {
+        device: String,
+        ts: u64,
+        seq: u64,
+        enabled: bool,
+        connected: bool,
+        peer_name: String,
+        discoverable: bool,
+        source: String,
         task_id: Option<String>,
     },
     /// M6a: `played_ms` is what the device WROTE; `consumed_ms` (with the
@@ -1099,6 +1230,8 @@ pub enum DeviceEvent {
         wake_dur_ms: Option<u64>,
         max_gap_ms: Option<u64>,
         l2_passed: Option<bool>,
+        /// Contract v0.33: the gateway's declared class (see the frame).
+        class: Option<String>,
     },
     /// v0.2.5 (D/T5): genuine near-end speech detected during voice
     /// playback, with the onset pre-roll PCM (decoded S16LE @16k mono).
@@ -1242,5 +1375,15 @@ pub enum DeviceEvent {
         active_values: Option<serde_json::Value>,
         evidence: Option<serde_json::Value>,
         ts: u64,
+    },
+    /// Contract v0.36: gateway OTA progress attributed to its owning
+    /// connection's device (see `GatewayFrame::OtaProgress`). Consumed by the
+    /// core-side per-device OTA state machine (`crate::ota::OtaService`).
+    OtaProgress {
+        device: String,
+        stage: String,
+        percent: Option<u8>,
+        error: Option<String>,
+        version_code: Option<u32>,
     },
 }

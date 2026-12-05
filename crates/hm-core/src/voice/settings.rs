@@ -44,6 +44,17 @@ pub(super) const BARGE_HEAD_MAX_SAMPLES: usize = 16_000;
 pub(super) const BARGE_HEAD_TTL_MS: u64 = 6_000;
 /// How long a paused program waits for 继续 before it is forgotten.
 pub(super) const PROGRAM_TTL_MS: u64 = 10 * 60 * 1000;
+/// C3: how long the bounded interaction slice a media-period wake opened
+/// lives. Matches the Android gateway's `WAKE_UPLINK_GRACE_MS` uplink window:
+/// a side question during ducked media fits comfortably, and the slice never
+/// outlives the duck. The media itself never paused, so expiry just closes
+/// the session — nothing to resume.
+pub(super) const MEDIA_WAKE_SLICE_MS: u64 = 12_000;
+/// C3 (audit E-4.4): how long a bare answer is expected after the assistant's
+/// own answer ended with a question. Well above the follow window, so the
+/// session close is always the real bound; the TTL only stops a stale flag
+/// from leaking into a later, unrelated window.
+pub(super) const ANSWER_EXPECTED_TTL_MS: u64 = 60_000;
 
 /// How long a proactive line (a reminder) waits after the person's last
 /// finished sentence.
@@ -189,6 +200,22 @@ pub struct DeviceVoiceOverrides {
     pub proactive_asr_wake: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_arbitration: Option<WakeArbitration>,
+    /// C3 (owner plan 2026-12-04): the media-period wake slice on THIS device.
+    /// ON = a wake keyword during playback takes a bounded interaction slice
+    /// with the media DUCKING instead of hard-pausing, confirmed by a
+    /// non-voice ack (the assistant_state light cue) — never the spoken TTS
+    /// ack. OFF (the default everywhere) keeps today's behaviour exactly:
+    /// pause the media, speak 「来了」. The owner enables it per device (the
+    /// R1 first) after listening to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_wake_slice: Option<bool>,
+    /// C3: whether THIS device plays the short 「没听清」 cue when a keyword
+    /// opened a window and no ASR segment formed before it closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_unheard_cue: Option<bool>,
+    /// C3: THIS device's phrase for that cue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_unheard_ack: Option<String>,
 }
 
 impl DeviceVoiceOverrides {
@@ -273,6 +300,20 @@ pub struct VoiceSettings {
     pub proactive_asr_wake: bool,
     #[serde(default)]
     pub wake_arbitration: WakeArbitration,
+    /// C3: the media-period wake slice, global default OFF (the whole
+    /// behaviour keeps today's devices unchanged; see
+    /// [`DeviceVoiceOverrides::media_wake_slice`]).
+    #[serde(default)]
+    pub media_wake_slice: bool,
+    /// C3: whether a keyword window that closed with no ASR segment plays one
+    /// short cue (default ON, once per wake — a silent closed window is what
+    /// the R1 incident report called "total silence", 2026-12-04).
+    #[serde(default = "default_true")]
+    pub wake_unheard_cue: bool,
+    /// C3: the short phrase of that cue (pre-synthesized with every other
+    /// local cue; never the cloud).
+    #[serde(default = "default_wake_unheard_ack")]
+    pub wake_unheard_ack: String,
     /// Per-device acoustic & room policy overrides (`MG-P1-01`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub device_overrides: BTreeMap<String, DeviceVoiceOverrides>,
@@ -571,6 +612,15 @@ impl VoiceSettings {
             }
             if let Some(v) = ov.wake_arbitration {
                 eff.wake_arbitration = v;
+            }
+            if let Some(v) = ov.media_wake_slice {
+                eff.media_wake_slice = v;
+            }
+            if let Some(v) = ov.wake_unheard_cue {
+                eff.wake_unheard_cue = v;
+            }
+            if let Some(ack) = &ov.wake_unheard_ack {
+                eff.wake_unheard_ack = ack.clone();
             }
         }
         eff
@@ -1013,6 +1063,12 @@ fn default_true() -> bool {
     true
 }
 
+/// C3: the short cue a device plays when a wake window closed unheard. One
+/// pre-synthesized local phrase; never the cloud.
+pub fn default_wake_unheard_ack() -> String {
+    "没听清".into()
+}
+
 impl Default for VoiceSettings {
     fn default() -> Self {
         Self {
@@ -1049,6 +1105,9 @@ impl Default for VoiceSettings {
             asr_wake_fallback: true,
             proactive_asr_wake: true,
             wake_arbitration: WakeArbitration::Off,
+            media_wake_slice: false,
+            wake_unheard_cue: true,
+            wake_unheard_ack: default_wake_unheard_ack(),
             device_overrides: BTreeMap::new(),
         }
     }
@@ -1085,6 +1144,14 @@ pub struct FollowWindowPatch {
     pub idle_asr_enabled: Option<bool>,
     #[serde(skip)]
     pub wake_arbitration: Option<WakeArbitration>,
+    /// C3: the media-period wake slice switch (per device ON, global default
+    /// OFF) and the wake-unheard feedback settings.
+    #[serde(skip)]
+    pub media_wake_slice: Option<bool>,
+    #[serde(skip)]
+    pub wake_unheard_cue: Option<bool>,
+    #[serde(skip)]
+    pub wake_unheard_ack: Option<String>,
 }
 
 pub(crate) fn deserialize_override_patch<'de, D: serde::Deserializer<'de>>(

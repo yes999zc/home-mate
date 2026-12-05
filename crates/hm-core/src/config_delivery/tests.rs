@@ -35,6 +35,41 @@ fn commit(plan: &Value) -> Commit {
         application_id: uuid().unwrap(),
     }
 }
+/// C2 slice 2: a fleet/config-apply commit records a `config_history` row
+/// (scope `fleet`) like every other config change.
+#[test]
+fn a_config_apply_commit_records_a_config_history_row() {
+    let (store, service) = fixture();
+    let p = plan(&service);
+    let request = commit(&p);
+    let result = service.commit_at("actor-a", &request, 1001, None).unwrap();
+    assert_eq!(result["state"], "saved_pending");
+    let rows: Vec<(String, String)> = store
+        .with(|c| {
+            let mut stmt =
+                c.prepare("SELECT scope, summary FROM config_history WHERE scope='fleet'")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1, "exactly one fleet history row: {rows:?}");
+    assert!(rows[0].1.contains("config package applied"), "{rows:?}");
+    // The snapshot payload is the commit receipt (restorable state).
+    let payload: String = store
+        .with(|c| {
+            c.query_row(
+                "SELECT payload FROM config_history WHERE scope='fleet'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(crate::store::StoreError::Sql)
+        })
+        .unwrap();
+    assert!(payload.contains("application_id"), "{payload}");
+}
+
 #[test]
 fn reviewed_transaction_replays_and_principal_is_bound() {
     let (_, service) = fixture();

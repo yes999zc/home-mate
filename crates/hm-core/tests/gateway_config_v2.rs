@@ -143,6 +143,90 @@ async fn connect_mock_gateway(
     (lines, wr)
 }
 
+/// C2 slice 2: the connect-time default AudioEq apply now arrives BEFORE the
+/// block a test exercises. Answer it so Core is not left waiting, but do not
+/// feed it into the test's own apply bookkeeping (captures, step counters,
+/// notifications).
+#[allow(clippy::too_many_arguments)]
+async fn answer_boot_audio_eq(
+    wr: &mut tokio::net::tcp::OwnedWriteHalf,
+    device: String,
+    core_node_id: String,
+    data_epoch: u64,
+    application_id: String,
+    operation_id: String,
+    desired_revision: u64,
+    block_generation: u64,
+    block: ConfigBlock,
+    schema_version: u32,
+    block_hash: String,
+    values: serde_json::Value,
+    boot: &str,
+) {
+    send_gw(
+        wr,
+        &GatewayFrame::ConfigReceipt {
+            device,
+            core_node_id,
+            gateway_boot_id: Some(boot.into()),
+            operation_id,
+            application_id,
+            data_epoch,
+            desired_revision,
+            block_generation,
+            block,
+            schema_version,
+            block_hash,
+            state_revision: Some(1),
+            state: ConfigReceiptStatus::Active,
+            reason: None,
+            persisted_hash: Some("boot-eq".into()),
+            active_hash: Some("boot-eq".into()),
+            active_values: Some(values),
+            evidence: None,
+            retryable: false,
+            ts: 102,
+        },
+    )
+    .await;
+}
+
+/// C2 slice 2: validate-answer for a boot-time AudioEq apply we do not
+/// assert on (see `answer_boot_audio_eq`).
+#[allow(clippy::too_many_arguments)]
+async fn answer_boot_audio_eq_validate(
+    wr: &mut tokio::net::tcp::OwnedWriteHalf,
+    request_id: String,
+    device: String,
+    block: ConfigBlock,
+    schema_version: u32,
+    block_hash: String,
+    boot: &str,
+) {
+    send_gw(
+        wr,
+        &GatewayFrame::ConfigValidated {
+            request_id,
+            device,
+            block,
+            schema_version,
+            block_hash,
+            ok: true,
+            supported: true,
+            blockers: Vec::new(),
+            state: ConfigReceiptStatus::Validated,
+            reason: None,
+            retryable: false,
+            gateway_boot_id: Some(boot.into()),
+            state_revision: Some(1),
+            capability_fingerprint: None,
+            evidence: None,
+            ts: 101,
+        },
+    )
+    .await;
+}
+
 async fn send_gw(wr: &mut tokio::net::tcp::OwnedWriteHalf, frame: &GatewayFrame) {
     wr.write_all(serde_json::to_string(frame).unwrap().as_bytes())
         .await
@@ -355,7 +439,28 @@ async fn coordinator_dispatches_audio_eq_persisted_to_active_and_surfaces_readba
                 } => {
                     assert_eq!(device, "dot2-d");
                     assert_eq!(block, ConfigBlock::AudioEq);
-                    assert_eq!(values["curve"], json!("official"));
+                    // C2 slice 2: the boot default apply (echomuse, nothing
+                    // stored yet) arrives first; only the PLAN's dispatch
+                    // carries the saved curve.
+                    if values["curve"] != json!("official") {
+                        answer_boot_audio_eq(
+                            &mut wr,
+                            device,
+                            core_node_id,
+                            data_epoch,
+                            application_id,
+                            operation_id,
+                            desired_revision,
+                            block_generation,
+                            block,
+                            schema_version,
+                            block_hash,
+                            values,
+                            "boot-1",
+                        )
+                        .await;
+                        continue;
+                    }
                     saw_apply = true;
                     send_gw(
                         &mut wr,
@@ -511,7 +616,21 @@ async fn coordinator_dispatches_audio_eq_off_preserving_bands_and_surfaces_readb
                     ..
                 } => {
                     assert_eq!(block, ConfigBlock::AudioEq);
-                    assert_eq!(values["curve"], json!("off"));
+                    // C2 slice 2: the boot default apply validates first; only
+                    // the plan's `off` dispatch is asserted here.
+                    if values["curve"] != json!("off") {
+                        answer_boot_audio_eq_validate(
+                            &mut wr,
+                            request_id,
+                            device,
+                            block,
+                            schema_version,
+                            block_hash,
+                            "boot-off",
+                        )
+                        .await;
+                        continue;
+                    }
                     assert_eq!(
                         values["bands"].as_array().unwrap().len(),
                         expected_band_count
@@ -556,7 +675,25 @@ async fn coordinator_dispatches_audio_eq_off_preserving_bands_and_surfaces_readb
                 } => {
                     assert_eq!(device, "dot2-d");
                     assert_eq!(block, ConfigBlock::AudioEq);
-                    assert_eq!(values["curve"], json!("off"));
+                    if values["curve"] != json!("off") {
+                        answer_boot_audio_eq(
+                            &mut wr,
+                            device,
+                            core_node_id,
+                            data_epoch,
+                            application_id,
+                            operation_id,
+                            desired_revision,
+                            block_generation,
+                            block,
+                            schema_version,
+                            block_hash,
+                            values,
+                            "boot-off",
+                        )
+                        .await;
+                        continue;
+                    }
                     assert_eq!(
                         values["bands"].as_array().unwrap().len(),
                         expected_band_count
@@ -712,6 +849,21 @@ async fn coordinator_retries_on_retryable_boot_id_mismatch_and_rolls_back_on_par
                     block_hash,
                     ..
                 } => {
+                    if block == ConfigBlock::AudioEq {
+                        // C2 slice 2: the boot default tone validate — not
+                        // part of this test's retry accounting.
+                        answer_boot_audio_eq_validate(
+                            &mut wr,
+                            request_id,
+                            device,
+                            block,
+                            schema_version,
+                            block_hash,
+                            "boot-eq",
+                        )
+                        .await;
+                        continue;
+                    }
                     let n = validate_calls_c.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
                         // First validate returns retryable boot/revision mismatch
@@ -773,9 +925,31 @@ async fn coordinator_retries_on_retryable_boot_id_mismatch_and_rolls_back_on_par
                     block,
                     schema_version,
                     block_hash,
+                    values,
                     ..
                 } => {
                     assert_eq!(device, "dot2-d");
+                    if block == ConfigBlock::AudioEq {
+                        // C2 slice 2: the boot default tone apply — outside
+                        // this test's acoustics flow.
+                        answer_boot_audio_eq(
+                            &mut wr,
+                            device,
+                            core_node_id,
+                            data_epoch,
+                            application_id,
+                            operation_id,
+                            desired_revision,
+                            block_generation,
+                            block,
+                            schema_version,
+                            block_hash,
+                            values,
+                            "boot-eq",
+                        )
+                        .await;
+                        continue;
+                    }
                     assert_eq!(block, ConfigBlock::Acoustics);
                     send_gw(
                         &mut wr,
@@ -895,6 +1069,21 @@ async fn coordinator_marks_unsupported_duplex_full_as_failed_and_preserves_local
                     block_hash,
                     ..
                 } => {
+                    if block == ConfigBlock::AudioEq {
+                        // C2 slice 2: the boot default tone validate must not
+                        // end this gateway loop before the duplex attempt.
+                        answer_boot_audio_eq_validate(
+                            &mut wr,
+                            request_id,
+                            device,
+                            block,
+                            schema_version,
+                            block_hash,
+                            "boot-1",
+                        )
+                        .await;
+                        continue;
+                    }
                     send_gw(
                         &mut wr,
                         &GatewayFrame::ConfigValidated {
@@ -1122,6 +1311,28 @@ async fn coordinator_dispatches_node_wake_phrases_as_full_compiled_kws_and_led_w
                             assert_eq!(values["night_end_minute"], json!(420));
                             assert_eq!(values["night_brightness_pct"], json!(10));
                         }
+                        ConfigBlock::AudioEq => {
+                            // C2 slice 2: the connect-time default tone apply
+                            // precedes the plan's blocks; answer it without
+                            // feeding the assertions below.
+                            answer_boot_audio_eq(
+                                &mut wr,
+                                device,
+                                core_node_id,
+                                data_epoch,
+                                application_id,
+                                operation_id,
+                                desired_revision,
+                                block_generation,
+                                block,
+                                schema_version,
+                                block_hash,
+                                values,
+                                "boot-1",
+                            )
+                            .await;
+                            continue;
+                        }
                         other => panic!("unexpected block {other:?}"),
                     }
                     applied_blocks.push(block);
@@ -1231,6 +1442,7 @@ async fn coordinator_dispatches_node_wake_phrases_as_full_compiled_kws_and_led_w
             keyword: "你好小智".into(),
             fed_ms: None,
             self_heard: false,
+            class: None,
             rms_dbfs: None,
             lag_ms: None,
             bundle_id: None,
@@ -1292,6 +1504,155 @@ async fn coordinator_dispatches_node_wake_phrases_as_full_compiled_kws_and_led_w
             .iter()
             .any(|e| e["kind"] == "session_retreat" && e["text"] == "你好小智，退下吧"),
         "ASR exit_text path must recognize node.wake.phrases '你好小智'"
+    );
+}
+
+#[tokio::test]
+/// C2 slice 2: a FRESH v2 EQ-capable gateway receives the default tone on
+/// connect without anything being stored first (the owner rule: a fresh
+/// install must not keep playing the gateway's boot default while the
+/// console shows another value). The dispatch carries the class/profile
+/// default resolution — on this `default`-profile app that is `echomuse`.
+async fn a_fresh_v2_gateway_receives_the_default_tone_on_connect() {
+    let (_dir, state) = make_app();
+    assert!(
+        state
+            .store
+            .config_get(hm_core::config::AUDIO_EQ_KEY)
+            .unwrap()
+            .is_none(),
+        "precondition: nothing stored in the household layer"
+    );
+    let app = hm_core::api::router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (mut lines, mut wr) = connect_mock_gateway(&state).await;
+    let applies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let applies_tx = applies.clone();
+    let applied = Arc::new(tokio::sync::Notify::new());
+    let applied_tx = applied.clone();
+    let gw_task = tokio::spawn(async move {
+        while let Ok(Some(line)) = lines.next_line().await {
+            match serde_json::from_str::<CoreFrame>(&line).unwrap() {
+                CoreFrame::ConfigStateGet {
+                    request_id, device, ..
+                } => {
+                    send_gw(
+                        &mut wr,
+                        &GatewayFrame::ConfigState {
+                            request_id: Some(request_id),
+                            device,
+                            gateway_boot_id: Some("boot-eq".into()),
+                            state_revision: Some(1),
+                            capability_fingerprint: Some("fp-eq".into()),
+                            blocks: vec![],
+                            ts: 100,
+                        },
+                    )
+                    .await;
+                }
+                CoreFrame::ConfigValidate {
+                    request_id,
+                    device,
+                    block,
+                    schema_version,
+                    block_hash,
+                    ..
+                } => {
+                    send_gw(
+                        &mut wr,
+                        &GatewayFrame::ConfigValidated {
+                            request_id,
+                            device,
+                            block,
+                            schema_version,
+                            block_hash,
+                            ok: true,
+                            supported: true,
+                            blockers: vec![],
+                            state: ConfigReceiptStatus::Validated,
+                            reason: None,
+                            retryable: false,
+                            gateway_boot_id: Some("boot-eq".into()),
+                            state_revision: Some(1),
+                            capability_fingerprint: Some("fp-eq".into()),
+                            evidence: None,
+                            ts: 101,
+                        },
+                    )
+                    .await;
+                }
+                CoreFrame::ConfigApply {
+                    device,
+                    core_node_id,
+                    data_epoch,
+                    application_id,
+                    operation_id,
+                    desired_revision,
+                    block_generation,
+                    block,
+                    schema_version,
+                    block_hash,
+                    values,
+                    ..
+                } => {
+                    applies_tx.lock().unwrap().push(json!({
+                        "block": block, "values": values,
+                    }));
+                    send_gw(
+                        &mut wr,
+                        &GatewayFrame::ConfigReceipt {
+                            device,
+                            core_node_id,
+                            gateway_boot_id: Some("boot-eq".into()),
+                            operation_id,
+                            application_id,
+                            data_epoch,
+                            desired_revision,
+                            block_generation,
+                            block,
+                            schema_version,
+                            block_hash,
+                            state_revision: Some(2),
+                            state: ConfigReceiptStatus::Active,
+                            reason: None,
+                            persisted_hash: Some("ph".into()),
+                            active_hash: Some("ah".into()),
+                            active_values: Some(values),
+                            evidence: None,
+                            retryable: false,
+                            ts: 102,
+                        },
+                    )
+                    .await;
+                    applied_tx.notify_one();
+                }
+                _ => {}
+            }
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), applied.notified())
+        .await
+        .expect("the default tone must be dispatched on connect");
+    gw_task.abort();
+    let applies = applies.lock().unwrap();
+    assert_eq!(applies.len(), 1, "exactly one block dispatch: {applies:?}");
+    let dispatch = &applies[0];
+    assert_eq!(
+        dispatch["block"], "audio_eq",
+        "the dispatch must be the AudioEq block: {dispatch}"
+    );
+    assert_eq!(
+        dispatch["values"]["curve"], "echomuse",
+        "the default profile's EchoMuse default is what ships"
+    );
+    assert_eq!(
+        dispatch["values"]["bands"].as_array().unwrap().len(),
+        3,
+        "the default taste EQ rides on the voicing"
     );
 }
 
@@ -1389,6 +1750,21 @@ async fn device_profile_put_dispatches_acoustics_v2_and_reports_honest_states() 
                     block_hash,
                     ..
                 } => {
+                    if block == ConfigBlock::AudioEq {
+                        // C2 slice 2: the boot default tone validate — outside
+                        // this test's acoustics step machine.
+                        answer_boot_audio_eq_validate(
+                            &mut wr,
+                            request_id,
+                            device,
+                            block,
+                            schema_version,
+                            block_hash,
+                            "boot-ac",
+                        )
+                        .await;
+                        continue;
+                    }
                     let reject = validate_step == 2;
                     send_gw(
                         &mut wr,
@@ -1436,6 +1812,28 @@ async fn device_profile_put_dispatches_acoustics_v2_and_reports_honest_states() 
                     values,
                     ..
                 } => {
+                    if block == ConfigBlock::AudioEq {
+                        // C2 slice 2: the connect-time default tone apply;
+                        // this test's step machine only models the acoustics
+                        // block.
+                        answer_boot_audio_eq(
+                            &mut wr,
+                            device,
+                            core_node_id,
+                            data_epoch,
+                            application_id,
+                            operation_id,
+                            desired_revision,
+                            block_generation,
+                            block,
+                            schema_version,
+                            block_hash,
+                            values,
+                            "boot-ac",
+                        )
+                        .await;
+                        continue;
+                    }
                     cap_clone
                         .lock()
                         .unwrap()
@@ -1639,6 +2037,19 @@ async fn deploy_reflex_auto_dispatches_kws_over_config_apply_v2() {
                     block_hash,
                     ..
                 } => {
+                    if block == ConfigBlock::AudioEq {
+                        answer_boot_audio_eq_validate(
+                            &mut wr,
+                            request_id,
+                            device,
+                            block,
+                            schema_version,
+                            block_hash,
+                            "boot-kws-1",
+                        )
+                        .await;
+                        continue;
+                    }
                     send_gw(
                         &mut wr,
                         &GatewayFrame::ConfigValidated {
@@ -1676,6 +2087,25 @@ async fn deploy_reflex_auto_dispatches_kws_over_config_apply_v2() {
                     values,
                     ..
                 } => {
+                    if block == ConfigBlock::AudioEq {
+                        answer_boot_audio_eq(
+                            &mut wr,
+                            device,
+                            core_node_id,
+                            data_epoch,
+                            application_id,
+                            operation_id,
+                            desired_revision,
+                            block_generation,
+                            block,
+                            schema_version,
+                            block_hash,
+                            values,
+                            "boot-kws-1",
+                        )
+                        .await;
+                        continue;
+                    }
                     *captured_ref.lock().unwrap() = Some(block);
                     rev += 1;
                     send_gw(
@@ -1760,6 +2190,19 @@ async fn deploy_reflex_auto_recovers_after_invalid_kws_rejection_and_fences_stal
                     block_hash,
                     ..
                 } => {
+                    if block == ConfigBlock::AudioEq {
+                        answer_boot_audio_eq_validate(
+                            &mut wr,
+                            request_id,
+                            device,
+                            block,
+                            schema_version,
+                            block_hash,
+                            "boot-kws-rec",
+                        )
+                        .await;
+                        continue;
+                    }
                     attempt += 1;
                     let reject = attempt == 1;
                     send_gw(
@@ -1807,6 +2250,25 @@ async fn deploy_reflex_auto_recovers_after_invalid_kws_rejection_and_fences_stal
                     values,
                     ..
                 } => {
+                    if block == ConfigBlock::AudioEq {
+                        answer_boot_audio_eq(
+                            &mut wr,
+                            device,
+                            core_node_id,
+                            data_epoch,
+                            application_id,
+                            operation_id,
+                            desired_revision,
+                            block_generation,
+                            block,
+                            schema_version,
+                            block_hash,
+                            values,
+                            "boot-kws-rec",
+                        )
+                        .await;
+                        continue;
+                    }
                     // The gateway's KWS bundle counter is independent of Core's
                     // config transaction counter and lives in `active_values`.
                     let bundle_generation = block_generation + 100;
@@ -1882,6 +2344,7 @@ async fn deploy_reflex_auto_recovers_after_invalid_kws_rejection_and_fences_stal
             keyword: "你好高达".into(),
             fed_ms: None,
             self_heard: false,
+            class: None,
             rms_dbfs: Some(-20.0),
             lag_ms: None,
             bundle_id: Some("old-bundle".into()),
@@ -1903,6 +2366,7 @@ async fn deploy_reflex_auto_recovers_after_invalid_kws_rejection_and_fences_stal
             keyword: "你好高达".into(),
             fed_ms: None,
             self_heard: false,
+            class: None,
             rms_dbfs: Some(-20.0),
             lag_ms: None,
             bundle_id: Some("current-bundle".into()),

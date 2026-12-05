@@ -450,6 +450,14 @@ pub(in crate::api) async fn config_openapi_put(
             cfg.operations.clear();
         }
     }
+    // C2 ordering fix (validate-before-fetch): the SSRF/structural validation
+    // is NOT relaxed — it is the same `normalized()` the final save runs. It
+    // now completes BEFORE any document fetch, so a private/loopback or
+    // malformed `spec_url`/`base_url` is refused without Core making a single
+    // request to it.
+    let mut cfg = cfg
+        .normalized(state.store.allows_loopback_public())
+        .map_err(|e| bad(e.to_string()))?;
     let needs_resolve = !clearing
         && !disabling
         && (body.operations.is_some() || (body.spec_url.is_some() && !cfg.operations.is_empty()));

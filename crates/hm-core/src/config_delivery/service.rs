@@ -663,7 +663,7 @@ impl ConfigDelivery {
             self.voice.as_deref(),
             self.open_sockets.as_ref(),
         )?;
-        self.db(|c| {
+        let result = self.db(|c| {
             let tx = begin(c)?;
             let s = snapshot(&tx, &self.store)?;
             if let Some((hash, epoch, result)) = tx.query_row("SELECT plan_hash,data_epoch,result_json FROM config_applications WHERE principal=?1 AND application_id=?2",params![principal,request.application_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)? as u64,r.get::<_,String>(2)?))).optional()? {
@@ -784,7 +784,24 @@ impl ConfigDelivery {
             }
             tx.commit()?;
             Ok(result)
-        })
+        })?;
+        // C2 slice 2: a fleet/config-apply commit records a config_history
+        // row like every other config change (scope `fleet`), with the
+        // committed state as the snapshot. Best-effort: the receipt above is
+        // already durable in `config_applications`.
+        let _ = crate::config::append_history(
+            &self.store,
+            principal,
+            "fleet",
+            &format!(
+                "config package applied ({}): {} block(s), revision {}",
+                result["purpose"].as_str().unwrap_or("household"),
+                result["blocks"].as_array().map(|a| a.len()).unwrap_or(0),
+                result["config_revision"],
+            ),
+            &result,
+        );
+        Ok(result)
     }
     /// Current evidence is deliberately separate from the immutable commit receipt.
     pub fn readback(&self, principal: &str, id: &str) -> Result<Value> {

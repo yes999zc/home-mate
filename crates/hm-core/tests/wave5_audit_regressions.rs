@@ -339,6 +339,7 @@ async fn p0_1_keyword_awaits_preceding_preroll_audio_drain_before_sampling_curso
         keyword: "你好小瑞".into(),
         fed_ms: Some(640),
         self_heard: false,
+        class: None,
         rms_dbfs: Some(-20.0),
         lag_ms: Some(0),
         bundle_id: None,

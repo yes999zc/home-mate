@@ -255,19 +255,45 @@ impl FakeGateway {
     }
 }
 
-pub async fn connect_fake_gateway(port: u16) -> Arc<FakeGateway> {
-    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let (rd, wr) = stream.into_split();
-    let (tx, rx) = mpsc::channel(64);
-    let gw = Arc::new(FakeGateway {
-        generation: std::sync::atomic::AtomicU64::new(0),
-        capture_epoch: hm_core::id::next("capture"),
-        tx,
-        rx: Mutex::new(rx),
-        write: Mutex::new(Some(wr)),
-    });
-    // hello
-    let hello = GatewayFrame::Hello {
+/// A second gateway in the same household with its own Hello: an ESP32-like
+/// legacy accessory descriptor (protocol 0, `audio_in`/`audio_out`/
+/// `play_stream`/`remote_mute`, no audio-EQ capability of either name — it
+/// cannot take the Core tone).
+pub fn esp32_like_hello() -> GatewayFrame {
+    GatewayFrame::Hello {
+        protocol: 0,
+        supported_versions: vec![],
+        min_protocol: 0,
+        gateway: "fake-gateway-esp32 0.0.1".into(),
+        gateway_version: "0.0.1".into(),
+        devices: vec![HelloDevice {
+            stable_id: "esp32-cam".into(),
+            model: "generic_headless".into(),
+            firmware: None,
+            capabilities: vec![
+                "audio_in".into(),
+                "audio_out".into(),
+                "play_stream".into(),
+                "remote_mute".into(),
+            ],
+            audio_profile: "generic_headless".into(),
+            wifi_ssid: None,
+        }],
+        aec_tail_ms: None,
+        profile_version: None,
+        auth_token: None,
+    }
+}
+
+/// The Hello the standard test gateway announces: protocol 0, the basic
+/// capability set. `config_block_audio_eq` mirrors the real Linux gateway,
+/// which advertises the EQ block unconditionally in its single Hello
+/// (deployed v0.2.1 and current main are byte-identical here). NOTE: this
+/// mock stays protocol 0 without `config_apply_v2` so tests exercise the
+/// legacy AudioEq frame; the combination "EQ capability without
+/// `config_apply_v2`" is a mock convenience, not an observed fleet Hello.
+pub fn dot2_d_hello() -> GatewayFrame {
+    GatewayFrame::Hello {
         protocol: 0,
         supported_versions: vec![],
         min_protocol: 0,
@@ -283,6 +309,7 @@ pub async fn connect_fake_gateway(port: u16) -> Arc<FakeGateway> {
                 "audio_out".into(),
                 "volume".into(),
                 "stop".into(),
+                "config_block_audio_eq".into(),
             ],
             audio_profile: "fireos_builtin_speaker".into(),
             wifi_ssid: None,
@@ -290,19 +317,34 @@ pub async fn connect_fake_gateway(port: u16) -> Arc<FakeGateway> {
         aec_tail_ms: None,
         profile_version: None,
         auth_token: None,
-    };
+    }
+}
+
+pub async fn connect_fake_gateway(port: u16) -> Arc<FakeGateway> {
+    connect_fake_gateway_hello(port, dot2_d_hello()).await
+}
+
+/// Connect a gateway that announces a custom Hello (e.g. an ESP32-like
+/// descriptor without an audio-EQ capability).
+pub async fn connect_fake_gateway_hello(port: u16, hello: GatewayFrame) -> Arc<FakeGateway> {
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (rd, wr) = stream.into_split();
+    let (tx, rx) = mpsc::channel(64);
+    let gw = Arc::new(FakeGateway {
+        generation: std::sync::atomic::AtomicU64::new(0),
+        capture_epoch: hm_core::id::next("capture"),
+        tx,
+        rx: Mutex::new(rx),
+        write: Mutex::new(Some(wr)),
+    });
     let _line = serde_json::to_string(&hello).unwrap();
     gw.send(&hello).await;
     // reader → channel
     let tx2 = gw.tx.clone();
-    let gw2 = gw.clone();
     tokio::spawn(async move {
         let mut lines = BufReader::new(rd).lines();
         while let Ok(Some(l)) = lines.next_line().await {
             if let Ok(f) = serde_json::from_str::<CoreFrame>(&l) {
-                if let CoreFrame::HelloAck { generation: _, .. } = &f {
-                    // remember via channel too
-                }
                 let _ = tx2.send(f).await;
             }
         }
@@ -316,8 +358,27 @@ pub async fn connect_fake_gateway(port: u16) -> Arc<FakeGateway> {
         }
         f => panic!("expected hello_ack, got {f:?}"),
     }
-    let _ = &gw2;
     gw
+}
+
+/// Exclusion proof: no `AudioEq` frame may reach this gateway within `ms`
+/// milliseconds (a device without an audio-EQ capability silently ignores
+/// the frame, so the honest core never sends one).
+pub async fn expect_no_audio_eq(gw: &FakeGateway, ms: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        match tokio::time::timeout(remaining, gw.recv()).await {
+            Ok(CoreFrame::AudioEq { .. }) => {
+                panic!("an AudioEq frame must not reach a device without an audio-EQ capability")
+            }
+            Ok(_) => continue,
+            Err(_) => return,
+        }
+    }
 }
 
 /// B-M0: tests that are not ABOUT waiting cues disable them explicitly, so
@@ -361,6 +422,17 @@ pub async fn report_duplex(gw: &FakeGateway, effective: &str) {
 
 /// App + fake gateway wired end to end. Returns (base_url, state, gateway).
 pub async fn spawn_app_with_gateway(llm: FakeLlm) -> (String, Arc<AppState>, Arc<FakeGateway>) {
+    spawn_app_with_gateway_hello(llm, dot2_d_hello()).await
+}
+
+/// App + fake gateway that announces a custom Hello (e.g. an ESP32-like
+/// descriptor without an audio-EQ capability). The mode row is set on the
+/// Hello's first device, exactly as `spawn_app_with_gateway` does for
+/// `dot2-d`.
+pub async fn spawn_app_with_gateway_hello(
+    llm: FakeLlm,
+    hello: GatewayFrame,
+) -> (String, Arc<AppState>, Arc<FakeGateway>) {
     let state = AppState::with_overrides(
         Arc::new(hm_core::store::Store::open_in_memory().unwrap()),
         PathBuf::from("./data-test"),
@@ -377,9 +449,16 @@ pub async fn spawn_app_with_gateway(llm: FakeLlm) -> (String, Arc<AppState>, Arc
     state.start_gateway_listener(([127, 0, 0, 1], gw_port).into());
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let gw = connect_fake_gateway(gw_port).await;
+    let device = match &hello {
+        GatewayFrame::Hello { devices, .. } => devices
+            .first()
+            .map(|d| d.stable_id.clone())
+            .unwrap_or_else(|| "dot2-d".into()),
+        other => panic!("spawn_app_with_gateway_hello expects a Hello, got {other:?}"),
+    };
+    let gw = connect_fake_gateway_hello(gw_port, hello).await;
     let _ = state.voice.set_mode(
-        "dot2-d",
+        &device,
         None,
         None,
         None,
@@ -1617,6 +1696,32 @@ pub async fn set_truncation_notice(state: &Arc<AppState>, phrase: Option<&str>) 
 // --- R1j/P1: the reflex vocabulary (per-word policy, preconditions, dedupe) ---
 
 pub async fn send_keyword(gw: &FakeGateway, seq: u64, word: &str, self_heard: bool) {
+    send_keyword_classed(gw, seq, word, self_heard, None).await;
+}
+
+/// Contract v0.33: the same fact with the class a newer gateway attaches
+/// (`Keyword.class`); `None` is what an older gateway sends.
+pub async fn send_keyword_classed(
+    gw: &FakeGateway,
+    seq: u64,
+    word: &str,
+    self_heard: bool,
+    class: Option<&str>,
+) {
+    send_keyword_with_acoustics(gw, seq, word, self_heard, class, None, None).await;
+}
+
+/// Same gateway `Keyword` wire frame with acoustic telemetry (`rms_dbfs`, `lag_ms`)
+/// for wake-arbitration tests.
+pub async fn send_keyword_with_acoustics(
+    gw: &FakeGateway,
+    seq: u64,
+    word: &str,
+    self_heard: bool,
+    class: Option<&str>,
+    rms_dbfs: Option<f32>,
+    lag_ms: Option<u64>,
+) {
     gw.send(&GatewayFrame::Keyword {
         origin: hm_core::gateway::InputOrigin::Legacy,
         device: "dot2-d".into(),
@@ -1625,8 +1730,9 @@ pub async fn send_keyword(gw: &FakeGateway, seq: u64, word: &str, self_heard: bo
         keyword: word.into(),
         fed_ms: Some(1000),
         self_heard,
-        rms_dbfs: None,
-        lag_ms: None,
+        class: class.map(str::to_string),
+        rms_dbfs,
+        lag_ms,
         bundle_id: None,
         kws_generation: None,
         kws_tier: None,
@@ -1635,6 +1741,34 @@ pub async fn send_keyword(gw: &FakeGateway, seq: u64, word: &str, self_heard: bo
         l2_passed: None,
     })
     .await;
+}
+
+/// Contract v0.33: the device's echo-health report, as its gateway sends it
+/// on a transition (`healthy` | `degraded` | `unknown`).
+pub async fn send_echo_health(gw: &FakeGateway, device: &str, health: &str) {
+    gw.send(&GatewayFrame::EchoHealth {
+        device: device.into(),
+        health: health.into(),
+        degraded_ms: 0,
+        reason: Some(format!("{health}:test")),
+    })
+    .await;
+    // The report is consumed on the control path; let it land before the hit.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+/// Collect every frame that arrives within `window` — for assertions on what
+/// the core did NOT send as much as on what it did.
+pub async fn frames_within(gw: &FakeGateway, window: Duration) -> Vec<CoreFrame> {
+    let deadline = tokio::time::Instant::now() + window;
+    let mut out = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, gw.recv()).await {
+            Ok(f) => out.push(f),
+            Err(_) => break,
+        }
+    }
+    out
 }
 
 pub fn reflex_word_hits(state: &Arc<AppState>, word: &str) -> (u64, u64) {

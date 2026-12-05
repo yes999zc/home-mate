@@ -228,6 +228,14 @@ fn pack_with_expected_model(opts: &PackOpts, expected_model_sha: &str) -> Result
                     bundle.display()
                 ));
             }
+            // The launcher cannot run without the driver, and no LX06 health gate
+            // rolls a broken pair back. Refuse it at sign time.
+            if !files.iter().any(|f| f.path == "hm-kws") {
+                return Err(format!(
+                    "kws bundle {} has no hm-kws driver (build it with kws/build.sh)",
+                    bundle.display()
+                ));
+            }
             Some(KwsComponent {
                 dir: "components/kws".into(),
                 entry: "run.sh".into(),
@@ -235,6 +243,13 @@ fn pack_with_expected_model(opts: &PackOpts, expected_model_sha: &str) -> Result
             })
         }
     };
+    // The manifest is hashed from --kws-bundle, but the package is assembled from
+    // <dir>/components/kws/** (install::entries_for), so copy the bundle there and
+    // the signed hashes and the shipped bytes are the same files. Without this the
+    // tar step failed with "stat <dir>/components/kws/hm-kws".
+    if let Some(bundle) = &opts.kws_bundle {
+        stage_kws_bundle(bundle, &opts.dir)?;
+    }
     let manifest = Manifest {
         manifest_version: MANIFEST_VERSION,
         release: ReleaseInfo {
@@ -396,9 +411,45 @@ fn parse_core_identity(rest: &[u8]) -> Option<(String, String)> {
         .min(96);
     let raw = String::from_utf8_lossy(&rest[..end]);
     let mut parts = raw.strip_prefix("hm-core ")?.split_whitespace();
-    let version = parts.next()?.to_string();
-    let build = parts.next()?.to_string();
-    Some((version, build))
+    let version = parts.next()?;
+    let build = parts.next()?;
+    // A candidate counts as the marker only when it matches the real marker's
+    // shape. `build.rs` emits `<semver> <12-hex commit>` (optionally
+    // `<12-hex>-dirty`, which `dirty_build`/`--allow-dirty` judge afterwards);
+    // any other shape is prose that merely starts with `hm-core ` — e.g. the
+    // 0.6.0 startup log literal "hm-core runtime profile active"
+    // (main.rs), which used to win the first-parse race and leak into the
+    // signed manifest, failing on-device activation health.
+    if !is_semverish(version) || !is_core_build_id(build) {
+        return None;
+    }
+    Some((version.to_string(), build.to_string()))
+}
+
+/// `digits.digits[.digits]` — the shape `CARGO_PKG_VERSION` contributes to the
+/// marker (`0.6.0`). No pre-release/build suffixes: the shipped marker has
+/// never carried one, and prose tokens ("runtime") must not sneak through.
+fn is_semverish(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let numeric = |t: Option<&str>| matches!(t, Some(t) if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()));
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (major, minor, None, None) => numeric(major) && numeric(minor),
+        (major, minor, Some(patch), None) => {
+            numeric(major)
+                && numeric(minor)
+                && !patch.is_empty()
+                && patch.chars().all(|c| c.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+/// `<12-hex>` or `<12-hex>-dirty` — what `build.rs` (via `git rev-parse
+/// --short=12 HEAD`) puts after the version. The `-dirty` form stays
+/// parseable so `dirty_build`/`--allow-dirty` can name it afterwards.
+fn is_core_build_id(s: &str) -> bool {
+    let hex = s.strip_suffix("-dirty").unwrap_or(s);
+    hex.len() == 12 && hex.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<ConsoleFile>) -> Result<(), String> {
@@ -433,6 +484,41 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<ConsoleFile>) -> Result<(), Strin
         }
     }
     Ok(())
+}
+
+/// Copy a spotter bundle into `<dir>/components/kws` so the package carries the
+/// exact bytes the manifest hashed. Idempotent: a caller that already staged the
+/// same directory just gets the same files overwritten.
+fn stage_kws_bundle(bundle: &Path, dir: &Path) -> Result<(), String> {
+    fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+        let entries =
+            std::fs::read_dir(from).map_err(|e| format!("read {}: {e}", from.display()))?;
+        for entry in entries.flatten() {
+            let source = entry.path();
+            let target = to.join(entry.file_name());
+            let ftype = entry
+                .file_type()
+                .map_err(|e| format!("stat {}: {e}", source.display()))?;
+            if ftype.is_symlink() {
+                return Err(format!(
+                    "{}: symlinks are not allowed in a kws bundle",
+                    source.display()
+                ));
+            }
+            if ftype.is_dir() {
+                std::fs::create_dir_all(&target)
+                    .map_err(|e| format!("create {}: {e}", target.display()))?;
+                copy_tree(&source, &target)?;
+            } else if ftype.is_file() {
+                std::fs::copy(&source, &target)
+                    .map_err(|e| format!("copy {}: {e}", source.display()))?;
+            }
+        }
+        Ok(())
+    }
+    let staged = dir.join("components/kws");
+    std::fs::create_dir_all(&staged).map_err(|e| format!("create {}: {e}", staged.display()))?;
+    copy_tree(bundle, &staged)
 }
 
 /// Recursive walk of the spotter bundle. Symlinks are refused: a package must
@@ -617,6 +703,40 @@ mod tests {
         assert!(err.contains("no 'hm-core-vad' marker"), "{err}");
     }
 
+    #[test]
+    fn a_kws_bundle_without_its_driver_is_refused() {
+        let fx = Fixture::new("kwsgate-neg", &["silero"], Some(b"fixture-model"));
+        let bundle = fx.root.join("kws-bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("run.sh"), b"#!/bin/sh\nexec ./hm-kws\n").unwrap();
+        let mut opts = fx.opts("kwsgate-neg");
+        opts.kws_bundle = Some(bundle);
+        let err = run_with_expected_model(&opts, &sha(b"fixture-model")).unwrap_err();
+        assert!(err.contains("has no hm-kws driver"), "{err}");
+        assert!(err.contains("kws/build.sh"), "{err}");
+    }
+
+    #[test]
+    fn a_complete_kws_bundle_packs_and_is_staged_into_the_release() {
+        let fx = Fixture::new("kwsgate-pos", &["silero"], Some(b"fixture-model"));
+        let bundle = fx.root.join("kws-bundle");
+        std::fs::create_dir_all(bundle.join("model")).unwrap();
+        std::fs::write(bundle.join("run.sh"), b"#!/bin/sh\nexec ./hm-kws\n").unwrap();
+        std::fs::write(bundle.join("hm-kws"), b"fake-driver").unwrap();
+        std::fs::write(bundle.join("model/tokens.txt"), b"tokens").unwrap();
+        let mut opts = fx.opts("kwsgate-pos");
+        opts.kws_bundle = Some(bundle);
+        let packed = run_with_expected_model(&opts, &sha(b"fixture-model")).unwrap();
+        assert!(packed.tar.is_file());
+        let kws = packed.manifest_value.components.kws.expect("kws component");
+        assert!(kws.files.iter().any(|f| f.path == "hm-kws"));
+        assert!(kws.files.iter().any(|f| f.path == "model/tokens.txt"));
+        assert!(
+            fx.root.join("components/kws/hm-kws").is_file(),
+            "bundle staged into the release dir"
+        );
+    }
+
     /// A binary claiming BOTH backends is not fat: the reader counts marker
     /// occurrences, so a first-match reader's mistake (silero seen first) is
     /// impossible here.
@@ -715,6 +835,48 @@ mod tests {
             core_identity(&bytes).unwrap(),
             ("0.0.1".to_string(), "40a5a18ccd31".to_string())
         );
+    }
+
+    /// 0.6.0 added the startup log literal "hm-core runtime profile active"
+    /// (main.rs). It parses as two tokens, sits at a lower `.rodata` offset
+    /// than the real marker in current builds, and leaked into a signed
+    /// manifest as core identity `runtime profile` (which then fails on-device
+    /// activation health). Prose must be skipped: only a semver-ish version
+    /// followed by a 12-hex build id counts as the marker.
+    #[test]
+    fn core_identity_skips_the_runtime_profile_log_literal() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0u8; 32]);
+        bytes.extend_from_slice(b"hm-core runtime profile activeHM_CORE_CPUrelease\0");
+        bytes.extend_from_slice(&[0u8; 64]);
+        bytes.extend_from_slice(b"hm-core 0.6.0 51deb8c5ef6d\0");
+        assert_eq!(
+            core_identity(&bytes).unwrap(),
+            ("0.6.0".to_string(), "51deb8c5ef6d".to_string())
+        );
+    }
+
+    /// The negative half of the same race: a binary that carries ONLY the
+    /// prose literal must yield NO identity (a rebuild-sized error naming the
+    /// supported script), never the junk parse ("runtime", "profile") — a
+    /// wrong identity in the manifest is worse than a refused pack.
+    #[test]
+    fn core_identity_returns_none_for_only_a_prose_literal() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0u8; 32]);
+        bytes.extend_from_slice(b"hm-core runtime profile active\0");
+        assert_eq!(core_identity(&bytes), None);
+        // Sanity: the strictness does not reject the real convention.
+        assert_eq!(
+            core_identity(&b"\0hm-core 1.2 abc123def456\0"[..]).unwrap(),
+            ("1.2".to_string(), "abc123def456".to_string())
+        );
+        assert_eq!(
+            core_identity(&b"\0hm-core 0.6.0 abc123def456-dirty\0"[..]).unwrap(),
+            ("0.6.0".to_string(), "abc123def456-dirty".to_string())
+        );
+        assert_eq!(core_identity(&b"\0hm-core 0.6 abc123def\0"[..]), None);
+        assert_eq!(core_identity(&b"\0hm-core 0.6.0 abc123def45\0"[..]), None);
     }
 
     #[test]

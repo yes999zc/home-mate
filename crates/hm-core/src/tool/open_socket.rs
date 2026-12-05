@@ -55,6 +55,7 @@ const RESERVED_NAMES: &[&str] = &[
     "system.volume",
     "system.volume_reading",
     "system.duplex",
+    "system.bluetooth",
     "session.close",
     "web.search",
     "memory.remember",

@@ -169,6 +169,16 @@ export interface ServiceStatus {
 
 export type ServiceName = 'llm' | 'llm_fallback' | 'asr' | 'tts'
 
+export interface GatewayBluetoothState {
+  enabled: boolean
+  connected: boolean
+  peer_name: string
+  discoverable: boolean
+  source: string
+  at_ms?: number
+  seq?: number
+}
+
 export interface GatewayDevice {
   stable_id: string
   model: string
@@ -182,6 +192,7 @@ export interface GatewayDevice {
   wifi_ssid?: string | null
   volume?: number | null
   volume_at_ms?: number | null
+  bluetooth?: GatewayBluetoothState | null
   aec_tail_ms?: number | null
   profile_version?: string | null
   echo_health?: string | null

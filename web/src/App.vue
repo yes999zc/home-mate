@@ -14,6 +14,8 @@ import { authToken, pairingRequired } from './auth'
 import { locale, setLocale, t, type Key } from './i18n'
 import { cycleTheme, themePref } from './theme'
 import { advancedMode, toggleAdvancedMode } from './stores/advanced'
+import { pendingConfirmations } from './stores/confirmations'
+import { visibleNavLinks, type NavLink } from './nav'
 import { useResource } from './hooks/useResource'
 import { usePoll } from './hooks/usePoll'
 import {
@@ -99,9 +101,12 @@ watch(authView, (view, previous) => {
 })
 usePoll(() => (authView.value === 'ready' ? refreshDevicesSilent() : Promise.resolve()), 500)
 
-const allLinks: Array<{ path: string; key: Key; icon: IconName; advanced?: boolean }> = [
+const allLinks: NavLink[] = [
   { path: '/status', key: 'navStatus', icon: 'status' },
-  { path: '/confirmations', key: 'navConfirmations', icon: 'tools' },
+  // C2: the approval inbox is the only path by which a destructive OpenAPI call
+  // executes, so the route stays reachable; the ENTRY appears only when there is
+  // something to decide (or in advanced mode). Distinct icon from /tools.
+  { path: '/confirmations', key: 'navConfirmations', icon: 'alert', pendingOnly: true },
   { path: '/services', key: 'navServices', icon: 'services' },
   { path: '/tools', key: 'navTools', icon: 'tools' },
   { path: '/interaction', key: 'navInteraction', icon: 'interaction' },
@@ -111,7 +116,7 @@ const allLinks: Array<{ path: string; key: Key; icon: IconName; advanced?: boole
   { path: '/settings', key: 'navSettings', icon: 'settings' },
 ]
 
-const links = computed(() => allLinks.filter((link) => !link.advanced || advancedMode.value))
+const links = computed(() => visibleNavLinks(allLinks, advancedMode.value, pendingConfirmations.value.length))
 
 watch(advancedMode, (on) => {
   if (!on && route.meta.advanced) {

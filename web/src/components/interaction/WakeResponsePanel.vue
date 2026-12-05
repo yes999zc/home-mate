@@ -39,6 +39,10 @@ const score = ref(3.0)
 const wakeAckEnabled = ref(true)
 const wakeAckPhrases = ref<string[]>([])
 const asrFallback = ref(true)
+// C3: media-period wake slice (per-device switch, default OFF) and the
+// wake-unheard cue (default ON).
+const mediaWakeSlice = ref(false)
+const wakeUnheardCue = ref(true)
 const touched = ref(false)
 
 const { busy, message, tone, run } = useSave()
@@ -53,6 +57,8 @@ watch(
     threshold.value = device?.kws_threshold ?? mode?.kws_threshold ?? 0.25
     score.value = device?.kws_score ?? mode?.kws_score ?? 3.0
     asrFallback.value = (device?.asr_wake_fallback ?? mode?.asr_wake_fallback) !== false
+    mediaWakeSlice.value = device?.media_wake_slice ?? mode?.media_wake_slice ?? false
+    wakeUnheardCue.value = device?.wake_unheard?.cue ?? mode?.wake_unheard_cue ?? true
     if (device?.wake_ack) {
       wakeAckEnabled.value = device.wake_ack.enabled !== false
       wakeAckPhrases.value = [...(device.wake_ack.phrases ?? [])]
@@ -100,6 +106,8 @@ async function saveAndDeploy(resynth = false): Promise<void> {
       kws_threshold: round(threshold.value, 2),
       kws_score: round(score.value, 1),
       asr_wake_fallback: asrFallback.value,
+      media_wake_slice: mediaWakeSlice.value,
+      wake_unheard_cue: wakeUnheardCue.value,
       wake_ack: {
         enabled: wakeAckEnabled.value,
         phrases: wakeAckPhrases.value,
@@ -216,6 +224,24 @@ async function saveAndDeploy(resynth = false): Promise<void> {
         <p class="wp__note" :class="asrFallback ? 'wp__note--warn' : 'wp__note--ok'">
           {{ asrFallback ? t('asrFallbackOnNote') : t('asrFallbackOffNote', { seconds: effectiveFollowWindowMs / 1000 }) }}
         </p>
+      </div>
+
+      <div class="wp__block">
+        <Toggle
+          v-model="mediaWakeSlice"
+          :label="t('mediaWakeSliceEnabled')"
+          :hint="t('mediaWakeSliceHint')"
+          :disabled="busy"
+          @update:model-value="touched = true"
+        />
+        <Toggle
+          v-model="wakeUnheardCue"
+          :label="t('wakeUnheardCueEnabled')"
+          :hint="t('wakeUnheardCueHint')"
+          :disabled="busy"
+          @update:model-value="touched = true"
+        />
+        <p v-if="mediaWakeSlice" class="wp__note wp__note--warn">{{ t('mediaWakeSliceWarn') }}</p>
       </div>
 
       <div class="wp__actions">
