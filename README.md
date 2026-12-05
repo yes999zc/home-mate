@@ -3,11 +3,11 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md"><strong>简体中文</strong></a> · <a href="https://mymate.homes"><strong>Official Website (mymate.homes)</strong></a>
+  <strong>English</strong> · <a href="README.zh-CN.md"><strong>简体中文</strong></a> · <a href="https://harness.fan"><strong>Official Website (harness.fan)</strong></a>
 </p>
 
 <p align="center">
-  <a href="https://mymate.homes"><img src="https://img.shields.io/badge/Website-mymate.homes-1f6b45?style=flat-square" alt="Website" /></a>
+  <a href="https://harness.fan"><img src="https://img.shields.io/badge/Website-harness.fan-1f6b45?style=flat-square" alt="Website" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-2e7d4f?style=flat-square" alt="AGPL-3.0" /></a>
   <a href="LICENSE-PROTOCOL-APACHE-2.0"><img src="https://img.shields.io/badge/Protocol_v2_Spec-Apache--2.0-245a8d?style=flat-square" alt="Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/Core-Pure_Rust_%2B_Vue_3_(v0.6.0)-175536?style=flat-square" alt="Pure Rust + Vue 3 v0.6.0" />
@@ -43,6 +43,9 @@
        - **Capability-Gated `DisplayImage` / `DismissImage` + Console Push UI**: Push validated PNG / Baseline JPEG (`SOF0`) frames (`POST/DELETE /api/v0/devices/{id}/display/image` & Web Console preview card) directly to ESP32-S3 displays (480×320 paper-and-ink 3.5" box & 240×240 CubeBox) with strict decompression-bomb, dimension, and multi-device isolation guards.
        - **Music-Playback Wake & Retreat Hardening (Issue #13)**: Paired with Linux Gateway `v0.2.1` (dual-output STFT-ERB RES active during half-duplex music playback, LX06 high-band consonant preservation, silent-ref watchdog, and media-only local exit) + refined media cue overlap in `hm-core v0.5.1`.
        - **On-Demand Full-Duplex S2S Realtime Chat + Cerebellum Bridge**: Everyday voice defaults to stable half-duplex (`hm-core` + local KWS + Master Brain). Say **"开启聊天模式" / "开启全双工"** (or toggle in the Web Console / Android app) to enter **Full-Duplex Realtime Voice Chat** (Volcengine Doubao Realtime Voice 3.0 `1.2.6.1` or OpenAI-Realtime-compatible local servers) with **continuous STFT-ERB RES uplink (60–71 dB total ERLE, `-74..-78.5 dBFS` residual echo, 240 ms bounded upstream FIFO)** verified across Echo Dot 2, Xiaomi LX06 256 MB, ESP32-S3 CHD 3.5", and Android — plus single-tool cerebellum bridging (`dispatch_home_command`), live mode inspection (`system.duplex_reading`), and instant KWS retreat (`退下吧`).
+     - **Upcoming `v0.6.0` Ecosystem Release (release pending — prebuilt artifacts ship with the upcoming `v0.6.0` / `v2.6.0` releases; everything below already builds from source in this repo) — Phicomm R1 Voice Front-End & Standalone Companion Core**:
+       - **Phicomm R1 support in the Android Gateway (`device/r1/`, ships with the upcoming `v2.6.0` release)**: per-class keyword handling (Core-deployed shortcut words forward without opening a wake window), the retreat self-hear guard, block-aligned gateway Silero VAD (`gateway_vad` capability), honest Core `audio_eq` application, hardware AEC measurement tooling, and a stable provisioned device id (`provision_r1.py --device-id`).
+       - **NEW Standalone Companion Core (`companion/android-core/`, AGPL-3.0-only)**: one companion APK (`libhmcore.so` + Web Console assets) turns an unrooted **Phicomm R1 speaker, spare Android phone, tablet, or 4-inch 86 wall panel** into a self-contained all-in-one Home Mate node — `hm-core` + the Android gateway talking over loopback `127.0.0.1:8932`, Web Console on `:8930`, with **zero NAS or Docker required** (see **Track F** and [`docs/android-standalone-core.md`](docs/android-standalone-core.md)).
 
 > [!IMPORTANT]
 > **Hardware Research Disclaimer & Custom Speaker Roadmap**
@@ -51,7 +54,7 @@
 
 ---
 
-## Unified 4-Repository Ecosystem (Core + Linux + NEW ESP32-S3 + Android)
+## Supported Device List & Unified 4-Repository Ecosystem (机型支持列表)
 
 <p align="center">
   <img src="docs/assets/architecture-v3-en-light.png" alt="Home Mate Edge Brain, Multi-Gateway Isolation & Master Family Agent Architecture" width="100%" />
@@ -74,6 +77,10 @@ We now maintain and publish the complete **4-repository Home Mate ecosystem**:
 
 > **Migration Note**: Legacy single-board repositories (`home-mate-gateway-dot2` and `home-mate-gateway-lx06`) have been unified into **[yes999zc/home-mate-gateway-linux](https://github.com/yes999zc/home-mate-gateway-linux)**. All new Linux speaker deployments and AI agent scripts should target `home-mate-gateway-linux`.
 
+Every supported device class — **Amazon Echo Dot 2**, **Xiaomi LX06 (256 MB / 128 MB)**, **ESP32-S3 (CHD 3.5" / CubeBox 1.54" / Headless)**, **Android (smart displays / 86 wall panels / tablets / phones)**, **Phicomm R1 (standalone all-in-one)**, and **spare-phone / tablet standalone nodes** — has a dedicated install track; the **Quick Matrix** in the next section doubles as the complete per-device support list.
+
+## How to Choose Firmware & Deployment Scheme for Your Device (选择固件/方案)
+
 ### Zero-to-Talking Device Decision Map (Start Here!)
 
 Not sure which track, prerequisite, or AI prompt to use? Follow your device branch from top to bottom:
@@ -84,7 +91,7 @@ flowchart TD
 
     Root --> Dot2["1. Amazon Echo Dot 2 (RS03QR / AEOBC)<br/>100% On-Speaker · No NAS Needed"]
     Root --> LX06["2. Xiaomi AI Speaker Pro (LX06)<br/>Zero-Flash Scheme A · Adaptive by RAM"]
-    Root --> ESP32["3. ESP32-S3 Terminal (CHD 3.5&quot; / CubeBox 1.54&quot; / Headless)<br/>NEW v0.1.1 · USB Flash · Native WakeNet9 &amp; DisplayImage"]
+    Root --> ESP32["3. ESP32-S3 Terminal (CHD 3.5-inch / CubeBox 1.54-inch / Headless)<br/>NEW v0.1.1 · USB Flash · Native WakeNet9 &amp; DisplayImage"]
     Root --> Android["4. Android Series (Display / 86 Panel / Tablet / Phone / R1)<br/>Zero Hardware Flashing · 3-Min Setup · Xiao Rui Desktop Pet"]
     Root --> R1s["4b. Phicomm R1 / Spare Android — Standalone<br/>NEW companion/android-core · Zero NAS · All-in-One Node"]
 
@@ -100,7 +107,7 @@ flowchart TD
     L128 -->|"No (Not Recommended)"| LAsr["v0.2.1 --standalone-asr (Very Tight RAM · Experimental Only)<br/>👉 Track A3 (Consider ESP32-S3 / Android / 256 MB)"]
 
     ESP32 --> E1["Prereq: Track C Full Docker Core v0.6.0 on NAS/Mac/PC (or existing speaker Core)"]
-    E1 --> E2["Flash v0.1.1 Firmware for CHD 3.5&quot; / CubeBox 1.54&quot; / Headless (USB)"]
+    E1 --> E2["Flash v0.1.1 Firmware for CHD 3.5-inch / CubeBox 1.54-inch / Headless (USB)"]
     E2 --> E3["SoftAP Wi-Fi Setup -> UDP :8933 Auto-Discover -> Voice + DisplayImage<br/>👉 Track C (Docker) + Track E (ESP32-S3)"]
 
     Android --> A1["Prereq: Track C Full Docker Core v0.6.0 on NAS/Mac/PC (or existing speaker Core)"]
@@ -220,7 +227,7 @@ Every Core (on-speaker or NAS Docker) serves the responsive Vue 3 Web Console di
 
 ---
 
-## Quickstart & AI Coding Agent Deployment Prompts (5 Tracks)
+## Per-Device Install Guides & AI Coding Agent Prompts (Tracks A–F)
 
 ### Track A: Xiaomi AI Speaker Pro (`LX06`) — Adaptive 256 MB / 128 MB Deploy
 
@@ -410,6 +417,7 @@ Help me deploy Home Mate Full Docker `hm-core` on my LAN NAS/server at 192.168.1
 1. Start the standard FULL `hm-core` image (NEVER `--slim`) with `HM_GATEWAY_ALLOW_LAN=1`, persistent volume `./data:/data`, and ports 8930/tcp (Web Console), 8932/tcp (Northbound v2 Gateways), and 8933/udp (LAN Auto-Discovery).
 2. Verify `http://192.168.1.10:8930/` returns HTTP 200 and `/api/v0/status` reports healthy vault & DB.
 3. Immediately pair a household admin Bearer token via `/api/v0/auth/provision` (save to `~/.home-mate/nas.token`, chmod 600) so the NAS is never left unauthenticated on LAN; guide me on configuring LLM/ASR/TTS, optional Master Family Agent (`master_brain`), and optional `lan_gateway_exempt` for trusted LAN devices.
+4. Safety: never expose the Core to the public internet, never commit real tokens or IPs to Git, and never reuse one speaker's acoustic calibration on another unit.
 ```
 
 ---
@@ -433,6 +441,7 @@ Help me connect (or build from source) the Home Mate Android Universal Gateway (
 1. Verify `http://192.168.1.10:8930/api/v0/auth` is reachable, `HM_GATEWAY_ALLOW_LAN=1` is enabled on `:8932`, and UDP `:8933` is open for auto-discovery.
 2. Recommend the right APK variant (`full-arm64` for 64-bit phones, `universal` for 32-bit 86 wall panels / older devices, `slim` for lightweight control-only).
 3. If building locally from source, run `./tools/test_jvm.sh` and `./tools/build_apk.sh` (using a dedicated release keystore for public distribution, never debug credentials).
+4. After install, verify: the app discovers/connects to `http://192.168.1.10:8930` (Devices page shows this Core online), a spoken wake phrase triggers a reply, and one Home Assistant command completes with post-action state readback. Never commit real tokens or IPs to Git.
 ```
 
 ---
@@ -494,16 +503,67 @@ Help me deploy the Home Mate Standalone Companion Core (https://github.com/yes99
 
 ## First-Time Console Setup: LLM, ASR, TTS & Wake Word
 
-After your speaker or NAS Core is online at `http://<CORE_IP>:8930`, open **Services** (`http://<CORE_IP>:8930/services`) and configure all three services so voice wake-up and replies work (especially on **128 MB LX06 `--thin` / `--standalone-asr`**, which rely on **VAD → ASR → wake word matching** because local `hm-kws` is skipped):
+No NAS, no Docker, no speaker unlocking: the **Standalone Companion Core** APK packages a slim Android NDK build of `hm-core` (`libhmcore.so`) plus the Web Console static assets, and turns an unrooted **Phicomm R1 smart speaker, spare Android phone, tablet, or 4-inch 86 wall panel** into a self-contained all-in-one Home Mate node — `hm-core` + the Android gateway talking over loopback `127.0.0.1:8932`, Web Console on `:8930` (see [`docs/android-standalone-core.md`](docs/android-standalone-core.md) / [中文文档](docs/android-standalone-core.zh-CN.md)):
+
+1. **Choose Your Companion APK** (prebuilt companion APKs ship with the upcoming `v0.6.0` release; the `./tools/build_android_core_apk.sh` build script lands with `v0.6.0`, while the `companion/android-core/` sources are already in this repo):
+   - **`universal` (armeabi-v7a + arm64-v8a)** — dual-ABI dev build for any spare Android device.
+   - **`armeabi-v7a`** — compact build sized for the 32-bit Phicomm R1 (RK3229, 512 MB RAM); the bundled `phicomm-r1.env` profile auto-applies real low-RAM tuning (small SQLite cache/mmap, 2 Tokio workers), auto-detected via `HM_PROFILE` and visible in `/api/v0/status`.
+2. **Install & Launch** on the R1 (stock R1 `adbd` blocks bare `pm install`, so invoke `pm` via `app_process` — exact commands in the doc; first install goes over **ADB over Wi-Fi**), or install normally on any spare Android device.
+3. **Pair the built-in Android gateway to loopback** (`provision_r1.py --core-host 127.0.0.1`, shipped by the gateway repo with the upcoming `v2.6.0` release): the companion defaults to `HM_GATEWAY_BIND=127.0.0.1:8932` with `HM_GATEWAY_ALLOW_LAN=0` + `HM_GATEWAY_LOCK_LOOPBACK=1`, so the gateway stays strictly loopback even after household token pairing (an explicit **Allow LAN gateways** toggle opts out).
+4. **Configure**: open `http://<R1_IP>:8930/` and set ASR / LLM / TTS — the node wakes, talks, and controls Home Assistant entirely on its own.
+5. **Boot auto-start**: a foreground `CoreHostService` + `CoreBootReceiver` supervise `libhmcore.so` from `nativeLibraryDir` with app-private storage; `rustls` + `webpki-roots` keep modern TLS working on Android 5.1's expired CA store.
+
+#### R1 Normal Install Flow (End-to-End, `tools/provision_r1.py`)
+
+The normal R1 install is one script: `tools/provision_r1.py` in **[yes999zc/home-mate-gateway-android](https://github.com/yes999zc/home-mate-gateway-android)** (ships with the upcoming `v2.6.0` release — until then, use the manual `app_process` commands in [`docs/android-standalone-core.md`](docs/android-standalone-core.md)). It installs **both** APKs — the standalone Core companion (`homes.mymate.core`) and the Android gateway (`homes.mymate.gateway`) — and pairs the gateway to the on-device Core:
+
+1. **Prerequisites**:
+   - A **stock, unrooted Phicomm R1** with **ADB over Wi-Fi enabled** (R1 Settings → network/developer options: enable ADB over network), on the same LAN as your computer.
+   - A Mac/PC with `adb` (Android platform-tools) on `PATH` (`adb version` must work).
+   - Both APK files available locally: the **Core companion** (`companion/android-core/`, `armeabi-v7a`) built with `./tools/build_android_core_apk.sh --abi armeabi-v7a` (sources are already in this repo; the build script and prebuilt APKs ship with the upcoming `v0.6.0` release) and the **Android gateway** (`universal`) built or downloaded from the gateway repo.
+2. **Connect**: `adb connect <R1_IP>:5555` (the R1 ADB-over-Wi-Fi port), confirm with `adb devices -l`.
+3. **Run the script**: `python3 tools/provision_r1.py --ip <R1_IP> --device-id r1-study --core-host 127.0.0.1 --room "Study"` (point it at your two APK files per the `v2.6.0` R1 guide). The script then performs, in order:
+   - **Pre-install hygiene**: wipes stale Home Mate APKs from `/data/local/tmp`, force-stops `homes.mymate.core` and `homes.mymate.gateway`, and checks `/data` free space (`df`).
+   - **APK pull over LAN HTTP — no big `adb push`**: serves your two APK files over LAN HTTP and pushes a small bundled **downloader DEX** to the R1, which pulls the APKs itself (stock R1 `adbd` chokes on large pushes).
+   - **Detached install with result polling**: invokes `pm install` through `app_process` (stock R1 `adbd` blocks bare `pm install`) in the background and polls until the install result is reported. **Never re-issue `pm install` while another install is still in flight.**
+   - **Boot auto-start**: `CoreBootReceiver` + the foreground `CoreHostService` bring the node up immediately and on every reboot.
+   - **Version readback**: queries both packages (`homes.mymate.core` / `homes.mymate.gateway`) and verifies the installed versions match the APKs you supplied.
+   - **Stable device id**: `--device-id r1-study` persists via the system settings store across reinstalls (no orphan `android-rk322x-box-*` device rows).
+4. **Verify & configure**: open `http://<R1_IP>:8930/` — `/api/v0/status` should report `"profile":"phicomm-r1"` with the gateway connected on loopback `127.0.0.1:8932` — then configure ASR / LLM / TTS (and Home Assistant) exactly as in **First-Time Console Setup** below.
+
+#### Let an AI Coding Agent Deploy the R1 Standalone Companion
+```text
+Help me deploy the Home Mate Standalone Companion Core onto my Phicomm R1 speaker:
+[Replace the example values below with your own]
+- R1 LAN IP: 192.168.1.60 (stock firmware, NOT rooted, ADB over Wi-Fi enabled in R1 settings)
+- adb: must be on PATH (`adb version` works); computer and R1 on the same LAN
+- APK files: core companion APK (companion/android-core, armeabi-v7a) + Android gateway APK (universal), built from source or downloaded from Releases (prebuilt APKs ship with the upcoming Core v0.6.0 / gateway v2.6.0 releases)
+- Desired device id & room: r1-study / "Study"
+- Mode: standalone all-in-one — gateway paired to the on-device Core over loopback 127.0.0.1:8932
+
+Follow this exact end-to-end checklist safely:
+1. Preflight: run `adb connect 192.168.1.60:5555`, confirm the device appears in `adb devices -l` (Phicomm R1 / RK3229), and check free storage with `adb -s 192.168.1.60:5555 shell df -k /data`. NEVER flash, unlock, or root the speaker — this flow only installs normal APKs.
+2. Install & provision with the shipped script: run `python3 ../home-mate-gateway-android/tools/provision_r1.py --ip 192.168.1.60 --device-id r1-study --core-host 127.0.0.1 --room "Study"` (point it at my two APK files per the v2.6.0 R1 guide; provision_r1.py ships with the upcoming gateway v2.6.0 release — until then use the manual app_process steps in docs/android-standalone-core.md). Let the script do its pre-install hygiene (stale APK wipe, force-stop homes.mymate.core/.gateway, df /data check), pull the APKs over LAN HTTP via its bundled downloader DEX (no large adb push), and run the detached app_process `pm install` with result polling. NEVER re-issue `pm install` while another install is still in flight — always wait for the polled result first.
+3. Verify install & auto-start: read back both package versions (`adb -s 192.168.1.60:5555 shell dumpsys package homes.mymate.core | grep versionName`, then the same for homes.mymate.gateway) and confirm they match the APKs I supplied; reboot the R1 once and confirm the node auto-starts (CoreBootReceiver) and `http://192.168.1.60:8930` returns HTTP 200 again.
+4. Verify pairing & identity: `curl http://192.168.1.60:8930/api/v0/status` must report `"profile":"phicomm-r1"`, the gateway connected on 127.0.0.1:8932, and device id `r1-study` (the id must persist across reinstalls — never leave orphan `android-rk322x-box-*` rows).
+5. Guide me through first-time config at `http://192.168.1.60:8930` (ASR/LLM/TTS, optional S2S full-duplex card, Home Assistant) and pair a household admin token (save it outside Git, chmod 600). Safety rules: never disable the loopback gateway lock (`HM_GATEWAY_LOCK_LOOPBACK=1`) or enable Allow-LAN gateways unless I explicitly ask; never commit real IPs, tokens, or keystores to Git; never copy acoustic calibration between different R1 units; never flash anything.
+```
+
+---
+
+## First-Time Console Setup: LLM, ASR, TTS, S2S Full-Duplex & Wake Word
+
+After your speaker or NAS Core is online at `http://<CORE_IP>:8930`, open **Services** (`http://<CORE_IP>:8930/services`) and configure the LLM / ASR / TTS services so voice wake-up and replies work (especially on **128 MB LX06 `--thin` / `--standalone-asr`**, which rely on **VAD → ASR → wake word matching** because local `hm-kws` is skipped). A fourth optional card configures the **S2S realtime model** for on-demand full-duplex voice chat:
 
 | Service Card | Accepted `provider` Values | `base_url` Rule (Avoiding HTTP 404) | Copy-Paste Example |
 | :--- | :--- | :--- | :--- |
 | **Speech Recognition (`ASR`)** | **`openai-asr`** (any OpenAI-compatible `/v1/audio/transcriptions` endpoint) or `mock` | **Must end with `/v1`** — `/audio/transcriptions` is appended automatically (do NOT omit `/v1` or append `/audio/transcriptions`) | `provider`: `openai-asr`<br/>`base_url`: `https://api.siliconflow.cn/v1` *(or `https://api.openai.com/v1` / `https://api.groq.com/openai/v1` / local `http://<IP>:<PORT>/v1`)*<br/>`model`: `FunAudioLLM/SenseVoiceSmall` *(or `whisper-1` / `whisper-large-v3-turbo`)* |
 | **Speech Synthesis (`TTS`)** | **`volc`** (Volcano Engine / Doubao `seed-tts-2.0`)<br/>**`omni`** (any OpenAI-compatible `/v1/audio/speech` returning WAV; alias `openai_compat`)<br/>or `mock` | - `volc`: leave `base_url` & `model` **blank** for official defaults (`seed-tts-2.0`)<br/>- `omni`: **must end with `/v1`** (`/audio/speech` is appended automatically) | **Volcano**: `provider`: `volc`, `voice`: `zh_female_xiaohe_uranus_bigtts`, `api_key`: Volcano `X-Api-Key`<br/>**OpenAI-compat**: `provider`: `omni`, `base_url`: `https://api.openai.com/v1` *(or `https://api.siliconflow.cn/v1`)*, `model`: `tts-1` *(or `FunAudioLLM/CosyVoice2-0.5B`)*, `voice`: `alloy` |
 | **Conversation Model (`LLM`)** | Any OpenAI-compatible label (e.g. `deepseek`, `openai`, `siliconflow`, `ollama`) | Root API URL (usually ending with `/v1`); do NOT append `/chat/completions` | `provider`: `deepseek`, `base_url`: `https://api.deepseek.com/v1`, `model`: `deepseek-chat` |
+| **Full-Duplex Realtime Voice Chat (`S2S`, optional)** | **Volcengine Doubao Realtime Voice 3.0 (`1.2.6.1`)** or any **OpenAI-Realtime-compatible** realtime endpoint | Fill the S2S card fields (`provider` / `base_url` / `model` / `api_key` as applicable): Volcengine Doubao Realtime works with the official realtime endpoint defaults; OpenAI-Realtime-compatible servers take your own `base_url` + `api_key` | Enter the mode by saying **"开启聊天模式" / "开启全双工"** (or toggle duplex in the Web Console / Android app); inspect the live mode via `system.duplex_reading` and exit with **"退下吧"** — everyday voice remains **half-duplex by default** |
 
 > **Default Wake Word & Verification**:
-> 1. Click **Save** → **Test connection** on each card until all three return green `✓`.
+> 1. Click **Save** → **Test connection** on each configured card until it returns a green `✓`.
 > 2. Open **Interaction** (`http://<CORE_IP>:8930/interaction`) to view or customize your wake word (default is **`你好小瑞`**; e.g. change to `Hey Mate` or `你好高达`).
 > 3. Confirm your speaker gateway shows **Online** on **Status / Devices**, then speak your wake word!
 
@@ -522,5 +582,5 @@ Home Mate stands on the shoulders of many open-source projects and hardware comm
 ## License & Contact
 
 - **Open-Source License**: Licensed under **[GNU AGPL v3.0 (`AGPL-3.0-only`)](LICENSE)**. The Northbound v2 protocol specification (`crates/hm-core/src/gateway/`) is additionally licensed under **[Apache-2.0](LICENSE-PROTOCOL-APACHE-2.0)** (see [`LICENSING.md`](LICENSING.md)).
-- **Official Website**: **[https://mymate.homes](https://mymate.homes)**
+- **Official Website**: **[https://harness.fan](https://harness.fan)**
 - **Contact (Custom Speaker R&D / Commercial OEM Licensing)**: **`zhangcong1985@gmail.com`** / **`yes999zc@163.com`**

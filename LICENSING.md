@@ -2,7 +2,7 @@
 
 Home Mate (小瑞) — Core Brain & Management Console (`yes999zc/home-mate`)  
 Copyright (C) 2026 Bakey Zhang (@yes999zc)  
-Official Website: https://mymate.homes
+Official Website: https://harness.fan
 
 ## 1. Open-Source License (`AGPL-3.0-only`)
 
@@ -17,7 +17,7 @@ The Home Mate Northbound v2 Device Gateway wire protocol specification, JSON sch
 If you wish to pre-install Home Mate on commercial hardware, distribute proprietary/closed-source derivatives, or obtain a commercial license without AGPL-3.0 source-disclosure obligations, please contact the copyright holder:
 
 - Email: `zhangcong1985@gmail.com` / `yes999zc@163.com`
-- Website: https://mymate.homes
+- Website: https://harness.fan
 
 ## 4. Third-Party Components
 
