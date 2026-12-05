@@ -47,7 +47,7 @@
 
 ---
 
-## 正式公开：统一四仓开源生态矩阵（Core + Linux + 新增 ESP32-S3 + Android）
+## 机型支持列表：统一四仓开源生态矩阵（Core + Linux + 新增 ESP32-S3 + Android）
 
 <p align="center">
   <img src="docs/assets/architecture-v3-light.png" alt="Home Mate · 小瑞 边缘脑 + 多网关隔离 + 家庭主脑架构图" width="100%" />
@@ -69,6 +69,10 @@
 </p>
 
 > **旧仓迁移提示**：原独立维护的 `home-mate-gateway-dot2` 与 `home-mate-gateway-lx06` 现已合并至统一的 **[yes999zc/home-mate-gateway-linux](https://github.com/yes999zc/home-mate-gateway-linux)**，后续所有 Linux 音箱新特性与修复均在统一仓发布。
+
+所有受支持的设备形态——**亚马逊 Echo Dot 2**、**小米 LX06（256 MB / 128 MB）**、**ESP32-S3（CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏）**、**安卓（带屏音箱 / 86 墙面屏 / 平板 / 手机）**、**斐讯 R1（单机独立全合一）**与**闲置手机 / 平板独立节点**——都有专属安装轨道；下一节的**速查表**同时就是完整的分设备支持清单。
+
+## 怎么通过自己的机器选择固件与部署方案（决策导图 + 速查表）
 
 ### 从零到开口对话：设备选型与部署思维导图（新手从这里看！）
 
@@ -215,7 +219,7 @@ flowchart TD
 
 ---
 
-## 分设备上手向导 & AI 编程助手部署话术（六大轨道）
+## 分机型安装方案 & AI 编程助手部署话术（六大轨道）
 
 ### 轨道 A：小米小爱音箱 Pro (`LX06`) — 256 MB / 128 MB 自适应免刷机部署
 
@@ -404,6 +408,7 @@ docker run -d \
 1. 使用标准全量镜像（切勿使用 `--slim`），开启 `HM_GATEWAY_ALLOW_LAN=1`，持久化挂载 `./data:/data`，并开放 8930/tcp（Web 控制台）、8932/tcp（北向 v2 多网关接入）与 8933/udp（局域网一键发现）。
 2. 验证 `http://192.168.1.10:8930/` 返回 200 且 `/api/v0/status` 健康。
 3. 立即调用 `/api/v0/auth/provision` 生成家庭管理员令牌并保存到本机 `~/.home-mate/nas.token`（chmod 600），再引导我配置 LLM/ASR/TTS、可选家庭主脑（`master_brain`）及是否启用局域网可信设备免密豁免（`lan_gateway_exempt`）。
+4. 安全规则：绝不把 Core 暴露到公网，绝不把真实令牌或 IP 提交到 Git，绝不跨音箱复用声学标定参数。
 ```
 
 ---
@@ -427,6 +432,7 @@ docker run -d \
 1. 检查 `http://192.168.1.10:8930/api/v0/auth`、确认 Core 已开启 `HM_GATEWAY_ALLOW_LAN=1` 监听 `:8932` 且开放 UDP `:8933` 发现广播。
 2. 按我的设备形态推荐对应 APK（64 位手机选 `full-arm64`，32 位 86 墙面屏/老平板选 `universal`，仅遥控选 `slim`）。
 3. 若需要从源码本地编译，请执行 `./tools/test_jvm.sh` 与 `./tools/build_apk.sh`（对外发布时请务必配置独立正式签名 Keystore 环境变量，不要使用调试口令证书）。
+4. 安装完成后验证：App 扫描/连接到 `http://192.168.1.10:8930`（设备页显示本 Core 在线）、说一次唤醒词能触发应答、一条 Home Assistant 指令完成后有真实状态回读。绝不把真实令牌或 IP 提交到 Git。
 ```
 
 ---
@@ -474,30 +480,57 @@ docker run -d \
 4. **配置**：浏览器打开 `http://<R1_IP>:8930/` 配置 ASR / LLM / TTS——节点即可独立完成唤醒、对话与 Home Assistant 控家。
 5. **开机自启**：前台 `CoreHostService` + `CoreBootReceiver` 从 `nativeLibraryDir` 直接执行 `libhmcore.so` 并监督守护，数据存应用私有目录；`rustls` + `webpki-roots` 保证 Android 5.1 过期系统 CA 下现代 TLS 依旧可用。
 
+#### R1 常规安装全流程（端到端，`tools/provision_r1.py`）
+
+R1 的常规安装只需一条命令脚本：**[yes999zc/home-mate-gateway-android](https://github.com/yes999zc/home-mate-gateway-android)** 仓库的 `tools/provision_r1.py`（随即将发布的 `v2.6.0` 提供——在此之前请按 [`docs/android-standalone-core.zh-CN.md`](docs/android-standalone-core.zh-CN.md) 中的手动 `app_process` 步骤操作）。脚本会安装**两个 APK**——单机伴侣核心（`homes.mymate.core`）与 Android 网关（`homes.mymate.gateway`）——并把网关配对到设备本体的 Core：
+
+1. **前置条件**：
+   - 一台**原厂、未 Root 的斐讯 R1**，已在 R1 设置（网络/开发者选项）里开启 **ADB over Wi-Fi**，并与电脑同一局域网。
+   - 一台装有 `adb`（Android platform-tools）的 Mac/PC，`adb version` 可用。
+   - 本地准备好两个 APK 文件：**伴侣核心**（`companion/android-core/`，`armeabi-v7a`，用 `./tools/build_android_core_apk.sh --abi armeabi-v7a` 自行编译；源码已在本仓，构建脚本与预编译 APK 随即将发布的 `v0.6.0` 提供）与 **Android 网关**（`universal`，从网关仓下载或自行编译）。
+2. **连接**：`adb connect <R1_IP>:5555`（R1 的 ADB over Wi-Fi 端口），用 `adb devices -l` 确认设备在线。
+3. **执行脚本**：`python3 tools/provision_r1.py --ip <R1_IP> --device-id r1-study --core-host 127.0.0.1 --room "书房"`（按 `v2.6.0` 的 R1 指南把脚本指向你的两个 APK 文件）。脚本随后按顺序执行：
+   - **装前卫生检查**：清理 `/data/local/tmp` 里的旧版 Home Mate APK、强制停止 `homes.mymate.core` 与 `homes.mymate.gateway`，并检查 `/data` 剩余空间（`df`）。
+   - **局域网 HTTP 拉取 APK——不做大文件 `adb push`**：脚本把两个 APK 通过局域网 HTTP 提供下载，并推送一个内置的小体积 **downloader DEX** 到 R1，由它自行拉取 APK（原厂 R1 `adbd` 处理大文件推送容易失败）。
+   - **后台分离式安装 + 轮询结果**：经 `app_process` 调用 `pm install`（原厂 R1 `adbd` 禁止裸 `pm install`）后台执行，并轮询直到拿到安装结果。**上一次安装仍在进行时，绝不重复下发 `pm install`。**
+   - **开机自启**：`CoreBootReceiver` + 前台 `CoreHostService` 立即拉起节点，并在每次重启后自动运行。
+   - **版本回读**：查询两个包（`homes.mymate.core` / `homes.mymate.gateway`）并校验已安装版本与你提供的 APK 一致。
+   - **稳定设备 id**：`--device-id r1-study` 写入系统 settings 存储，重装也不丢（不再产生孤儿 `android-rk322x-box-*` 设备行）。
+4. **验证与配置**：浏览器打开 `http://<R1_IP>:8930/`——`/api/v0/status` 应显示 `"profile":"phicomm-r1"` 且网关已连上回环 `127.0.0.1:8932`——然后按下文**首次控制台配置**完成 ASR / LLM / TTS（与 Home Assistant）配置。
+
 #### 让 AI 编程助手部署 R1 单机独立伴侣核心
 ```text
-请帮我把 Home Mate 单机独立伴侣核心（https://github.com/yes999zc/home-mate 的 companion/android-core/）部署到我的斐讯 R1 音箱（192.168.1.60，ADB over Wi-Fi 可达，原厂固件，未 Root）：
-1. 从 https://github.com/yes999zc/home-mate 克隆源码构建伴侣 APK：`./tools/build_android_core_apk.sh --abi armeabi-v7a`（闲置手机/平板用 --abi universal），并核验输出的 SHA256SUMS.txt（构建脚本随即将发布的 `v0.6.0` 提供）。
-2. 在 R1 上安装 APK（按 docs/android-standalone-core.zh-CN.md 的 app_process `pm install` 变通方式），并启动 homes.mymate.core/.CoreMainActivity。
-3. 把设备内置 Android 网关指向回环：python3 ../home-mate-gateway-android/tools/provision_r1.py --ip <R1_IP> --skip-install --skip-prep --no-verify --core-host 127.0.0.1 --room "书房"（provision_r1.py 随即将发布的网关 `v2.6.0` 提供）。
-4. 验证 http://<R1_IP>:8930/ 可打开、/api/v0/status 显示 "profile":"phicomm-r1" 且网关已连上 127.0.0.1:8932，然后引导我配置 ASR/LLM/TTS。
-5. 绝不解锁回环网关锁、绝不提交真实令牌/签名证书；除非我明确要求开启「允许局域网网关」，伴侣核心保持本地全合一节点形态。
+请帮我把 Home Mate 单机独立伴侣核心部署到我的斐讯 R1 音箱：
+【请先替换下方示例信息为你的实际情况】
+- R1 局域网 IP：192.168.1.60（原厂固件，未 Root，已在 R1 设置里开启 ADB over Wi-Fi）
+- adb：电脑已装 Android platform-tools（`adb version` 可用），电脑与 R1 同一局域网
+- APK 文件：伴侣核心 APK（companion/android-core，armeabi-v7a）+ Android 网关 APK（universal），从源码编译或下载 Release 产物（预编译 APK 随即将发布的 Core v0.6.0 / 网关 v2.6.0 提供）
+- 期望设备 id 与房间：r1-study / "书房"
+- 部署形态：单机独立全合一——网关经回环 127.0.0.1:8932 配对设备本体的 Core
+
+请严格按以下全流程安全执行：
+1. 预检：执行 `adb connect 192.168.1.60:5555`，确认 `adb devices -l` 里出现该设备（斐讯 R1 / RK3229），并用 `adb -s 192.168.1.60:5555 shell df -k /data` 检查剩余空间。严禁刷机、解锁、Root——本流程只安装普通 APK。
+2. 用官方脚本安装与配机：执行 `python3 ../home-mate-gateway-android/tools/provision_r1.py --ip 192.168.1.60 --device-id r1-study --core-host 127.0.0.1 --room "书房"`（按 v2.6.0 的 R1 指南把脚本指向我的两个 APK 文件；provision_r1.py 随即将发布的网关 v2.6.0 提供——在此之前请按 docs/android-standalone-core.zh-CN.md 的手动 app_process 步骤操作）。让脚本完成装前卫生检查（清理旧 APK、强制停止 homes.mymate.core/.gateway、df /data 检查）、经内置 downloader DEX 走局域网 HTTP 拉取 APK（不做大文件 adb push）、后台 app_process `pm install` 并轮询结果。上一次 `pm install` 仍在进行时，绝不重复下发安装指令——必须先等到轮询结果。
+3. 验证安装与自启：回读两个包的版本（`adb -s 192.168.1.60:5555 shell dumpsys package homes.mymate.core | grep versionName`，再对 homes.mymate.gateway 执行同样命令），确认与我提供的 APK 版本一致；将 R1 重启一次，确认节点自动拉起（CoreBootReceiver）且 `http://192.168.1.60:8930` 重新返回 HTTP 200。
+4. 验证配对与身份：`curl http://192.168.1.60:8930/api/v0/status` 必须显示 `"profile":"phicomm-r1"`、网关已连上 127.0.0.1:8932、设备 id 为 `r1-study`（该 id 必须跨重装保持——绝不留下孤儿 `android-rk322x-box-*` 设备行）。
+5. 引导我在 `http://192.168.1.60:8930` 完成首次配置（ASR/LLM/TTS、可选 S2S 全双工卡片、Home Assistant），并配对家庭管理员令牌（保存在 Git 之外，chmod 600）。安全规则：绝不关闭回环网关锁（`HM_GATEWAY_LOCK_LOOPBACK=1`）、绝不擅自开启「允许局域网网关」；绝不把真实 IP、令牌或签名证书提交到 Git；绝不跨 R1 复制声学标定参数；绝不刷写任何分区。
 ```
 
 ---
 
-## 首次控制台配置：LLM / ASR / TTS 与唤醒词速查
+## 首次控制台配置：LLM / ASR / TTS / S2S 全双工与唤醒词速查
 
-音箱或 NAS Core 启动后，访问 `http://<Core_IP>:8930` 进入 **「服务 / Services」** 页面配齐三项服务（尤其是 **128 MB LX06 `--thin` / `--standalone-asr`** 模式不跑本地 `hm-kws`，唤醒完全依赖 **VAD → ASR 识别文字 → 匹配唤醒词**，必须先配通 ASR 才能唤醒）：
+音箱或 NAS Core 启动后，访问 `http://<Core_IP>:8930` 进入 **「服务 / Services」** 页面配齐 LLM / ASR / TTS 三项服务（尤其是 **128 MB LX06 `--thin` / `--standalone-asr`** 模式不跑本地 `hm-kws`，唤醒完全依赖 **VAD → ASR 识别文字 → 匹配唤醒词**，必须先配通 ASR 才能唤醒）；第四张可选卡片用于配置 **S2S 实时语音模型**，解锁按需全双工语音对话：
 
 | 服务卡片 | 允许填写的 `provider` 值 | `base_url` 填写规则（避免 `http 404`） | 可直接照抄示例 |
 | :--- | :--- | :--- | :--- |
 | **语音识别（ASR）** | **`openai-asr`**（支持任意 OpenAI 兼容 `/v1/audio/transcriptions` 接口）或 `mock` | **必须以 `/v1` 结尾**——后端自动拼接 `/audio/transcriptions`（切勿漏 `/v1`，也不要重复粘 `/audio/transcriptions`） | `provider`：`openai-asr`<br/>`base_url`：`https://api.siliconflow.cn/v1`（硅基流动国内直连；或 OpenAI `https://api.openai.com/v1` / Groq / 本地 oMLX `http://<IP>:<端口>/v1`）<br/>`model`：`FunAudioLLM/SenseVoiceSmall`（或 `whisper-1`） |
 | **语音合成（TTS）** | **`volc`**（火山引擎 / 豆包 `seed-tts-2.0`，中文推荐）<br/>**`omni`**（任意 OpenAI 兼容 `/v1/audio/speech` 且支持返回 WAV 的接口，兼容别名 `openai_compat`）<br/>或 `mock` | - 选 `volc`：`base_url` 与 `model` **可留空**（自动用官方 `seed-tts-2.0` 地址）<br/>- 选 `omni`：**必须以 `/v1` 结尾**（后端自动拼 `/audio/speech`） | **火山豆包**：`provider`：`volc`，`base_url`/`model` 留空，`voice`：`zh_female_xiaohe_uranus_bigtts`，`API 密钥` 填火山 `X-Api-Key`<br/>**OpenAI 兼容**：`provider`：`omni`，`base_url`：`https://api.siliconflow.cn/v1`（或 `https://api.openai.com/v1`），`model`：`FunAudioLLM/CosyVoice2-0.5B`（或 `tts-1`），`voice`：`FunAudioLLM/CosyVoice2-0.5B:alex`（或 `alloy`） |
 | **对话模型（LLM）** | 任意 OpenAI 兼容标识（如 `deepseek` / `openai` / `siliconflow` / `ollama`） | 填写接口根地址（通常以 `/v1` 结尾），不要重复填写 `/chat/completions` | `provider`：`deepseek`，`base_url`：`https://api.deepseek.com/v1`，`model`：`deepseek-chat` |
+| **全双工实时语音对话（`S2S`，可选）** | **火山豆包实时语音 3.0（`1.2.6.1`）**或任意 **OpenAI Realtime 兼容**实时接口 | 按 S2S 卡片字段填写（按需填 `provider` / `base_url` / `model` / `api_key`）：火山豆包实时语音可直接用官方实时接口默认地址；OpenAI Realtime 兼容服务填写自己的 `base_url` + `api_key` | 说 **「开启聊天模式」/「开启全双工」** 进入（或在 Web 控制台 / Android App 切换双工）；用 `system.duplex_reading` 查看实时状态，说 **「退下吧」** 退回——日常语音保持 **默认半双工** |
 
 > **默认唤醒词与验证步骤**：
-> 1. 在每张卡片填写完毕后依次点 **「保存」→「测试连接」**，确认三项全部出现绿色 `✓`。
+> 1. 在每张已配置卡片填写完毕后依次点 **「保存」→「测试连接」**，确认出现绿色 `✓`。
 > 2. 进入左侧 **「交互 / Interaction」** 页面查看或自定义唤醒词（全新默认唤醒词为 **`你好小瑞`**，可改为 `你好高达` 等）。
 > 3. 在 **「状态 / Status」** 或 **「设备 / Devices」** 页确认音箱网关在线，对着音箱说出唤醒词即可开始对话！
 
