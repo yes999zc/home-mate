@@ -1337,11 +1337,22 @@ impl VoicePipeline {
                                 crate::lock_or_recover(&self.settings, "voice.settings")
                                     .effective_for(device)
                                     .proactive_asr_wake;
+                            let mut asr_verify_armed = false;
                             if let Some(st) =
                                 crate::lock_or_recover(&self.states, "voice.states").get_mut(device)
                             {
                                 st.keyword_ignored += 1;
                                 st.mic_counters.kws_suspect_dropped += 1;
+                                let can_arm = !proactive
+                                    && st.input.as_ref().is_some_and(|i| {
+                                        i.valid(st) && !i.recognizing && i.eligibility == "pending"
+                                    });
+                                if can_arm {
+                                    if let Some(i) = st.input.as_mut() {
+                                        i.eligibility = "asr_verify";
+                                        asr_verify_armed = true;
+                                    }
+                                }
                             }
                             self.note(
                                 "kws_suspect_wake_dropped",
@@ -1354,6 +1365,7 @@ impl VoicePipeline {
                                     "wake_dur_ms": acoustics.wake_dur_ms,
                                     "lag_ms": lag_ms,
                                     "proactive_asr_wake": proactive,
+                                    "asr_verify": asr_verify_armed,
                                 }),
                             );
                             return;

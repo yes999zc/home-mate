@@ -39,16 +39,38 @@ HM_ANDROID_KEY_PASS_FILE=/path/to/key.pass \
 
 ## 斐讯 R1 单机一体化部署
 
-```bash
-# 1. 安装独立 Core 伴侣包并启动（原厂 R1 adbd 会拦截直接 pm install，改用 app_process 调用 Pm）
-adb -s <R1_LAN_IP>:5555 push build/android-core/apk/HomeMate-Core-v*-android-armeabi-v7a.apk /data/local/tmp/hm-core.apk
-adb -s <R1_LAN_IP>:5555 shell "CLASSPATH=/system/framework/pm.jar app_process /system/bin com.android.commands.pm.Pm install -r /data/local/tmp/hm-core.apk && rm -f /data/local/tmp/hm-core.apk"
-adb -s <R1_LAN_IP>:5555 shell "am start -n homes.mymate.core/.CoreMainActivity"
+### 推荐方式：一键双击向导 / `provision_r1.py`（1 秒 ADB + 纯 HTTP `BootInstaller`）
 
-# 2. 将 R1 网关指向本机回环 127.0.0.1
+新手可直接使用 `home-mate-gateway-android` 中的双击向导（macOS 双击 `tools/install_r1_macos.command`，Windows 双击 `tools/install_r1_windows.bat`），或在终端运行一条命令完成 Core + Gateway 双包安装、配置回环 `127.0.0.1` 与自动断开 ADB：
+
+```bash
+# 1. 自动从 GitHub Releases 下载并校验最新 Core + Gateway APK（--core-host 自动默认 127.0.0.1）
 python3 ../home-mate-gateway-android/tools/provision_r1.py \
-  --ip <R1_LAN_IP> --skip-install --skip-prep --no-verify \
-  --core-host 127.0.0.1 --room "书房"
+  --discover --auto-download --room "书房"
+
+# 2. 或使用本地刚构建好的 APK（传入 --core-apk 时 --core-host 自动默认 127.0.0.1）
+python3 ../home-mate-gateway-android/tools/provision_r1.py \
+  --ip <R1_LAN_IP> \
+  --core-apk build/android-core/apk/HomeMate-Core-v*-android-armeabi-v7a.apk \
+  --gateway-apk ../home-mate-gateway-android/build/outputs/apk/HomeMate-Gateway-*-universal.apk \
+  --room "书房"
 
 # 3. 浏览器打开 http://<R1_LAN_IP>:8930/ 完成 ASR / LLM / TTS 配置
+```
+
+`provision_r1.py` 仅用 1 秒 ADB 推送约 25 KB 的微型引导器 `hm-dl.dex`，收到 HTTP `phase=hello` 后立即 `adb disconnect`，后续断点续传下载、SHA-256 校验、顺序 `pm install -r`、启动 `CoreMainActivity` 与网关配对均 100% 走局域网纯 HTTP，彻底避开原厂 R1 单线程 `adbd` 推送大包卡死问题；若旧包签名冲突，追加 `--uninstall-on-sig-mismatch` 即可自动恢复。
+
+### 手动兜底方案（仅用于无 `provision_r1.py` 的排障场景）
+
+> **重要（原厂 R1 `adbd` 可靠性）**：请勿在原厂 R1（Android 5.1.1）上使用前台 `adb install -r` 或 `nohup`。`adbd` 为单线程事件循环且会在断连时杀死随会话启动的子进程（`nohup` 无法存活，前台 `adb install -r` 极易卡死超过 5 分钟）。手动排障时请始终采用 `trap '' HUP` 脱机 `pm install` + `pm.rc` 轮询模式；若 `adbd` 出现间歇 `error: closed`，循环执行 `adb disconnect <R1_LAN_IP>:5555 && adb connect <R1_LAN_IP>:5555` + `adb shell echo alive` 探测，通常 30–60 秒内自愈，结束后务必执行 `adb disconnect <R1_LAN_IP>:5555` 以免阻塞 Web-OTA。
+
+```bash
+# 1. 推包并以 trap '' HUP 脱机安装独立 Core 伴侣包（轮询 pm.rc）
+adb -s <R1_LAN_IP>:5555 shell "mkdir -p /data/local/tmp/hm-ota && rm -f /data/local/tmp/hm-ota/hm-core.apk /data/local/tmp/hm-ota/pm.out /data/local/tmp/hm-ota/pm.rc"
+adb -s <R1_LAN_IP>:5555 push build/android-core/apk/HomeMate-Core-v*-android-armeabi-v7a.apk /data/local/tmp/hm-ota/hm-core.apk
+adb -s <R1_LAN_IP>:5555 shell "trap '' HUP; ( CLASSPATH=/system/framework/pm.jar app_process /system/bin com.android.commands.pm.Pm install -r /data/local/tmp/hm-ota/hm-core.apk > /data/local/tmp/hm-ota/pm.out 2>&1; echo \$? > /data/local/tmp/hm-ota/pm.rc ) </dev/null >/dev/null 2>&1 &"
+# 每 3 秒轮询直到 pm.rc 出现（0 且 pm.out 含 Success），再清理并启动：
+adb -s <R1_LAN_IP>:5555 shell "cat /data/local/tmp/hm-ota/pm.rc 2>/dev/null; cat /data/local/tmp/hm-ota/pm.out 2>/dev/null"
+adb -s <R1_LAN_IP>:5555 shell "rm -f /data/local/tmp/hm-ota/hm-core.apk /data/local/tmp/hm-ota/pm.out /data/local/tmp/hm-ota/pm.rc && am start -n homes.mymate.core/.CoreMainActivity"
+adb disconnect <R1_LAN_IP>:5555
 ```

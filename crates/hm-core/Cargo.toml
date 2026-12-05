@@ -47,6 +47,10 @@ libc = "0.2"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# R1 wedge fix (2026-12-05): log writes must never block a tokio worker on a
+# full stdout pipe (companion-spawned child, undrained pipe). MIT licensed;
+# registered in docs/commercial-licensing.md.
+tracing-appender = "0.2"
 # M12a-1 (2026-11-15): AEAD at rest for the secrets table. No `getrandom`
 # feature: nonces come from /dev/urandom through vault.rs like every other
 # 32-byte secret on this device, and the crate's OS-RNG glue is dead weight in
@@ -55,3 +59,7 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+# Lock-order regression tests only (tests/ota_lock_order.rs): the OS-thread
+# status poller must survive even a fully wedged tokio runtime. Test builds
+# unify features; the production binary keeps the lean feature set.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }

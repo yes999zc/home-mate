@@ -11,6 +11,14 @@ pub const MAX_CONFIG_FRAME_BYTES: usize = 64 * 1024;
 /// has, and its block hash (hence its loaded vocabulary) does not move.
 pub const KWS_INTENTS_CAPABILITY: &str = "kws_intents";
 
+/// Contract v0.36: a gateway-descriptor capability. A gateway that declares it
+/// accepts the `ota_upgrade` command frame and answers with `ota_progress`
+/// facts, installing the APK it downloads from the URL the core hands it.
+/// Core never sends `ota_upgrade` to a device without this declaration — an
+/// older gateway would skip the unknown runtime frame silently (the logged-
+/// and-skipped runtime rule), which must never read as success.
+pub const OTA_SELF_INSTALL_CAPABILITY: &str = "ota_self_install";
+
 /// Contract v0.33: the KWS input gain the LOADED spotter says it applies, read
 /// off the ready line a gateway forwards in `kws_report.detail`
 /// (`ready in 1200ms (threshold=0.20 score=2.50 kws_gain=2.50)`); `None` when
@@ -769,6 +777,27 @@ pub enum GatewayFrame {
         #[serde(default)]
         ts: u64,
     },
+    /// Contract v0.36: progress fact from a gateway that declares
+    /// `ota_self_install`, while it downloads/verifies/installs the APK the
+    /// core handed it in `ota_upgrade`. The wire frame names no device: a
+    /// gateway connection in this product owns exactly one unit, so the core
+    /// attributes the fact through the owning connection (multi-device
+    /// connections with several in-flight OTAs record the fact as
+    /// unattributable instead of guessing). The gateway NEVER sends `done` —
+    /// the core derives "已上线" from the gateway package version_code
+    /// readback on the post-install reconnect (`Hello.gateway_version_code`,
+    /// additive optional field). `percent` is 0..=100 or null; `error` is a
+    /// short reason or null; `version_code` is the gateway's own readback or
+    /// null. A "failed" stage carries the reason in `error`.
+    OtaProgress {
+        stage: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        percent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version_code: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1035,6 +1064,21 @@ pub enum CoreFrame {
         device: String,
         task_id: String,
     },
+    /// Contract v0.36: hand a capable gateway (`ota_self_install`) the APK it
+    /// should silently self-install. `url` is a one-time, device-bound, TTL-
+    /// limited download served by the core's HTTP server, built on the host
+    /// the gateway actually used to reach the core (loopback stays loopback);
+    /// `sha256` is the 64-char lowercase digest of the cached artifact; the
+    /// gateway answers with `ota_progress` facts — never a `done` (the core
+    /// derives completion from the version_code readback on reconnect).
+    /// Routing is by the device's owning connection (`send_to_device`), so
+    /// the wire frame carries no device field, per the fixed contract.
+    /// Sent ONLY to devices whose descriptor declares `ota_self_install`.
+    OtaUpgrade {
+        url: String,
+        sha256: String,
+        version_code: u32,
+    },
 }
 
 /// One peaking band of the output tone (mirrors the gateway's `EqBand`).
@@ -1061,6 +1105,10 @@ pub enum DeviceEvent {
         generation: u64,
         aec_tail_ms: Option<u32>,
         profile_version: Option<String>,
+        /// Contract v0.36: `Hello.gateway_version_code` captured at handshake
+        /// time so `OtaService` can derive completion without a TOCTOU lookup
+        /// against `hub.state`.
+        gateway_version_code: Option<u32>,
     },
     DeviceLeft {
         device: String,
@@ -1327,5 +1375,15 @@ pub enum DeviceEvent {
         active_values: Option<serde_json::Value>,
         evidence: Option<serde_json::Value>,
         ts: u64,
+    },
+    /// Contract v0.36: gateway OTA progress attributed to its owning
+    /// connection's device (see `GatewayFrame::OtaProgress`). Consumed by the
+    /// core-side per-device OTA state machine (`crate::ota::OtaService`).
+    OtaProgress {
+        device: String,
+        stage: String,
+        percent: Option<u8>,
+        error: Option<String>,
+        version_code: Option<u32>,
     },
 }

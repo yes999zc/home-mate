@@ -1485,6 +1485,65 @@ POST /api/v0/session/close  { "device": "dot2-d", "generation": 7 }
 7. **可解释**：每次接纳/拒绝写 `input_admission{session_generation, input_id, decision, reason, credits}`；
    页面能回答"谁开的窗、还剩几次、何时到期、上次为什么被拒"。
 
+### 控制台驱动的网关 APK 静默升级（v0.36，2026-12-05）
+
+```jsonc
+// 核心→网关命令帧（仅发给 descriptor 声明 `ota_self_install` 的设备；永不按品牌/型号判断）
+ota_upgrade  { "type":"ota_upgrade", "url":"<一次性下载地址>", "sha256":"<64位小写hex>",
+               "version_code":<u32> }   // 无 device 字段：按设备所属连接路由
+// 网关→核心事实帧（连接归属；网关从不发 done）
+ota_progress { "type":"ota_progress", "stage":"downloading|verifying|installing|failed",
+               "percent":<0..100|null>, "error":"<短因|null>", "version_code":"<u32|null>" }
+// 网关 Hello 附加可选字段（加法兼容；旧网关不报即无读回）
+Hello { …, "gateway_version_code": <u32> }
+```
+
+- **目标**：首装之后，R1（Android 网关）的全部升级只在核心 Web 控制台完成——无电脑、无 adb。
+  核心新增：在线渠道 check/fetch、本地上传（软路由模式）、一次性鉴权下载地址、`ota_upgrade`
+  命令、`ota_progress` 事实、每设备状态机与控制台升级卡片（双语）。
+- **done 的推导**：网关**从不发送 done**。包替换重启网关后重连，核心比对 `Hello.gateway_version_code`
+  与下发目标：`>=` 目标 → `done`（已上线）；`<` 目标 → `failed`（带两个版本号）。无该字段的旧网关
+  不会有读回，只能等 5 分钟静默超时并以明确原因 `failed`——同一批次发布的可用网关都会上报。
+- **状态机**（内存态，核心重启后回到 idle，可接受）：`idle → preparing(签发URL) → pushing(帧入队) →
+  device_downloading → device_verifying → device_installing → awaiting_reboot（设备掉线＝重启事实）→
+  done`；任何状态可入 `failed{reason}`；任一非终态静默 >5 min 由清扫判 `failed`（含 reason）。
+- **一次性下载**：`GET /ota/file/{token}`（非 /api 路径，token 即凭据）：单次有效、TTL 10 min、
+  绑定签发设备**及其网关连接的拨入 peer IP**（签发时记录；下载侧能看到请求方 IP 时强制比对，
+  不一致一律 404，token 不被消费；进程内无 ConnectInfo 的测试服务器退化为仅设备绑定）。
+  未知/过期一律 404。URL 主机取网关**实际拨入地址**（standalone 环回保持环回，
+  household 用 LAN IP）；端口取 `HM_BIND`（默认 8930）。另：`/api/v0/ota` 的变更类路由
+  （channel PUT/check/fetch、artifacts 上传、devices/{id}/ota/apply）与 firmware/fleet-push
+  同类——未配对的私网 LAN 端必须先配对 token（401）；`GET /ota/channel` 与 `GET .../ota/status`
+  保持只读类可用。
+- **管理 API**（与 `/api/v0` 同一 Bearer 门）：
+  `GET/PUT /api/v0/ota/channel`（渠道 version.json 地址；持久化 config `ota.channel_url`）；
+  `POST /api/v0/ota/channel/check`（只取 version.json，不下载 apk）；
+  `POST /api/v0/ota/channel/fetch`（流式下载＋SHA-256 校验＋大小核对→入缓存；
+  与 version.json 不符即拒并清理半成品）；
+  `POST /api/v0/ota/artifacts`（multipart 上传 .apk；≤64 MiB；校验 ZIP 魔数＋含
+  `AndroidManifest.xml`＋二进制 AXML 内包名 `homes.mymate.gateway` 字节扫描（UTF-16LE 与 ASCII
+  双编码，分块携带 overlap；无 aapt，约定的扫描方案）→ 内容寻址入缓存）；
+  `POST /api/v0/devices/{id}/ota/apply {artifact_id, version_code?}`（409＝无能力/未连接/已有升级
+  在途；上传包无 version_code 时必须补填）；`GET /api/v0/devices/{id}/ota/status`。
+- **version.json 形状**：`{"version":"x.y.z","version_code":<u32>,"url":"<直链apk>","sha256":"<hex>",
+  "size":<字节>}`——自建镜像与 GitHub Release 附带的静态文件同一形状，无特殊 GitHub API 模式。
+- **缓存**：`<data_dir>/ota-cache/`，按 sha256 内容寻址（`<sha>.apk`＋`<sha>.meta.json` 元数据），
+  LRU 上限默认 256 MiB（超限按 mtime 淘汰最旧，含登记表项）。
+- **续传契约（Android 网关 Range 续传）**：`ota_upgrade` 因传输失败（如 `download_failed`）告 `failed`
+  后，核心**不自动重发**（无法区分传输故障与网关侧拒绝包）；重试＝控制台卡片上的用户动作
+  「重试升级」＝**对同一 artifact 再次 apply**：同一 sha256＋同一 version_code、**新签发的一次性 URL**
+  （token 单次有效是核心侧安全属性，URL 逐次变化）。网关的断点续传 sidecar **必须按 sha256 键控**，
+  不得按 URL 键控，否则续传永不命中（内容不匹配时网关照常删除 .part，不变）。
+- **兼容性**：两帧均为加法扩展。旧核心对未知 `type` 的运行时帧按既定规则**记录日志并跳过**（永不
+  致命）；旧网关同样如此，且核心只对声明 `ota_self_install` 的设备发 `ota_upgrade`——被静默跳过的
+  帧绝不能被读作成功，因此能力门是唯一发放条件。多设备连接上的 `ota_progress` 归属：连接只含一台
+  设备时归属之；否则记 `ota_progress_unattributed`（不猜）。serde `Option` 字段同时接受键缺失与
+  显式 null（Android 侧恒发四键带 null）。
+- **控制台**：设备详情升级卡片按能力三态——有 `ota_self_install`：渠道（保存/检查/下载到缓存）、
+  本地上传（拖拽）、缓存包选择、`version_code` 补填、推送、实时进度（下载中→校验中→安装重启中→
+  已上线，含百分比与失败原因、重试）；Android 无该能力：仅降级说明与缓存包清单（核心不会向其推送）；
+  其余设备：卡片隐藏。中英文案齐全，双语同批。
+
 ## 三、工具合同 v0（大脑 ↔ 工具层）
 
 ```jsonc

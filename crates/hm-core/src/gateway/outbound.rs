@@ -220,6 +220,7 @@ impl OutboundSender {
             | CoreFrame::ConfigStateGet { .. }
             | CoreFrame::ConfigValidate { .. }
             | CoreFrame::ConfigApply { .. }
+            | CoreFrame::OtaUpgrade { .. }
             | CoreFrame::DismissImage { .. } => OutboundTier::Control,
             CoreFrame::DisplayImage { .. } => OutboundTier::Media,
             CoreFrame::Play { channel, .. } | CoreFrame::PlayBegin { channel, .. }

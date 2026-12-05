@@ -460,13 +460,19 @@ async fn bug1_wake_slice_cursor_race_under_arbitration_admits_command() {
             l2_passed: Some(true),
         })
         .unwrap();
-    // During the 200 ms arbitration wait, gateway flushes 3 quiet preroll blocks
+    // During the arbitration wait, gateway flushes 3 quiet preroll blocks
     // followed by 6 loud command blocks -> `speech_start_cursor = 4 > cut_cursor + 1`.
     tokio::time::sleep(Duration::from_millis(40)).await;
     dot2_a.send_pcm_blocks(DOT2_ID, &mut seq, 3, 0);
     dot2_a.send_pcm_blocks(DOT2_ID, &mut seq, 6, 18_000);
-    // Wait for arbitration (200 ms) to finish and call `arm_wake_slice`.
-    tokio::time::sleep(Duration::from_millis(260)).await;
+    // Wait for the arbitration window to close and `arm_wake_slice` to land
+    // (decision ≈ WINDOW_MS after the keyword, plus scheduler margin) BEFORE
+    // closing the segment: the hangover must not end the capture while the
+    // round is still in flight, or the slice never arms and the command is
+    // swallowed by the whole-segment transcript. Derived from the constant so
+    // a future window change cannot silently rot this race again.
+    let settle_ms = 40 + hm_core::arbitration::WINDOW_MS as u64 + 120;
+    tokio::time::sleep(Duration::from_millis(settle_ms)).await;
     // Now close the segment with quiet hangover blocks.
     dot2_a.send_pcm_blocks(DOT2_ID, &mut seq, 10, 0);
 

@@ -41,6 +41,7 @@ import DisplayImageCard from '../components/device/DisplayImageCard.vue'
 import MicCard from '../components/device/MicCard.vue'
 import AcousticsCard from '../components/device/AcousticsCard.vue'
 import ReminderCard from '../components/device/ReminderCard.vue'
+import OtaCard from '../components/device/OtaCard.vue'
 import FirmwareCard from '../components/device/FirmwareCard.vue'
 
 const loadingFirst = computed(() => !mode.value && loading.value)
@@ -128,6 +129,10 @@ const toneCapable = computed(() => supportsCoreTone(selectedGateway.value?.capab
           />
           <LedCard :device="selected" :gateway-device="selectedGateway" />
           <ReminderCard :key="`rem-${selected.device}`" :device="selected" :devices="devices" />
+          <!-- Contract v0.36: console-driven silent upgrade. The card gates
+               itself (capable → full loop; Android without the capability →
+               fallback note; other devices → renders nothing). -->
+          <OtaCard :key="`ota-${selected.device}`" :device="selected" :gateway-device="selectedGateway" />
           <MicCard v-if="advancedMode" :device="selected" :gateway-device="selectedGateway" />
           <AcousticsCard v-if="advancedMode" :key="`ac-${selected.device}`" :device="selected" />
         </section>

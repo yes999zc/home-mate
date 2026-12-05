@@ -1163,11 +1163,15 @@ impl VoicePipeline {
                 );
             }
             DeviceEvent::ConfigState { .. } | DeviceEvent::ConfigReceipt { .. } => {}
+            // Contract v0.36: consumed by the OtaService state machine, not
+            // by the voice pump.
+            DeviceEvent::OtaProgress { .. } => {}
             DeviceEvent::DeviceJoined {
                 device,
                 generation,
                 aec_tail_ms,
                 profile_version,
+                ..
             } => {
                 {
                     let mut states = crate::lock_or_recover(&self.states, "voice.states");

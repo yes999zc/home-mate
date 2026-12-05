@@ -18,6 +18,8 @@
 //! validity stays in the TaskRegistry; the model never sees mode writes.
 
 mod announce;
+#[cfg(test)]
+mod asr_verify_tests;
 mod barge;
 #[cfg(test)]
 mod d1_tests;
@@ -1567,7 +1569,16 @@ impl VoicePipeline {
         let sovereignty = Arc::new(crate::sovereignty::RoomSessionDomain::new());
         // M6b: the journal is started BEFORE the struct so the very first
         // events of this process are on disk with the same epoch.
-        let events_file = crate::voice_events::VoiceEventJournal::start(&data_dir, started_ms);
+        let journal_limits = if crate::profile::RuntimeProfile::from_env().is_low_ram() {
+            crate::voice_events::JournalLimits::low_ram()
+        } else {
+            crate::voice_events::JournalLimits::default()
+        };
+        let events_file = crate::voice_events::VoiceEventJournal::start_with_limits(
+            &data_dir,
+            started_ms,
+            journal_limits,
+        );
         Arc::new(Self {
             hub,
             store,
@@ -1711,6 +1722,13 @@ impl VoicePipeline {
             Some(j) => j.stats(),
             None => json!({ "available": false, "why": "journal directory could not be created" }),
         }
+    }
+
+    pub fn default_export_limit(&self) -> usize {
+        self.events_file
+            .as_ref()
+            .map(|j| j.default_export_limit())
+            .unwrap_or(crate::voice_events::EXPORT_DEFAULT_LIMIT)
     }
 
     /// M6b: export the journal. See `VoiceEventJournal::export` for the

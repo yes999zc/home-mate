@@ -56,9 +56,9 @@ pub const LOUDER_DB: f32 = 3.0;
 pub const MIN_LOUDNESS_EVIDENCE_DBFS: f32 = -50.0;
 /// Minimum near-end SNR (dB) required for a claim's loudness to be trusted.
 pub const MIN_SNR_DB: f32 = 6.0;
-/// How long a node waits for peer claims before acting (200 ms, plus late
+/// How long a node waits for peer claims before acting (320 ms, plus late
 /// claims up to [`COALESCE_MS`] via [`Arbiter::late_claims`]).
-pub const WINDOW_MS: u64 = 200;
+pub const WINDOW_MS: u64 = 320;
 
 /// One node's report of hearing the wake phrase.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -374,6 +374,9 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
                     .map(str::trim)
                     .is_none_or(str::is_empty)
             }));
+    // Cross-profile claims can compare loudness once every peer in the group
+    // has an explicitly calibrated mic gain (`calibrated == true`).
+    let effective_profile_mismatch = profile_mismatch && !group.iter().all(|c| c.calibrated);
 
     let loudness_eligible = |c: &Claim| -> Option<f32> {
         if c.clipped {
@@ -402,7 +405,7 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
         }
     };
 
-    let mut levels: Vec<(&Claim, f32, f32)> = if profile_mismatch {
+    let mut levels: Vec<(&Claim, f32, f32)> = if effective_profile_mismatch {
         Vec::new()
     } else {
         group
@@ -519,18 +522,18 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
         .collect();
     let sole_contender_vs_blocked_passives =
         contending_levels.len() == 1 && all_others_blocked_passive(&contending_levels[0].0.device);
-    let mut incomplete_evidence = profile_mismatch
+    let mut incomplete_evidence = effective_profile_mismatch
         || levels.len() < 2
         || (contending_levels.len() < 2 && !sole_contender_vs_blocked_passives);
 
     // 3. The loudest two measured claims are within LOUDER_DB (or below
     //    MIN_LOUDNESS_EVIDENCE_DBFS), or peers lack comparable level evidence.
-    //    When heterogeneous hardware profiles mix in the same round (e.g.
-    //    Dot2 + LX06), prune claims that are clearly dominated (>= LOUDER_DB)
-    //    by a SAME-profile peer before falling back to cross-profile arrival
-    //    time, so one mixed-model peer never lets a quiet far-room Dot2 beat a
-    //    loud near-room Dot2.
-    let mut tier: Vec<&Claim> = if profile_mismatch {
+    //    When uncalibrated heterogeneous hardware profiles mix in the same
+    //    round (e.g. Dot2 + LX06), prune claims that are clearly dominated
+    //    (>= LOUDER_DB) by a SAME-profile peer before falling back to
+    //    cross-profile arrival time, so one mixed-model peer never lets a
+    //    quiet far-room Dot2 beat a loud near-room Dot2.
+    let mut tier: Vec<&Claim> = if effective_profile_mismatch {
         let mut dominated: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for pv in &distinct_profiles {
             let pv_max_active_raw = group
@@ -677,7 +680,7 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
     let tier_has_active_kws = tier.iter().any(|c| !is_passive(c));
     let sticky_has_active_kws = sticky_only.iter().any(|c| !is_passive(c));
     let sticky_beats_tier_active_raw =
-        if !profile_mismatch && tier_has_active_kws && !sticky_has_active_kws {
+        if !effective_profile_mismatch && tier_has_active_kws && !sticky_has_active_kws {
             let best_sticky_raw = sticky_only
                 .iter()
                 .filter_map(|c| loudness_eligible(c))
@@ -1484,9 +1487,10 @@ impl Arbiter {
         let body = serde_json::to_value(&claim).unwrap_or(Value::Null);
         let deadline = Instant::now() + window;
         // One budget for the whole exchange, not one per peer: the requests
-        // run concurrently and each is capped at half the window, so the wait
-        // below is the remainder of a bound that cannot grow with the fleet.
-        let per_request = window.min(Duration::from_millis(80));
+        // run concurrently and each is capped below the exchange window, so
+        // higher-RTT peers (e.g. Wi-Fi Android gateways at ~200 ms) still land
+        // inside the window without letting total wait grow with the fleet.
+        let per_request = window.min(Duration::from_millis(280));
         let (answers, replies) = self.fleet.wake_claim(&body, per_request).await;
         // Peers answer with their own claim; inbound POSTs from peers that
         // broadcast first arrive through `inbound`. Both are the same
@@ -1877,14 +1881,31 @@ mod tests {
         assert_eq!(d.winner.device, "dot2-e");
         assert_eq!(d.why, Why::IncompleteFallback);
 
-        // Mismatched profile_version across peers falls back to IncompleteFallback.
+        // Mismatched profile_version with an uncalibrated peer falls back to IncompleteFallback.
         let claims = [
             c("dot2-e", 1000, Some(-35.0)).with_profile_version(Some("v1".into())),
-            c("dot2-c", 1050, Some(-18.0)).with_profile_version(Some("v2".into())),
+            c("dot2-c", 1050, Some(-18.0))
+                .with_profile_version(Some("v2".into()))
+                .with_calibrated(false),
         ];
         let d = decide(&claims, &[]).unwrap();
         assert_eq!(d.winner.device, "dot2-e");
         assert_eq!(d.why, Why::IncompleteFallback);
+
+        // When all peers across different profiles are calibrated, loudness still decides.
+        let claims = [
+            c("dot2-d", 1250, Some(-32.55))
+                .with_snr_db(Some(27.68))
+                .with_profile_version(Some("dot2-array-postaec-v1".into()))
+                .with_calibrated(true),
+            c("r1-study", 1000, Some(-39.82))
+                .with_snr_db(Some(26.62))
+                .with_profile_version(Some("android-v2".into()))
+                .with_calibrated(true),
+        ];
+        let d = decide(&claims, &[]).unwrap();
+        assert_eq!(d.winner.device, "dot2-d");
+        assert_eq!(d.why, Why::Louder);
     }
 
     #[test]
@@ -2172,8 +2193,9 @@ mod stale_claim_tests {
         let dot2_c = c("dot2-c", 1000, Some(-35.0))
             .with_word("你好小智")
             .with_profile_version(Some("dot2-array-postaec-v1".into()));
-        let lx06_passive =
-            c("lx06", 900, Some(-40.0)).with_profile_version(Some("lx06-array-v1".into()));
+        let lx06_passive = c("lx06", 900, Some(-40.0))
+            .with_profile_version(Some("lx06-array-v1".into()))
+            .with_calibrated(false);
 
         let dec = decide(&[dot2_c.clone(), dot2_d.clone(), lx06_passive], &[]).unwrap();
         assert_eq!(
@@ -2185,7 +2207,8 @@ mod stale_claim_tests {
         // and dominated dot2-c (t=1000) stays excluded.
         let lx06_active = c("lx06", 1080, Some(-42.0))
             .with_word("你好小智")
-            .with_profile_version(Some("lx06-array-v1".into()));
+            .with_profile_version(Some("lx06-array-v1".into()))
+            .with_calibrated(false);
         let dec2 = decide(&[dot2_c, dot2_d, lx06_active], &[]).unwrap();
         assert_eq!(dec2.winner.device, "dot2-d");
         assert_eq!(dec2.why, Why::IncompleteFallback);
@@ -2394,7 +2417,8 @@ mod stale_claim_tests {
             .with_profile_version(Some("dot2-array-postaec-v1".into()));
         let lx06_active = c("lx06", 1080, Some(-40.0))
             .with_word("你好小瑞")
-            .with_profile_version(Some("lx06-array-v1".into()));
+            .with_profile_version(Some("lx06-array-v1".into()))
+            .with_calibrated(false);
 
         let dec_3a = decide(
             &[
@@ -2548,7 +2572,8 @@ mod stale_claim_tests {
             .with_profile_version(Some("dot2-array-postaec-v1".into()));
         let lx06_passive = c("lx06", 1080, Some(-40.0))
             .with_passive_wake_capable(Some(true))
-            .with_profile_version(Some("lx06-array-v1".into()));
+            .with_profile_version(Some("lx06-array-v1".into()))
+            .with_calibrated(false);
 
         let dec_3a = decide(
             &[
@@ -2604,6 +2629,7 @@ mod stale_claim_tests {
         let android_box = c("android-rk322x-box-3fe5", 1_000_573, Some(-63.21))
             .with_word("你好小瑞")
             .with_profile_version(Some("android-v2".into()))
+            .with_calibrated(false)
             .with_household_domain(Some(true));
 
         let dec = decide(&[dot2_e, android_box], &[]).unwrap();

@@ -27,7 +27,7 @@
 //! is ignored rather than skipping the new epoch's events.
 
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
@@ -49,6 +49,46 @@ pub const EXPORT_MAX_LIMIT: usize = 20_000;
 const FILE_PREFIX: &str = "voice-events-";
 const FILE_SUFFIX: &str = ".jsonl";
 
+/// Bounded disk and export caps for the persistent voice-event journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalLimits {
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+    pub export_default_limit: usize,
+    pub export_max_limit: usize,
+}
+
+impl Default for JournalLimits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: MAX_FILE_BYTES,
+            max_total_bytes: MAX_TOTAL_BYTES,
+            export_default_limit: EXPORT_DEFAULT_LIMIT,
+            export_max_limit: EXPORT_MAX_LIMIT,
+        }
+    }
+}
+
+impl JournalLimits {
+    /// Tight caps for 256 MB embedded profiles (e.g. LX06) where `/tmp`
+    /// voice-events lives on tmpfs and wide exports can trigger OOM.
+    pub const fn low_ram() -> Self {
+        Self {
+            max_file_bytes: 1024 * 1024,
+            max_total_bytes: 4 * 1024 * 1024,
+            export_default_limit: 500,
+            export_max_limit: 2_000,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct EventCursorFields {
+    ts_ms: Option<u64>,
+    seq: Option<u64>,
+    core_epoch: Option<u64>,
+}
+
 #[derive(Default)]
 struct Counters {
     written: u64,
@@ -63,6 +103,7 @@ struct Writer {
     open: Option<OpenFile>,
     counters: Arc<Mutex<Counters>>,
     since_total_check: u64,
+    limits: JournalLimits,
 }
 
 struct OpenFile {
@@ -83,6 +124,7 @@ pub struct VoiceEventJournal {
     dir: PathBuf,
     counters: Arc<Mutex<Counters>>,
     epoch: u64,
+    limits: JournalLimits,
 }
 
 impl VoiceEventJournal {
@@ -90,6 +132,15 @@ impl VoiceEventJournal {
     /// directory cannot be created — the voice path must keep working
     /// without a diagnostic feed (the reason is logged, once).
     pub fn start(data_dir: &Path, epoch: u64) -> Option<Arc<Self>> {
+        Self::start_with_limits(data_dir, epoch, JournalLimits::default())
+    }
+
+    /// Start the journal with explicit file/directory/export caps.
+    pub fn start_with_limits(
+        data_dir: &Path,
+        epoch: u64,
+        limits: JournalLimits,
+    ) -> Option<Arc<Self>> {
         if std::env::var("HM_VOICE_EVENTS").ok().as_deref() == Some("0") {
             tracing::info!("voice event journal disabled by HM_VOICE_EVENTS=0");
             return None;
@@ -107,6 +158,7 @@ impl VoiceEventJournal {
             open: None,
             counters: counters.clone(),
             since_total_check: 0,
+            limits,
         };
         std::thread::Builder::new()
             .name("voice-events".into())
@@ -117,7 +169,12 @@ impl VoiceEventJournal {
             dir,
             counters,
             epoch,
+            limits,
         }))
+    }
+
+    pub fn default_export_limit(&self) -> usize {
+        self.limits.export_default_limit
     }
 
     /// Enqueue one event. Never blocks, never fails the caller.
@@ -165,8 +222,8 @@ impl VoiceEventJournal {
             "pruned": c.3,
             "files": files.len(),
             "bytes": bytes,
-            "file_cap_bytes": MAX_FILE_BYTES,
-            "total_cap_bytes": MAX_TOTAL_BYTES,
+            "file_cap_bytes": self.limits.max_file_bytes,
+            "total_cap_bytes": self.limits.max_total_bytes,
         })
     }
 
@@ -192,7 +249,7 @@ impl VoiceEventJournal {
         limit: usize,
         tail: bool,
     ) -> Value {
-        let limit = limit.clamp(1, EXPORT_MAX_LIMIT);
+        let limit = limit.clamp(1, self.limits.export_max_limit);
         // The seq cursor is (epoch, seq): a sequence number only means
         // something inside the process that minted it. Without the epoch
         // check, an OLD epoch's seq=5000 would match a cursor of 4000 and the
@@ -206,30 +263,35 @@ impl VoiceEventJournal {
         files.sort_by_key(|n| journal_key(n));
         let mut events: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
         let mut truncated = false;
+        let mut raw_line = Vec::with_capacity(1024);
         'files: for name in &files {
             let path = self.dir.join(name);
-            // `read_to_string` would reject the WHOLE file if the writer was
-            // killed in the middle of a multi-byte character; a lossy read
-            // keeps every complete line and lets the torn tail fail parsing
-            // on its own.
-            let Ok(bytes) = std::fs::read(&path) else {
+            let Ok(file) = std::fs::File::open(&path) else {
                 continue;
             };
-            let text = String::from_utf8_lossy(&bytes);
-            for line in text.lines() {
-                let line = line.trim();
+            let mut reader = std::io::BufReader::new(file);
+            loop {
+                raw_line.clear();
+                let Ok(n) = reader.read_until(b'\n', &mut raw_line) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                // Lossy UTF-8 per line keeps every complete record even if the
+                // writer was killed mid multi-byte character on the tail line.
+                let text = String::from_utf8_lossy(&raw_line);
+                let line = text.trim();
                 if line.is_empty() {
                     continue;
                 }
-                let Ok(v) = serde_json::from_str::<Value>(line) else {
+                let Ok(cursor) = serde_json::from_str::<EventCursorFields>(line) else {
                     // A torn tail line (killed mid-write) is skipped, never
                     // allowed to poison the export.
                     continue;
                 };
-                let ts = v["ts_ms"].as_u64().unwrap_or(0);
-                let seq = v["seq"].as_u64();
-                let epoch = v["core_epoch"].as_u64();
-                let after = match (seq_cursor, seq, epoch) {
+                let ts = cursor.ts_ms.unwrap_or(0);
+                let after = match (seq_cursor, cursor.seq, cursor.core_epoch) {
                     (Some((cur_epoch, cur_seq)), Some(s), Some(e)) => e == cur_epoch && s > cur_seq,
                     (Some(_), _, _) => false,
                     _ => ts > since_ts,
@@ -237,6 +299,9 @@ impl VoiceEventJournal {
                 if !after {
                     continue;
                 }
+                let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
                 if tail {
                     if events.len() >= limit {
                         events.pop_front();
@@ -305,7 +370,7 @@ impl Writer {
         // could never be pruned (it IS the current file). Refuse it as a
         // counted drop BEFORE opening anything: no event is allowed to own
         // the disk, and a refused event must not even create a file.
-        if line.len() as u64 > MAX_FILE_BYTES {
+        if line.len() as u64 > self.limits.max_file_bytes {
             self.bump(|c| c.dropped += 1);
             return;
         }
@@ -318,7 +383,7 @@ impl Writer {
         let need_rotate = self
             .open
             .as_ref()
-            .map(|o| o.bytes > 0 && o.bytes + line.len() as u64 > MAX_FILE_BYTES)
+            .map(|o| o.bytes > 0 && o.bytes + line.len() as u64 > self.limits.max_file_bytes)
             .unwrap_or(false);
         if need_rotate {
             self.rotate(ymd);
@@ -401,7 +466,10 @@ impl Writer {
     /// let the directory sit at cap + 4 MiB. `keep` names the file just
     /// opened, which is never deleted.
     fn enforce_total(&mut self, keep: usize) {
-        let target = MAX_TOTAL_BYTES.saturating_sub(MAX_FILE_BYTES);
+        let target = self
+            .limits
+            .max_total_bytes
+            .saturating_sub(self.limits.max_file_bytes);
         let (mut names, mut total) = scan_files(&self.dir);
         if total <= target {
             return;
@@ -620,6 +688,7 @@ mod tests {
             open: None,
             counters: counters.clone(),
             since_total_check: 0,
+            limits: JournalLimits::default(),
         };
         let big = json!({
             "kind": "huge", "seq": 1, "ts_ms": 1794577683870u64,
@@ -779,6 +848,42 @@ mod tests {
                 assert_eq!(tail["events"][0]["keyword"], json!("w4"));
                 assert_eq!(tail["events"][1]["keyword"], json!("w5"));
                 assert_eq!(tail["next_seq"], json!(5));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "writer never drained");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn low_ram_limits_cap_journal_and_export_stream() {
+        let limits = JournalLimits::low_ram();
+        assert_eq!(limits.max_file_bytes, 1024 * 1024);
+        assert_eq!(limits.max_total_bytes, 4 * 1024 * 1024);
+        assert_eq!(limits.export_default_limit, 500);
+        assert_eq!(limits.export_max_limit, 2_000);
+
+        let dir = tmpdir("low-ram");
+        let j = VoiceEventJournal::start_with_limits(&dir, 11, limits).expect("journal");
+        assert_eq!(j.default_export_limit(), 500);
+        let stats = j.stats();
+        assert_eq!(stats["file_cap_bytes"], json!(1024 * 1024));
+        assert_eq!(stats["total_cap_bytes"], json!(4 * 1024 * 1024));
+        for i in 1..=6u64 {
+            j.append(json!({
+                "kind": "probe",
+                "ts_ms": 1_700_000_000_000u64 + i,
+                "seq": i,
+                "core_epoch": 11,
+            }));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let out = j.export_with_tail(0, Some(3), Some(11), 50_000, true);
+            if out["count"].as_u64() == Some(3) {
+                assert_eq!(out["events"][0]["seq"], json!(4));
+                assert_eq!(out["events"][2]["seq"], json!(6));
                 break;
             }
             assert!(std::time::Instant::now() < deadline, "writer never drained");

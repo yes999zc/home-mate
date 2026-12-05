@@ -102,15 +102,33 @@ where
     build_subscriber_with_ansi(make_writer, filter, false)
 }
 
-/// Initialize global tracing for `hm-core` using a non-panicking stdout writer
-/// (preserving `tracing-log` bridging via `try_init`). ANSI escape sequences
-/// are emitted only when stdout is an interactive terminal so redirected log
-/// files on `/run/hm-core.log` stay compact and clean.
+/// Initialize global tracing for `hm-core` using a non-panicking, NON-BLOCKING
+/// stdout writer (preserving `tracing-log` bridging via `try_init`). ANSI
+/// escape sequences are emitted only when stdout is an interactive terminal so
+/// redirected log files on `/run/hm-core.log` stay compact and clean.
+///
+/// Why non-blocking (R1 field wedge, serial-136, 2026-12-05): on Android the
+/// companion spawns hm-core as a child whose stdout is a pipe that nothing
+/// drains. `LossyWriter` swallows write ERRORS (ENOSPC on the emOS tmpfs,
+/// EPIPE), but a full pipe on a live reader is not an error — `write(2)`
+/// simply BLOCKS. Two blocked tokio workers later, the whole API hangs at 0%
+/// CPU exactly like the field report. Lossy `NonBlocking` moves the
+/// potentially-blocking `write(2)` to a dedicated worker thread; caller
+/// threads only `try_send` into a bounded buffer (full → the line is DROPPED,
+/// never awaited), so a slow/full stdout pipe costs log lines, never API
+/// availability. The worker guard is leaked: the writer thread must live as
+/// long as the process.
 pub fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "hm_core=info,tower_http=info".into());
     let ansi = std::io::IsTerminal::is_terminal(&io::stdout());
-    let _ = build_subscriber_with_ansi(io::stdout, filter, ansi).try_init();
+    // `lossy` is the 0.2.x default; stated explicitly because the property we
+    // depend on here is "the caller never blocks on stdout".
+    let (stdout, worker) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .lossy(true)
+        .finish(LossyWriter::new(io::stdout()));
+    std::mem::forget(worker);
+    let _ = build_subscriber_with_ansi(stdout, filter, ansi).try_init();
 }
 
 #[cfg(test)]
@@ -145,6 +163,61 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A writer whose `write` blocks forever (a full stdout pipe with a live
+    /// but non-reading companion — the R1 field wedge, serial-136). The lossy
+    /// non-blocking path must keep the CALLING thread unblocked: a burst far
+    /// beyond the channel capacity completes instead of hanging on the pipe.
+    /// If someone reverts to a direct (or backpressure-mode) writer, the
+    /// spawned thread wedges inside `tracing::info!` and the join times out.
+    #[test]
+    fn log_burst_against_a_forever_blocked_writer_never_blocks_the_caller() {
+        struct BlockedForever(Arc<Mutex<()>>);
+
+        impl Write for BlockedForever {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                // Park on a mutex the test holds for the whole assertion:
+                // same kernel-side signature as write(2) on a full pipe.
+                let _gate = self.0.lock().unwrap();
+                unreachable!("writer stays blocked while the test holds the gate");
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let gate = Arc::new(Mutex::new(()));
+        let writer = BlockedForever(gate.clone());
+        let gate_guard = gate.lock().unwrap();
+
+        let (non_blocking, worker) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .lossy(true)
+            .finish(writer);
+        // The real init leaks the guard (process-lifetime worker); same here.
+        std::mem::forget(worker);
+
+        let sub = build_subscriber_with_ansi(
+            non_blocking,
+            tracing_subscriber::EnvFilter::new("info"),
+            false,
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tracing::subscriber::with_default(sub, || {
+                // Channel capacity is 128_000; exceed it so a backpressure
+                // (lossy=false) or direct writer would deterministically block.
+                for i in 0..140_000u32 {
+                    tracing::info!("blocked-writer probe {i}");
+                }
+            });
+            let _ = done_tx.send(());
+        });
+        drop(gate_guard);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("log burst must never block the calling thread on a blocked writer");
     }
 
     #[test]

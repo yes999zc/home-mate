@@ -6,6 +6,7 @@
 
 export * from './api/client'
 export * from './api/devices'
+export * from './api/ota'
 export * from './api/services'
 export * from './api/diagnostics'
 export * from './api/confirmations'

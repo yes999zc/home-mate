@@ -14,6 +14,10 @@ pub enum RuntimeProfile {
     /// Phicomm R1 (RK3229, 512 MB RAM, Android 5.1.1 32-bit): conservative SQLite
     /// page cache (1 MiB), disabled SQLite mmap, file temp_store, and 2 tokio workers.
     PhicommR1,
+    /// Xiaomi AI Speaker Pro LX06 (256 MB RAM, tmpfs-backed logs/bundles):
+    /// conservative SQLite page cache (1 MiB), disabled SQLite mmap, file
+    /// temp_store, 2 tokio workers, passthrough EQ, and low-RAM journal caps.
+    Lx06,
     /// Generic Android companion (phones, tablets, 86 wall panels): moderate SQLite
     /// page cache (2 MiB), disabled SQLite mmap, and 2 tokio workers.
     GenericAndroid,
@@ -30,6 +34,7 @@ impl RuntimeProfile {
         match trimmed.to_ascii_lowercase().as_str() {
             "default" => Self::Default,
             "phicomm-r1" => Self::PhicommR1,
+            "lx06" => Self::Lx06,
             "generic-android" => Self::GenericAndroid,
             other => Self::Custom(other.to_string()),
         }
@@ -46,42 +51,64 @@ impl RuntimeProfile {
         match self {
             Self::Default => "default",
             Self::PhicommR1 => "phicomm-r1",
+            Self::Lx06 => "lx06",
             Self::GenericAndroid => "generic-android",
             Self::Custom(name) => name.as_str(),
         }
     }
 
-    /// Bounded Tokio multi-thread worker count for low-RAM embedded Android hosts.
-    pub fn tokio_worker_threads(&self) -> Option<usize> {
+    /// True when this profile represents an LX06 unit (`HM_PROFILE=lx06` or
+    /// custom `lx06*` label such as `lx06_shared_dmix`).
+    pub fn is_lx06(&self) -> bool {
         match self {
-            Self::PhicommR1 => Some(2),
-            Self::GenericAndroid => Some(2),
-            Self::Default | Self::Custom(_) => None,
+            Self::Lx06 => true,
+            Self::Custom(name) => name.trim().to_ascii_lowercase().starts_with("lx06"),
+            Self::Default | Self::PhicommR1 | Self::GenericAndroid => false,
+        }
+    }
+
+    /// True for RAM-constrained headless speakers (Phicomm R1, LX06) where
+    /// bounded tokio workers, conservative SQLite memory, and smaller voice
+    /// event journal/export caps prevent OOM spikes.
+    pub fn is_low_ram(&self) -> bool {
+        matches!(self, Self::PhicommR1 | Self::Lx06) || self.is_lx06()
+    }
+
+    /// Bounded Tokio multi-thread worker count for low-RAM embedded hosts.
+    pub fn tokio_worker_threads(&self) -> Option<usize> {
+        if self.is_low_ram() || matches!(self, Self::GenericAndroid) {
+            Some(2)
+        } else {
+            None
         }
     }
 
     /// Negative KiB value for SQLite `PRAGMA cache_size` (e.g. `-1024` = 1 MiB).
     pub fn sqlite_cache_size_kib(&self) -> Option<i64> {
-        match self {
-            Self::PhicommR1 => Some(-1024),
-            Self::GenericAndroid => Some(-2048),
-            Self::Default | Self::Custom(_) => None,
+        if self.is_low_ram() {
+            Some(-1024)
+        } else if matches!(self, Self::GenericAndroid) {
+            Some(-2048)
+        } else {
+            None
         }
     }
 
-    /// Byte limit for SQLite `PRAGMA mmap_size` (`0` disables mmap on 32-bit low-RAM devices).
+    /// Byte limit for SQLite `PRAGMA mmap_size` (`0` disables mmap on low-RAM devices).
     pub fn sqlite_mmap_size_bytes(&self) -> Option<i64> {
-        match self {
-            Self::PhicommR1 | Self::GenericAndroid => Some(0),
-            Self::Default | Self::Custom(_) => None,
+        if self.is_low_ram() || matches!(self, Self::GenericAndroid) {
+            Some(0)
+        } else {
+            None
         }
     }
 
     /// Optional SQLite `PRAGMA temp_store` mode (`FILE` avoids RAM spikes during sorts).
     pub fn sqlite_temp_store(&self) -> Option<&'static str> {
-        match self {
-            Self::PhicommR1 => Some("FILE"),
-            Self::GenericAndroid | Self::Default | Self::Custom(_) => None,
+        if self.is_low_ram() {
+            Some("FILE")
+        } else {
+            None
         }
     }
 
@@ -98,14 +125,10 @@ impl RuntimeProfile {
     /// measured on Dot2-class drivers and is not copied onto the LX06 array.
     /// Dot2-class profiles (`default`) keep `echomuse`.
     pub fn default_audio_eq(&self) -> crate::config::AudioEqConfig {
-        match self {
-            Self::PhicommR1 => crate::config::AudioEqConfig::passthrough(),
-            Self::Custom(name) if name.trim().to_ascii_lowercase().starts_with("lx06") => {
-                crate::config::AudioEqConfig::passthrough()
-            }
-            Self::Default | Self::GenericAndroid | Self::Custom(_) => {
-                crate::config::AudioEqConfig::default()
-            }
+        if matches!(self, Self::PhicommR1) || self.is_lx06() {
+            crate::config::AudioEqConfig::passthrough()
+        } else {
+            crate::config::AudioEqConfig::default()
         }
     }
 
@@ -214,9 +237,21 @@ mod tests {
     /// to passthrough; Dot2-class profiles keep EchoMuse.
     #[test]
     fn lx06_labelled_profiles_default_audio_eq_to_passthrough() {
-        for raw in ["lx06", "lx06_shared_dmix", "LX06-Shared-Dmix"] {
+        let exact = RuntimeProfile::parse(Some("lx06"));
+        assert_eq!(exact, RuntimeProfile::Lx06);
+        assert!(exact.is_lx06());
+        assert!(exact.is_low_ram());
+        assert_eq!(exact.tokio_worker_threads(), Some(2));
+        assert_eq!(exact.sqlite_cache_size_kib(), Some(-1024));
+        assert_eq!(exact.sqlite_mmap_size_bytes(), Some(0));
+        assert_eq!(exact.sqlite_temp_store(), Some("FILE"));
+        assert_eq!(exact.default_audio_eq().curve, "off");
+
+        for raw in ["lx06_shared_dmix", "LX06-Shared-Dmix"] {
             let p = RuntimeProfile::parse(Some(raw));
             assert!(matches!(p, RuntimeProfile::Custom(_)), "{raw}");
+            assert!(p.is_lx06(), "{raw}");
+            assert!(p.is_low_ram(), "{raw}");
             let eq = p.default_audio_eq();
             assert_eq!(eq.curve, "off", "{raw}");
             assert!(eq.validate().is_ok());

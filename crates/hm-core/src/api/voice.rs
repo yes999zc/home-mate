@@ -462,7 +462,9 @@ pub(super) async fn voice_events(
             })),
         };
     }
-    let limit = q.limit.unwrap_or(crate::voice_events::EXPORT_DEFAULT_LIMIT);
+    let limit = q
+        .limit
+        .unwrap_or_else(|| state.voice.default_export_limit());
     // The export parses up to the whole capped directory (32 MiB). That is
     // fine for the acceptance tool but must not park a tokio worker while
     // other requests wait.
