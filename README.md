@@ -3,11 +3,11 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md"><strong>简体中文</strong></a> · <a href="https://mymate.homes"><strong>Official Website (mymate.homes)</strong></a>
+  <strong>English</strong> · <a href="README.zh-CN.md"><strong>简体中文</strong></a> · <a href="https://harness.fan"><strong>Official Website (harness.fan)</strong></a>
 </p>
 
 <p align="center">
-  <a href="https://mymate.homes"><img src="https://img.shields.io/badge/Website-mymate.homes-1f6b45?style=flat-square" alt="Website" /></a>
+  <a href="https://harness.fan"><img src="https://img.shields.io/badge/Website-harness.fan-1f6b45?style=flat-square" alt="Website" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-2e7d4f?style=flat-square" alt="AGPL-3.0" /></a>
   <a href="LICENSE-PROTOCOL-APACHE-2.0"><img src="https://img.shields.io/badge/Protocol_v2_Spec-Apache--2.0-245a8d?style=flat-square" alt="Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/Core-Pure_Rust_%2B_Vue_3_(v0.5.1)-175536?style=flat-square" alt="Pure Rust + Vue 3 v0.5.1" />
@@ -551,5 +551,5 @@ Home Mate stands on the shoulders of many open-source projects and hardware comm
 ## License & Contact
 
 - **Open-Source License**: Licensed under **[GNU AGPL v3.0 (`AGPL-3.0-only`)](LICENSE)**. The Northbound v2 protocol specification (`crates/hm-core/src/gateway/`) is additionally licensed under **[Apache-2.0](LICENSE-PROTOCOL-APACHE-2.0)** (see [`LICENSING.md`](LICENSING.md)).
-- **Official Website**: **[https://mymate.homes](https://mymate.homes)**
+- **Official Website**: **[https://harness.fan](https://harness.fan)**
 - **Contact (Custom Speaker R&D / Commercial OEM Licensing)**: **`zhangcong1985@gmail.com`** / **`yes999zc@163.com`**
