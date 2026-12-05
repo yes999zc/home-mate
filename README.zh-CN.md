@@ -43,9 +43,6 @@
        - **能力门控 `DisplayImage` / `DismissImage` 投屏 + Web 控制台推送卡片**：支持通过 `POST/DELETE /api/v0/devices/{id}/display/image` 或控制台界面向 ESP32-S3 桌面屏（3.5 寸 480×320 纸墨屏 / 1.54 寸 240×240 CubeBox）推送经过严格校验的 PNG / Baseline JPEG（`SOF0`）图片，内置防解压炸弹、尺寸校验与多设备隔离。
        - **播歌期间唤醒与退场根因修复（Issue #13）**：搭配 Linux 网关 `v0.2.1`（半双工放歌期间启用双输出 STFT-ERB RES 残余回声抑制、LX06 高频辅音保护、静默参考看门狗与纯音乐场景即时本地退场）及 `hm-core v0.5.1` 媒体提示音重叠优化，显著提升播放音乐时的唤醒与打断响应率。
        - **按需全双工实时语音聊天（S2S）+ 频域 RES 连续上行 + 小脑桥接**：日常默认稳定半双工，说 **“开启聊天模式” / “开启全双工”**（或控制台/App 切换）即进入全双工实时语音（火山豆包实时语音 3.0 `1.2.6.1` 或 OpenAI Realtime 兼容本地服务），在 Echo Dot 2、小米 LX06 256 MB、ESP32-S3 CHD 3.5 寸屏与 Android 四端实机验收（60–71 dB 总 ERLE、`-74 ~ -78.5 dBFS` 残余底噪、240 ms 上行低延迟队列），并通过 `dispatch_home_command` 无缝回连控家、音乐、提醒与家庭主脑。
-     - **即将发布的 `v0.6.0` 四仓生态更新（发布前预告——预编译产物随即将发布的 `v0.6.0` / `v2.6.0` 提供；以下能力均已可在本仓源码构建）——斐讯 R1 语音前端与独立伴侣核心**：
-       - **Android 网关的斐讯 R1 支持（`device/r1/`，随即将发布的 `v2.6.0` 提供）**：按类关键词处理（Core 下发的直达指令词不再打开唤醒窗口）、退场自闻守卫、块对齐网关 Silero VAD（`gateway_vad` 能力）、诚实的核心 `audio_eq` 落地回执、硬件 AEC 测量工具，以及斐讯 R1 的稳定预配设备 id（`provision_r1.py --device-id`）。
-       - **全新独立伴侣核心（`companion/android-core/`，AGPL-3.0-only）**：一个伴侣 APK（`libhmcore.so` + 控制台静态资源）让免 Root 的**斐讯 R1 音箱、闲置安卓手机、平板或 4 寸 86 墙面屏**变成自包含的全合一 Home Mate 节点——`hm-core` 与 Android 网关走回环 `:8932`、控制台 `:8930`，**零 NAS、零 Docker**（见**轨道 F**与[`docs/android-standalone-core.zh-CN.md`](docs/android-standalone-core.zh-CN.md)）。
 
 > [!IMPORTANT]
 > **硬件研究用途声明与自研定制音箱计划**
@@ -480,54 +477,13 @@ docker run -d \
 不需要 NAS、不需要 Docker、也不需要解锁任何音箱：**单机独立伴侣核心** APK 把一份 Android NDK 精简编译的 `hm-core`（`libhmcore.so`）与 Web 控制台静态资源打包进一个伴侣 APK，让免 Root 的**斐讯 R1 智能音箱、闲置安卓手机、平板或 4 寸 86 墙面屏**变成自包含的全合一 Home Mate 节点——`hm-core` 与 Android 网关经回环 `127.0.0.1:8932` 互联，控制台监听 `:8930`（详见[`docs/android-standalone-core.zh-CN.md`](docs/android-standalone-core.zh-CN.md) / [English](docs/android-standalone-core.md)）：
 
 1. **挑选伴侣 APK**（在本仓通过 `./tools/build_android_core_apk.sh` 构建）：
-   - **`universal`（armeabi-v7a + arm64-v8a）**：双 ABI 开发构建，任意闲置安卓设备通用。
+   - **`universal`（armeabi-v7a + arm64-v8a）**：双 ABI 通用构建，任意闲置安卓设备通用。
    - **`armeabi-v7a`**：为 32 位斐讯 R1（RK3229，512 MB 内存）定制的紧凑构建；内置 `phicomm-r1.env` 档案自动生效真实低内存调优（SQLite 小缓存/禁 mmap、2 个 Tokio 工作线程），经 `HM_PROFILE` 自动探测并在 `/api/v0/status` 暴露。
-2. **安装并启动**：R1 上按文档用 `app_process` 调用 `pm install`（原厂 adbd 禁止裸 `pm install`），闲置安卓设备按普通 APK 安装即可。
-3. **把内置 Android 网关指向回环**（`provision_r1.py --core-host 127.0.0.1`）：伴侣默认 `HM_GATEWAY_BIND=127.0.0.1:8932`、`HM_GATEWAY_ALLOW_LAN=0` + `HM_GATEWAY_LOCK_LOOPBACK=1`——即便配对家庭令牌后网关仍严格锁定回环（如需局域网接入可用「允许局域网网关」开关显式放开）。
-4. **配置**：浏览器打开 `http://<R1_IP>:8930/` 配置 ASR / LLM / TTS——节点即可独立完成唤醒、对话与 Home Assistant 控家。
-5. **开机自启**：前台 `CoreHostService` + `CoreBootReceiver` 从 `nativeLibraryDir` 直接执行 `libhmcore.so` 并监督守护，数据存应用私有目录；`rustls` + `webpki-roots` 保证 Android 5.1 过期系统 CA 下现代 TLS 依旧可用。
-
-#### 让 AI 编程助手部署 R1 单机独立伴侣核心
-```text
-请帮我把 Home Mate 单机独立伴侣核心（https://github.com/yes999zc/home-mate 的 companion/android-core/）部署到我的斐讯 R1 音箱（192.168.1.60，ADB over Wi-Fi 可达，原厂固件，未 Root）：
-1. 从 https://github.com/yes999zc/home-mate 克隆源码构建伴侣 APK：`./tools/build_android_core_apk.sh --abi armeabi-v7a`（闲置手机/平板用 --abi universal），并核验输出的 SHA256SUMS.txt。
-2. 在 R1 上安装 APK（按 docs/android-standalone-core.zh-CN.md 的 app_process `pm install` 变通方式），并启动 homes.mymate.core/.CoreMainActivity。
-3. 把设备内置 Android 网关指向回环：python3 ../home-mate-gateway-android/tools/provision_r1.py --ip <R1_IP> --skip-install --skip-prep --no-verify --core-host 127.0.0.1 --room "书房"。
-4. 验证 http://<R1_IP>:8930/ 可打开、/api/v0/status 显示 "profile":"phicomm-r1" 且网关已连上 127.0.0.1:8932，然后引导我配置 ASR/LLM/TTS。
-5. 绝不解锁回环网关锁、绝不提交真实令牌/签名证书；除非我明确要求开启「允许局域网网关」，伴侣核心保持本地全合一节点形态。
-```
-
----
-
-## 首次控制台配置：LLM / ASR / TTS 与唤醒词速查
-
-不需要 NAS、不需要 Docker、也不需要解锁任何音箱：**单机独立伴侣核心** APK 把一份 Android NDK 精简编译的 `hm-core`（`libhmcore.so`）与 Web 控制台静态资源打包进一个伴侣 APK，让免 Root 的**斐讯 R1 智能音箱、闲置安卓手机、平板或 4 寸 86 墙面屏**变成自包含的全合一 Home Mate 节点——`hm-core` 与 Android 网关经回环 `127.0.0.1:8932` 互联，控制台监听 `:8930`（详见[`docs/android-standalone-core.zh-CN.md`](docs/android-standalone-core.zh-CN.md) / [English](docs/android-standalone-core.md)）：
-
-1. **挑选伴侣 APK**（预编译伴侣 APK 随即将发布的 `v0.6.0` 提供；`./tools/build_android_core_apk.sh` 构建脚本随 `v0.6.0` 一并发布，`companion/android-core/` 源码现已在本仓）：
-   - **`universal`（armeabi-v7a + arm64-v8a）**：双 ABI 开发构建，任意闲置安卓设备通用。
-   - **`armeabi-v7a`**：为 32 位斐讯 R1（RK3229，512 MB 内存）定制的紧凑构建；内置 `phicomm-r1.env` 档案自动生效真实低内存调优（SQLite 小缓存/禁 mmap、2 个 Tokio 工作线程），经 `HM_PROFILE` 自动探测并在 `/api/v0/status` 暴露。
-2. **安装并启动**：R1 首次安装走 **ADB over Wi-Fi**，并按文档用 `app_process` 调用 `pm install`（原厂 adbd 禁止裸 `pm install`），闲置安卓设备按普通 APK 安装即可。
-3. **把内置 Android 网关指向回环**（`provision_r1.py --core-host 127.0.0.1`，该工具由网关仓随即将发布的 `v2.6.0` 提供）：伴侣默认 `HM_GATEWAY_BIND=127.0.0.1:8932`、`HM_GATEWAY_ALLOW_LAN=0` + `HM_GATEWAY_LOCK_LOOPBACK=1`——即便配对家庭令牌后网关仍严格锁定回环（如需局域网接入可用「允许局域网网关」开关显式放开）。
-4. **配置**：浏览器打开 `http://<R1_IP>:8930/` 配置 ASR / LLM / TTS——节点即可独立完成唤醒、对话与 Home Assistant 控家。
-5. **开机自启**：前台 `CoreHostService` + `CoreBootReceiver` 从 `nativeLibraryDir` 直接执行 `libhmcore.so` 并监督守护，数据存应用私有目录；`rustls` + `webpki-roots` 保证 Android 5.1 过期系统 CA 下现代 TLS 依旧可用。
-
-#### R1 常规安装全流程（端到端，`tools/provision_r1.py`）
-
-R1 的常规安装只需一条命令脚本：**[yes999zc/home-mate-gateway-android](https://github.com/yes999zc/home-mate-gateway-android)** 仓库的 `tools/provision_r1.py`（随即将发布的 `v2.6.0` 提供——在此之前请按 [`docs/android-standalone-core.zh-CN.md`](docs/android-standalone-core.zh-CN.md) 中的手动 `app_process` 步骤操作）。脚本会安装**两个 APK**——单机伴侣核心（`homes.mymate.core`）与 Android 网关（`homes.mymate.gateway`）——并把网关配对到设备本体的 Core：
-
-1. **前置条件**：
-   - 一台**原厂、未 Root 的斐讯 R1**，已在 R1 设置（网络/开发者选项）里开启 **ADB over Wi-Fi**，并与电脑同一局域网。
-   - 一台装有 `adb`（Android platform-tools）的 Mac/PC，`adb version` 可用。
-   - 本地准备好两个 APK 文件：**伴侣核心**（`companion/android-core/`，`armeabi-v7a`，用 `./tools/build_android_core_apk.sh --abi armeabi-v7a` 自行编译；源码已在本仓，构建脚本与预编译 APK 随即将发布的 `v0.6.0` 提供）与 **Android 网关**（`universal`，从网关仓下载或自行编译）。
-2. **连接**：`adb connect <R1_IP>:5555`（R1 的 ADB over Wi-Fi 端口），用 `adb devices -l` 确认设备在线。
-3. **执行脚本**：`python3 tools/provision_r1.py --ip <R1_IP> --device-id r1-study --core-host 127.0.0.1 --room "书房"`（按 `v2.6.0` 的 R1 指南把脚本指向你的两个 APK 文件）。脚本随后按顺序执行：
-   - **装前卫生检查**：清理 `/data/local/tmp` 里的旧版 Home Mate APK、强制停止 `homes.mymate.core` 与 `homes.mymate.gateway`，并检查 `/data` 剩余空间（`df`）。
-   - **局域网 HTTP 拉取 APK——不做大文件 `adb push`**：脚本把两个 APK 通过局域网 HTTP 提供下载，并推送一个内置的小体积 **downloader DEX** 到 R1，由它自行拉取 APK（原厂 R1 `adbd` 处理大文件推送容易失败）。
-   - **后台分离式安装 + 轮询结果**：经 `app_process` 调用 `pm install`（原厂 R1 `adbd` 禁止裸 `pm install`）后台执行，并轮询直到拿到安装结果。**上一次安装仍在进行时，绝不重复下发 `pm install`。**
-   - **开机自启**：`CoreBootReceiver` + 前台 `CoreHostService` 立即拉起节点，并在每次重启后自动运行。
-   - **版本回读**：查询两个包（`homes.mymate.core` / `homes.mymate.gateway`）并校验已安装版本与你提供的 APK 一致。
-   - **稳定设备 id**：`--device-id r1-study` 写入系统 settings 存储，重装也不丢（不再产生孤儿 `android-rk322x-box-*` 设备行）。
-4. **验证与配置**：浏览器打开 `http://<R1_IP>:8930/`——`/api/v0/status` 应显示 `"profile":"phicomm-r1"` 且网关已连上回环 `127.0.0.1:8932`——然后按下文**首次控制台配置**完成 ASR / LLM / TTS（与 Home Assistant）配置。
+2. **1 秒 ADB + 纯 HTTP `BootInstaller` 一键装机（推荐）**：直接双击 **[yes999zc/home-mate-gateway-android](https://github.com/yes999zc/home-mate-gateway-android)** 的 `tools/install_r1_macos.command`（macOS）/ `tools/install_r1_windows.bat`（Windows）向导，或运行 `tools/provision_r1.py`：
+   - **仅 1 秒 ADB，告别大包 `adb push` 卡死**：推送约 25 KB 的微型引导器 `hm-dl.dex`，收到 HTTP `phase=hello` 回调后**立即断开 ADB**，后续断点续传下载 APK、SHA-256 校验、机内独立 `pm install -r`、启动 `CoreMainActivity` 与网关配对均 100% 走局域网纯 HTTP。
+   - **后续升级走 Web-OTA，零 ADB**：首次装机完成后，在 `http://<R1_IP>:8930/` 控制台直接上传新 APK 即可自主完成下载、校验、安装与重启自愈（`OtaUpgradeManager` 内置回环 `adbd` 复位重试）。
+   - **稳定设备 id 与回环锁**：`--device-id r1-study` 持久化写入系统 settings（重装不产生孤儿设备行）；伴侣默认 `HM_GATEWAY_BIND=127.0.0.1:8932`、`HM_GATEWAY_ALLOW_LAN=0` + `HM_GATEWAY_LOCK_LOOPBACK=1`（如需局域网接入可在控制台显式开启「允许局域网网关」）。
+3. **配置与开机自启**：浏览器打开 `http://<R1_IP>:8930/` 配置 ASR / LLM / TTS；前台 `CoreHostService` + `CoreBootReceiver` 开机自动拉起 `libhmcore.so` 并守护运行，`rustls` + `webpki-roots` 确保 Android 5.1 过期系统 CA 下现代 TLS 依然可用。
 
 #### 让 AI 编程助手部署 R1 单机独立伴侣核心
 ```text
@@ -535,16 +491,16 @@ R1 的常规安装只需一条命令脚本：**[yes999zc/home-mate-gateway-andro
 【请先替换下方示例信息为你的实际情况】
 - R1 局域网 IP：192.168.1.60（原厂固件，未 Root，已在 R1 设置里开启 ADB over Wi-Fi）
 - adb：电脑已装 Android platform-tools（`adb version` 可用），电脑与 R1 同一局域网
-- APK 文件：伴侣核心 APK（companion/android-core，armeabi-v7a）+ Android 网关 APK（universal），从源码编译或下载 Release 产物（预编译 APK 随即将发布的 Core v0.6.0 / 网关 v2.6.0 提供）
+- APK 文件：伴侣核心 APK（companion/android-core，armeabi-v7a，用 `./tools/build_android_core_apk.sh --abi armeabi-v7a` 构建）+ Android 网关 APK（`home-mate-gateway-android` Release v2.6.0 `universal`）
 - 期望设备 id 与房间：r1-study / "书房"
 - 部署形态：单机独立全合一——网关经回环 127.0.0.1:8932 配对设备本体的 Core
 
 请严格按以下全流程安全执行：
-1. 预检：执行 `adb connect 192.168.1.60:5555`，确认 `adb devices -l` 里出现该设备（斐讯 R1 / RK3229），并用 `adb -s 192.168.1.60:5555 shell df -k /data` 检查剩余空间。严禁刷机、解锁、Root——本流程只安装普通 APK。
-2. 用官方脚本安装与配机：执行 `python3 ../home-mate-gateway-android/tools/provision_r1.py --ip 192.168.1.60 --device-id r1-study --core-host 127.0.0.1 --room "书房"`（按 v2.6.0 的 R1 指南把脚本指向我的两个 APK 文件；provision_r1.py 随即将发布的网关 v2.6.0 提供——在此之前请按 docs/android-standalone-core.zh-CN.md 的手动 app_process 步骤操作）。让脚本完成装前卫生检查（清理旧 APK、强制停止 homes.mymate.core/.gateway、df /data 检查）、经内置 downloader DEX 走局域网 HTTP 拉取 APK（不做大文件 adb push）、后台 app_process `pm install` 并轮询结果。上一次 `pm install` 仍在进行时，绝不重复下发安装指令——必须先等到轮询结果。
-3. 验证安装与自启：回读两个包的版本（`adb -s 192.168.1.60:5555 shell dumpsys package homes.mymate.core | grep versionName`，再对 homes.mymate.gateway 执行同样命令），确认与我提供的 APK 版本一致；将 R1 重启一次，确认节点自动拉起（CoreBootReceiver）且 `http://192.168.1.60:8930` 重新返回 HTTP 200。
-4. 验证配对与身份：`curl http://192.168.1.60:8930/api/v0/status` 必须显示 `"profile":"phicomm-r1"`、网关已连上 127.0.0.1:8932、设备 id 为 `r1-study`（该 id 必须跨重装保持——绝不留下孤儿 `android-rk322x-box-*` 设备行）。
-5. 引导我在 `http://192.168.1.60:8930` 完成首次配置（ASR/LLM/TTS、可选 S2S 全双工卡片、Home Assistant），并配对家庭管理员令牌（保存在 Git 之外，chmod 600）。安全规则：绝不关闭回环网关锁（`HM_GATEWAY_LOCK_LOOPBACK=1`）、绝不擅自开启「允许局域网网关」；绝不把真实 IP、令牌或签名证书提交到 Git；绝不跨 R1 复制声学标定参数；绝不刷写任何分区。
+1. 预检：核验本地两个 APK 与 `SHA256SUMS.txt`；严禁刷机、解锁、Root，且严禁对原厂 R1 执行前台 `adb install -r` 或大文件 `adb push`（原厂单线程 `adbd` 极易卡死或断连杀进程）。
+2. 使用官方「1 秒 ADB + 纯 HTTP BootInstaller」一键装机：执行 `python3 ../home-mate-gateway-android/tools/provision_r1.py --ip 192.168.1.60 --device-id r1-study --core-host 127.0.0.1 --room "书房" --core-apk <伴侣APK路径> --apk <网关APK路径>`（或引导我双击 `tools/install_r1_macos.command` / `tools/install_r1_windows.bat` 向导）。脚本会在 `hm-dl.dex` 回调后立即断开 ADB，全程经局域网纯 HTTP 完成传输、SHA-256 校验、机内独立安装与启动校验；若遇旧包签名冲突，追加 `--uninstall-on-sig-mismatch`。
+3. 核验上线与身份：确认命令退出码为 0 且本机 `adb devices` 无残留连接（避免占用 R1 单线程 `adbd` 阻塞后续 Web-OTA）；访问 `curl http://192.168.1.60:8930/api/v0/status` 确认 `"profile":"phicomm-r1"`、网关已连上 `127.0.0.1:8932` 且设备 id 为 `r1-study`。
+4. 引导我在 `http://192.168.1.60:8930` 完成首次配置（ASR/LLM/TTS、可选 S2S 全双工、Home Assistant），配对家庭管理员令牌（保存在 Git 之外，chmod 600），并说明后续网关升级直接在控制台走 Web-OTA 无需再连 ADB。
+5. 安全规则：绝不关闭回环网关锁（`HM_GATEWAY_LOCK_LOOPBACK=1`）或擅自开启「允许局域网网关」；绝不把真实 IP、令牌或签名证书提交到 Git；绝不跨不同 R1 硬件复制声学标定参数。
 ```
 
 ---
