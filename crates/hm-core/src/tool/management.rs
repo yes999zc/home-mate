@@ -29,6 +29,7 @@ pub const DEVICE_NOT_FOUND: &str = "DEVICE_NOT_FOUND";
 pub const MANAGE_REJECTED: &str = "MANAGE_REJECTED";
 pub const VOLUME_UNCONFIRMED: &str = "VOLUME_UNCONFIRMED";
 pub const MODE_UNCONFIRMED: &str = "MODE_UNCONFIRMED";
+pub const BLUETOOTH_UNCONFIRMED: &str = "BLUETOOTH_UNCONFIRMED";
 pub const BAD_ARGS: &str = "BAD_ARGS";
 
 /// How long a tool waits for the device's own receipt. The device answers in
@@ -961,6 +962,238 @@ impl Tool for PlaybackReadTool {
     }
 }
 
+// --- bluetooth sink toggle (capability-gated `bluetooth_sink`) ---------------
+
+/// Parse an unambiguous local voice command to turn the originating speaker's
+/// Bluetooth sink ON (`Some(true)`) or OFF (`Some(false)`).
+///
+/// Only matches short direct commands targeting the current speaker; room- or
+/// device-qualified commands (e.g. "把客厅蓝牙打开") and questions ("蓝牙开着吗")
+/// return `None` so the LLM + `system.bluetooth` tool resolve them accurately.
+pub fn parse_bluetooth_fast_path(text: &str) -> Option<bool> {
+    let mut s = text.trim().to_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    loop {
+        let trimmed = s
+            .trim_end_matches(|c: char| {
+                matches!(
+                    c,
+                    '。' | '！' | '？' | '，' | '、' | '.' | '!' | '?' | ',' | ' '
+                )
+            })
+            .trim();
+        let next = trimmed
+            .strip_suffix("一下")
+            .or_else(|| trimmed.strip_suffix("吧"))
+            .or_else(|| trimmed.strip_suffix("啊"))
+            .or_else(|| trimmed.strip_suffix("呢"))
+            .or_else(|| trimmed.strip_suffix("呀"))
+            .or_else(|| trimmed.strip_suffix("了"))
+            .unwrap_or(trimmed)
+            .trim();
+        if next.len() == s.len() {
+            break;
+        }
+        s = next.to_string();
+    }
+    loop {
+        let next = s
+            .strip_prefix("请")
+            .or_else(|| s.strip_prefix("帮我"))
+            .or_else(|| s.strip_prefix("麻烦"))
+            .or_else(|| s.strip_prefix("给我"))
+            .or_else(|| s.strip_prefix("please "))
+            .unwrap_or(&s)
+            .trim();
+        if next.len() == s.len() {
+            break;
+        }
+        s = next.to_string();
+    }
+    let s = s.strip_prefix("把").unwrap_or(&s).trim();
+    match s {
+        "打开蓝牙" | "开启蓝牙" | "开蓝牙" | "蓝牙打开" | "蓝牙开启" | "蓝牙开"
+        | "打开蓝牙开关" | "开启蓝牙开关" | "打开蓝牙音箱" | "开启蓝牙音箱"
+        | "turn on bluetooth" | "enable bluetooth" | "bluetooth on" | "open bluetooth" => {
+            Some(true)
+        }
+        "关闭蓝牙" | "关掉蓝牙" | "关蓝牙" | "蓝牙关闭" | "蓝牙关掉" | "蓝牙关"
+        | "关闭蓝牙开关" | "关掉蓝牙开关" | "关闭蓝牙音箱" | "关掉蓝牙音箱" | "退出蓝牙"
+        | "断开蓝牙" | "turn off bluetooth" | "disable bluetooth" | "bluetooth off"
+        | "close bluetooth" => Some(false),
+        _ => None,
+    }
+}
+
+pub struct BluetoothTool {
+    rt: Arc<ManagementRuntime>,
+}
+
+impl BluetoothTool {
+    pub fn new(rt: Arc<ManagementRuntime>) -> Self {
+        Self { rt }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for BluetoothTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: "system.bluetooth".into(),
+            service: "system".into(),
+            side_effect: SideEffect::Mutate,
+            description: "打开、关闭或查询支持蓝牙音箱能力（bluetooth_sink）的设备蓝牙开关；关闭蓝牙时会同时熄灭蓝牙关联灯效。结果只认设备回执，不支持的设备会如实说明".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean", "description": "true 打开蓝牙，false 关闭蓝牙；省略则查询当前蓝牙状态" },
+                    "device": { "type": "string", "description": "设备名或房间；不填优先使用当前发问音箱" }
+                }
+            }),
+        }
+    }
+
+    fn availability(&self) -> Availability {
+        Availability::Ready
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolCtx) -> ToolResult {
+        if ctx.is_cancelled() {
+            return ToolResult::cancelled();
+        }
+        let device = match self
+            .rt
+            .resolve_device_for_ctx(args.get("device").and_then(Value::as_str), ctx)
+        {
+            Ok(d) => d,
+            Err(e) => return ToolResult::failed(DEVICE_NOT_FOUND, e, false),
+        };
+        if let Some(denied) = self.rt.check_lan_exempt_device(&device, ctx) {
+            return denied;
+        }
+        let label = self.rt.label(&device);
+        let subject = format!("{label}的蓝牙");
+
+        // Validate optional `enabled`: omitted/null => query mode; non-boolean => BAD_ARGS.
+        let enabled = match args.get("enabled") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => {
+                return ToolResult::failed(
+                    BAD_ARGS,
+                    "enabled 参数必须是布尔值（true 或 false）",
+                    false,
+                );
+            }
+        };
+
+        // Query mode when `enabled` is omitted.
+        let Some(enabled) = enabled else {
+            if !self.rt.hub.device_supports(&device, "bluetooth_sink") {
+                return ToolResult::failed(
+                    MANAGE_REJECTED,
+                    format!("{label}不支持蓝牙音箱功能"),
+                    false,
+                );
+            }
+            return match self.rt.hub.device_bluetooth(&device) {
+                Some(bt) => {
+                    let answer = if bt.enabled && bt.connected && !bt.peer_name.is_empty() {
+                        format!("{label}蓝牙已开启，当前连接了{}。", bt.peer_name)
+                    } else if bt.enabled && bt.connected {
+                        format!("{label}蓝牙已开启，当前已连接设备。")
+                    } else if bt.enabled {
+                        format!("{label}蓝牙已开启，目前等待连接。")
+                    } else {
+                        format!("{label}蓝牙当前是关闭状态。")
+                    };
+                    ToolResult::observed_ok(json!({
+                        "device": device,
+                        "enabled": bt.enabled,
+                        "connected": bt.connected,
+                        "peer_name": bt.peer_name,
+                        "discoverable": bt.discoverable,
+                        "source": bt.source,
+                        "replace_answer": true,
+                        "rendered_answer": answer,
+                    }))
+                }
+                None => ToolResult::observed_ok(json!({
+                    "device": device,
+                    "enabled": Value::Null,
+                    "replace_answer": true,
+                    "rendered_answer": format!("{label}还没有上报蓝牙状态。"),
+                })),
+            };
+        };
+
+        let target_label = if enabled { "开启" } else { "关闭" }.to_string();
+        match self
+            .rt
+            .hub
+            .set_bluetooth_confirmed(&device, enabled, Duration::from_secs(3))
+            .await
+        {
+            Ok(v) if v["applied"].as_bool() == Some(true) => {
+                let answer = if enabled {
+                    "蓝牙已打开，可以连接了。"
+                } else {
+                    "蓝牙已关闭，蓝牙灯效也已关闭。"
+                };
+                let mut payload = v;
+                payload["replace_answer"] = json!(true);
+                payload["rendered_answer"] = json!(answer);
+                ToolResult {
+                    status: ToolStatus::Completed,
+                    evidence: Evidence::DeviceConfirmed,
+                    result: Some(payload),
+                    error: None,
+                    fact: Some(fact(subject, "set", Some(target_label), true, None)),
+                }
+            }
+            Ok(v) => {
+                let detail = v["detail"]
+                    .as_str()
+                    .unwrap_or("设备没有回报蓝牙状态")
+                    .to_string();
+                ToolResult {
+                    status: ToolStatus::Unknown,
+                    evidence: Evidence::Unknown,
+                    result: Some(v),
+                    error: Some(ToolError {
+                        code: BLUETOOTH_UNCONFIRMED.into(),
+                        retryable: true,
+                        detail: detail.clone(),
+                    }),
+                    fact: Some(fact(
+                        subject,
+                        "set",
+                        Some(target_label),
+                        false,
+                        Some(detail),
+                    )),
+                }
+            }
+            Err(e) => {
+                let friendly = if e.contains("bluetooth_sink") {
+                    format!("{label}不支持蓝牙音箱功能")
+                } else {
+                    e.clone()
+                };
+                ToolResult::failed(MANAGE_REJECTED, friendly.clone(), false).with_fact(fact(
+                    subject,
+                    "set",
+                    Some(target_label),
+                    false,
+                    Some(friendly),
+                ))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod playback_reading_tests {
     use super::*;
@@ -1030,5 +1263,26 @@ mod playback_reading_tests {
         let res = tool.execute(json!({}), &ctx).await;
         assert_eq!(res.status, ToolStatus::Failed);
         assert_eq!(res.error.unwrap().code, DEVICE_NOT_FOUND);
+    }
+
+    #[test]
+    fn parse_bluetooth_fast_path_handles_variants_and_rejects_ambiguous() {
+        assert_eq!(parse_bluetooth_fast_path("打开蓝牙"), Some(true));
+        assert_eq!(parse_bluetooth_fast_path("帮我开启蓝牙吧！"), Some(true));
+        assert_eq!(parse_bluetooth_fast_path("请把蓝牙打开一下。"), Some(true));
+        assert_eq!(parse_bluetooth_fast_path("turn on bluetooth"), Some(true));
+        assert_eq!(parse_bluetooth_fast_path("关闭蓝牙"), Some(false));
+        assert_eq!(parse_bluetooth_fast_path("关掉蓝牙吧"), Some(false));
+        assert_eq!(parse_bluetooth_fast_path("帮我把蓝牙关了"), Some(false));
+        assert_eq!(
+            parse_bluetooth_fast_path("Turn Off Bluetooth."),
+            Some(false)
+        );
+
+        // Room-qualified or conversational queries stay with LLM + system.bluetooth tool.
+        assert_eq!(parse_bluetooth_fast_path("把客厅的蓝牙打开"), None);
+        assert_eq!(parse_bluetooth_fast_path("蓝牙现在开着吗"), None);
+        assert_eq!(parse_bluetooth_fast_path("蓝牙怎么配对"), None);
+        assert_eq!(parse_bluetooth_fast_path(""), None);
     }
 }

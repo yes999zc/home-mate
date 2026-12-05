@@ -186,6 +186,10 @@ pub(super) async fn status(
         Some(dev) => voice_settings.effective_for(dev).tail_blind_ms,
         None => voice_settings.tail_blind_ms,
     };
+    let audio_eq = state
+        .config
+        .audio_eq()
+        .unwrap_or_else(|_| state.store.runtime_profile().default_audio_eq());
     let tail_mismatch = enrich_gateway_tail_mismatch(&mut gateway, &voice_settings);
     Json(json!({
         "product": "Home Mate",
@@ -193,6 +197,11 @@ pub(super) async fn status(
         "assistant_name": state.effective_assistant_name(),
         "now_ms": crate::id::now_ms(),
         "version": env!("CARGO_PKG_VERSION"),
+        "profile": state.store.runtime_profile().as_str(),
+        "audio_eq": {
+            "curve": audio_eq.curve,
+            "passthrough": audio_eq.curve == "off",
+        },
         "build": { "version": crate::CORE_VERSION, "id": crate::BUILD_ID },
         "data_dir": state.data_dir.display().to_string(),
         "services": services,
@@ -350,6 +359,11 @@ pub(super) async fn system_factory_reset(
                 Json(json!({ "error": e.to_string() })),
             )
         })?;
+    // C2 slice 2: the reset erased `audio_eq` and every per-device override,
+    // so each online EQ-capable device must receive its default again —
+    // otherwise the gateway keeps its persisted pre-reset curve while the
+    // console shows the default (the documented fresh-install rule).
+    state.voice.push_audio_eq_defaults_after_reset();
     state.auth.reset_after_factory_reset().map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,

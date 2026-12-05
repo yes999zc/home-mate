@@ -27,6 +27,8 @@ mod d2_tests;
 mod d3_tests;
 mod input;
 mod input_turn;
+mod keyword_class;
+mod media_slice;
 mod mode;
 mod owner;
 mod participation;
@@ -39,6 +41,7 @@ mod settings;
 mod takeover_tests;
 #[cfg(test)]
 mod tests;
+mod trigger_evidence;
 mod turn;
 #[cfg(test)]
 mod v2_tests;
@@ -64,6 +67,8 @@ use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{broadcast, mpsc};
 
 /// XiaoAi-style L1+L2 acoustic telemetry & pre-arbitration timeline cursor (#261).
+/// In practice this is the optional evidence a `Keyword` fact carries, so the
+/// gateway's declared class (contract v0.33) rides it as well.
 #[derive(Debug, Clone, Default)]
 pub(super) struct WakeAcoustics {
     pub(super) tier: Option<String>,
@@ -71,6 +76,9 @@ pub(super) struct WakeAcoustics {
     pub(super) max_gap_ms: Option<u64>,
     pub(super) l2_passed: Option<bool>,
     pub(super) wake_end_cursor: Option<u64>,
+    /// `Keyword.class` exactly as the gateway sent it; `None` when it sent
+    /// none. Parsed by [`keyword_class::KeywordClass::parse`].
+    pub(super) class: Option<String>,
 }
 
 /// Runtime rollback switch for Tier-2 physical wake-word timeline slicing
@@ -259,6 +267,24 @@ pub(crate) struct ReflexDeploy {
     pub(crate) kws_score: f64,
     pub(crate) applied_threshold: f32,
     pub(crate) applied_score: f32,
+    /// Contract v0.33: did this deploy carry the `intents` map? False for a
+    /// gateway that did not declare `kws_intents` (it got the frame it always
+    /// had), which is the honest answer to "why does this unit report no class".
+    pub(crate) intents_carried: bool,
+}
+
+/// Contract v0.33: a pause shortcut the spotter heard during media playback
+/// while the echo path was unreliable. It is NOT executed on the spotter's
+/// word alone; the ASR transcript of the same audio has to end with the same
+/// word inside [`VoicePipeline::SHORTCUT_CONFIRM_WINDOW_MS`].
+#[derive(Clone)]
+pub(crate) struct PendingShortcut {
+    pub(crate) word: String,
+    pub(crate) since_ms: u64,
+    /// Trigger-evidence id of the hit that was held (see `keyword_trigger_evidence`).
+    pub(crate) evidence: String,
+    /// Why the spotter alone was not trusted (`self_heard`, `echo_health`).
+    pub(crate) why: serde_json::Value,
 }
 
 /// The live waiting cue for a device (B-M0). Tracked apart from `outputs`
@@ -489,6 +515,11 @@ struct DeviceVoiceState {
     /// Last assistant_state actually SENT to the gateway ("" = never; the
     /// wire value is the honest "what the gateway was told", not intent).
     assistant_last: String,
+    /// Contract v0.33: how many `assistant_state` frames left for this
+    /// device. A keyword is answered by exactly one; the wrapper around the
+    /// keyword handler compares this before and after to avoid a second one
+    /// when the handling already sent a state change.
+    assistant_sent: u64,
     fleet_playback_channel: &'static str,
     fleet_playback_preview: String,
     fleet_playback_sent_ms: u64,
@@ -526,6 +557,21 @@ struct DeviceVoiceState {
     /// with (0.0 = not reported, an older gateway).
     kws_threshold: f32,
     kws_score: f32,
+    /// Contract v0.33: the KWS input gain the loaded model said it applies
+    /// (`kws_gain=` on the spotter's ready line; None = not reported).
+    kws_gain: Option<f32>,
+    /// Contract v0.33: keyword hits by class as this core resolved it
+    /// (`wake` / `shortcut` / `retreat`), and how many keyword facts carried a
+    /// class from the gateway versus were inferred here.
+    keyword_by_class: std::collections::BTreeMap<&'static str, u64>,
+    keyword_class_from_gateway: u64,
+    keyword_class_inferred: u64,
+    /// Contract v0.33: pause shortcuts held for ASR confirmation, confirmed
+    /// by it, and left unconfirmed.
+    shortcuts_held: u64,
+    shortcuts_confirmed: u64,
+    shortcuts_unconfirmed: u64,
+    pending_shortcut: Option<PendingShortcut>,
     /// Keyword events this pipeline ACTED on (stop submitted).
     keyword_stops: u64,
     /// R1g: keyword hits that were a WAKE (nothing was playing) — window +
@@ -639,6 +685,28 @@ struct DeviceVoiceState {
     /// Whether this device's KWS/reflex config has already been reconciled via
     /// `config_apply_v2` during the current online session (reset on join/offline).
     kws_reconciled: bool,
+    /// C2 slice 2: whether this device's output tone (per-device override or
+    /// the class/profile default) has already been pushed via
+    /// `config_apply_v2` during the current online session (reset on
+    /// join/offline, and reset again on a failed apply so the push retries on
+    /// the next online event — the LX06 `state_revision_mismatch` lesson).
+    audio_eq_reconciled: bool,
+    /// C3: the deadline of the bounded interaction slice a media-period wake
+    /// opened (per-device `media_wake_slice` switch ON only). The ticker
+    /// closes the session when it expires with no live input/task — the media
+    /// itself never paused, so there is nothing to resume.
+    media_slice_until_ms: Option<u64>,
+    /// C3 (`wake_unheard`): armed when a KEYWORD wake opened a follow window
+    /// that no ASR segment has consumed yet. Cleared by any acted-on
+    /// transcript; if the window closes by timeout while still armed, the
+    /// sweep records `wake_unheard` and plays one short cue.
+    wake_unheard_armed: Option<u64>,
+    /// C3 (audit E-4.4): the assistant's LAST completed answer ended with a
+    /// question mark — a bare answer ("好的"/"是的"/"行") is now expected and
+    /// passes the filler gate inside the conversation window. Set when a turn
+    /// finishes such an answer; cleared when the window closes. Without it the
+    /// dot2-d guard stays: a stray 「是的」 after 拜拜 is still dropped.
+    answer_expected_since_ms: Option<u64>,
 }
 
 impl DeviceVoiceState {
@@ -1241,6 +1309,10 @@ pub struct VoicePipeline {
     /// Keyed per device so concurrent diagnostic captures never overwrite or
     /// block each other (`MG-P2-01`).
     mic_capture: Mutex<HashMap<String, MicCapture>>,
+    /// Contract v0.33 trigger evidence: one rolling pre-hit ring per device,
+    /// and the finished recordings (at most `KEEP`, newest win). Memory only.
+    trigger_rings: Mutex<HashMap<String, trigger_evidence::TriggerRing>>,
+    trigger_evidence: Mutex<std::collections::VecDeque<trigger_evidence::TriggerRecording>>,
     /// M6b (S3): the bounded on-disk journal. The in-memory ring above stays
     /// the console's live view (100 events); acceptance needs the whole
     /// window, so every note ALSO goes here. `None` = the directory could
@@ -1409,9 +1481,24 @@ impl VoicePipeline {
     /// True when `device` belongs to the fixed household speaker acoustic domain
     /// (loopback speakers, synthetic test devices without `peer_addr`, and
     /// non-mobile fixed gateways). Non-loopback mobile gateways (such as
-    /// `"android-v2"`) are isolated from household arbitration, passive
-    /// presence, sovereignty playback notices, and foreign cues (`MG-P0-04`).
+    /// `"android-v2"`) are isolated by default (`MG-P0-04`), unless explicitly
+    /// opted into household arbitration via per-device `device_overrides`
+    /// (`wake_arbitration: enforce|observe`) or assigned a household `room`
+    /// label without an explicit `wake_arbitration: off` override.
     pub fn device_in_household_acoustic_domain(&self, device: &str) -> bool {
+        let explicit_arb = crate::lock_or_recover(&self.settings, "voice.settings")
+            .device_overrides
+            .get(device)
+            .and_then(|o| o.wake_arbitration);
+        if matches!(
+            explicit_arb,
+            Some(WakeArbitration::Enforce | WakeArbitration::Observe)
+        ) {
+            return true;
+        }
+        if explicit_arb != Some(WakeArbitration::Off) && !self.room_of(device).trim().is_empty() {
+            return true;
+        }
         if !self.hub.device_in_household_acoustic_domain(device) {
             return false;
         }
@@ -1426,6 +1513,16 @@ impl VoicePipeline {
             }
         }
         true
+    }
+
+    /// Count of online devices participating in this Core's household acoustic
+    /// domain (including opted-in / room-assigned stationary Android gateways).
+    pub fn online_household_acoustic_device_count(&self) -> usize {
+        self.hub
+            .online_device_ids()
+            .into_iter()
+            .filter(|id| self.device_in_household_acoustic_domain(id))
+            .count()
     }
 
     pub fn new(
@@ -1512,6 +1609,8 @@ impl VoicePipeline {
             announces: Mutex::new(announce::AnnounceStore::default()),
             s2s: Mutex::new(s2s::S2sStore::default()),
             mic_capture: Mutex::new(HashMap::new()),
+            trigger_rings: Mutex::new(HashMap::new()),
+            trigger_evidence: Mutex::new(std::collections::VecDeque::new()),
             wifi_provisioning: Mutex::new(std::collections::BTreeMap::new()),
             events_file,
             memory_extract_enabled: std::sync::atomic::AtomicBool::new(true),

@@ -3,6 +3,31 @@ use serde::{Deserialize, Serialize};
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CONFIG_FRAME_BYTES: usize = 64 * 1024;
 
+/// Contract v0.33: a device-descriptor capability. A gateway that declares it
+/// (1) accepts the `intents` map in its KWS deploy and (2) tags every
+/// `keyword` frame with the resulting `class`. The Linux gateway validates KWS
+/// values with `deny_unknown_fields`, so the map is sent ONLY on this
+/// declaration: every other gateway keeps the byte-identical block it already
+/// has, and its block hash (hence its loaded vocabulary) does not move.
+pub const KWS_INTENTS_CAPABILITY: &str = "kws_intents";
+
+/// Contract v0.33: the KWS input gain the LOADED spotter says it applies, read
+/// off the ready line a gateway forwards in `kws_report.detail`
+/// (`ready in 1200ms (threshold=0.20 score=2.50 kws_gain=2.50)`); `None` when
+/// it does not say. Gateway PR #96 appends `kws_gain=` to exactly this text
+/// (older text, e.g. Android's `ready (thr=… score=… · hm-kws sidecar)`, has
+/// no gain), so the text is what there is to parse. A gain that is not a
+/// positive finite number is "not reported", never shown as applied.
+pub fn applied_kws_gain(detail: &str) -> Option<f32> {
+    let tail = detail.split("kws_gain").nth(1)?;
+    let tail = tail.trim_start_matches(|c| c == ' ' || c == '=' || c == ':');
+    let end = tail
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .unwrap_or(tail.len());
+    let gain: f32 = tail[..end].parse().ok()?;
+    (gain.is_finite() && gain > 0.0).then_some(gain)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigBlock {
@@ -261,6 +286,25 @@ pub enum GatewayFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
     },
+    /// Capability-gated Bluetooth sink state fact (`bluetooth_sink`).
+    /// Echoes `BluetoothSet.task_id` when answering a remote toggle command;
+    /// carries `None` for boot reports, hardware buttons, or connection events.
+    BluetoothState {
+        device: String,
+        ts: u64,
+        seq: u64,
+        enabled: bool,
+        #[serde(default)]
+        connected: bool,
+        #[serde(default)]
+        peer_name: String,
+        #[serde(default)]
+        discoverable: bool,
+        #[serde(default)]
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+    },
     PlayReceipt {
         task_id: String,
         stage: String,
@@ -436,6 +480,17 @@ pub enum GatewayFrame {
         max_gap_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         l2_passed: Option<bool>,
+        /// Contract v0.33: the class the reporting gateway assigned to this
+        /// hit — `wake` | `shortcut` | `retreat` | `exit` — taken from the
+        /// `intents` map its KWS deploy carried, so a gateway no longer has to
+        /// guess what a word means (R1 2.5.1 paused external playback on every
+        /// non-retreat hit). A declaration, not a decision: the core still
+        /// resolves the intent from its own table and records any disagreement.
+        /// Absent on an older gateway; the core then infers the class from the
+        /// map it deployed. A raw string on purpose: an unknown value must
+        /// never make the frame fail to decode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<String>,
     },
     /// v0.2.5 (D/T5): the device heard genuine near-end speech while its
     /// voice channel was playing (onset + echo cross-correlation guard),
@@ -858,6 +913,14 @@ pub enum CoreFrame {
         /// the receipt echoes it so "installed" can name both.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         intents_hash: String,
+        /// Contract v0.33: the deployed word→intent map itself —
+        /// `[word, intent]` pairs, enabled words only, in table order (the
+        /// exact lines `intents_hash` covers). It is what lets a gateway
+        /// classify a hit as `Keyword.class` instead of guessing. Sent only to
+        /// a device whose descriptor declares `kws_intents`; every other
+        /// gateway receives the frame it always did.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        intents: Vec<(String, String)>,
         /// Contract v2 #4 (2026-11-16): the spotter's sensitivity. The
         /// gateway passes them to the sidecar as `KWS_THRESHOLD`/`KWS_SCORE`
         /// and reports back the values the MODEL actually loaded.
@@ -891,6 +954,15 @@ pub enum CoreFrame {
         task_id: String,
         device: String,
         muted: bool,
+    },
+    /// Capability-gated Bluetooth sink toggle (`bluetooth_sink`).
+    /// Sent ONLY to online devices advertising `"bluetooth_sink"`; routed on
+    /// `OutboundTier::Control`. `task_id` correlates the answering
+    /// `BluetoothState` fact from the device.
+    BluetoothSet {
+        task_id: String,
+        device: String,
+        enabled: bool,
     },
     /// (#35): configure LED ring night dimming schedule & physical orientation.
     LedConfig {
@@ -1022,6 +1094,17 @@ pub enum DeviceEvent {
         /// v1 mechanism: `MuteSet.task_id` echo (None = a device fact).
         task_id: Option<String>,
     },
+    BluetoothState {
+        device: String,
+        ts: u64,
+        seq: u64,
+        enabled: bool,
+        connected: bool,
+        peer_name: String,
+        discoverable: bool,
+        source: String,
+        task_id: Option<String>,
+    },
     /// M6a: `played_ms` is what the device WROTE; `consumed_ms` (with the
     /// basis that produced it) is how much the DAC consumed. M5's resume
     /// cursor must read `consumed_ms` and must not treat `played_ms` as
@@ -1099,6 +1182,8 @@ pub enum DeviceEvent {
         wake_dur_ms: Option<u64>,
         max_gap_ms: Option<u64>,
         l2_passed: Option<bool>,
+        /// Contract v0.33: the gateway's declared class (see the frame).
+        class: Option<String>,
     },
     /// v0.2.5 (D/T5): genuine near-end speech detected during voice
     /// playback, with the onset pre-roll PCM (decoded S16LE @16k mono).

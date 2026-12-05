@@ -199,16 +199,27 @@ pub struct Store {
     /// public-service configs (weather, news, search, openapi) when tests run
     /// against an in-process mock server. Always `false` in production.
     allow_loopback_public: std::sync::atomic::AtomicBool,
+    /// Active runtime hardware profile (`HM_PROFILE`) associated with this store.
+    profile: crate::profile::RuntimeProfile,
 }
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        let profile = crate::profile::RuntimeProfile::from_env();
+        Self::open_with_profile(path, &profile)
+    }
+
+    pub fn open_with_profile(
+        path: &Path,
+        profile: &crate::profile::RuntimeProfile,
+    ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        profile.apply_sqlite_pragmas(&conn)?;
         // The key lives beside the database (`data/secret.key`), so a DB copy
         // alone does not carry a usable credential set.
         let data_dir = path.parent().unwrap_or(Path::new("."));
@@ -222,21 +233,33 @@ impl Store {
             openapi_gate: Mutex::new(()),
             vault,
             allow_loopback_public: std::sync::atomic::AtomicBool::new(false),
+            profile: profile.clone(),
         };
         store.migrate()?;
         Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self> {
+        let profile = crate::profile::RuntimeProfile::from_env();
+        Self::open_in_memory_with_profile(&profile)
+    }
+
+    pub fn open_in_memory_with_profile(profile: &crate::profile::RuntimeProfile) -> Result<Self> {
         let conn = Connection::open_in_memory()?;
+        profile.apply_sqlite_pragmas(&conn)?;
         let store = Self {
             conn: Mutex::new(conn),
             openapi_gate: Mutex::new(()),
             vault: Ok(SecretVault::ephemeral()),
             allow_loopback_public: std::sync::atomic::AtomicBool::new(false),
+            profile: profile.clone(),
         };
         store.migrate()?;
         Ok(store)
+    }
+
+    pub fn runtime_profile(&self) -> &crate::profile::RuntimeProfile {
+        &self.profile
     }
 
     /// Allow loopback (`127.0.0.1` / `::1`) URLs for public outbound services

@@ -239,7 +239,12 @@ pub fn fields() -> Vec<FieldDescriptor> {
     for (prefix, names, kind) in [
         ("mode", "retreat_intent", "boolean"),
         ("mode", "retreat_words", "array"),
-        ("mode", "retreat_ack window_close_ack truncation_notice", "string"),
+        (
+            "mode",
+            "retreat_ack window_close_ack truncation_notice wake_unheard_ack",
+            "string",
+        ),
+        ("mode", "media_wake_slice wake_unheard_cue", "boolean"),
         ("mode.wake_ack", "enabled", "boolean"),
         ("mode.wake_ack", "phrases", "array"),
         ("mode.filler", "delay_ms tool_delay_ms", "integer"),
@@ -370,7 +375,7 @@ pub fn fields() -> Vec<FieldDescriptor> {
     add(
         paths(
             "unit_acoustic_profiles.*",
-            "volume_cap mix_gain vad_threshold onset_threshold_dbfs mic_gain_offset_db",
+            "volume_cap mix_gain vad_threshold onset_threshold_dbfs media_duck_db mic_gain_offset_db",
         ),
         "number",
         "unit",
@@ -445,7 +450,7 @@ pub fn fields() -> Vec<FieldDescriptor> {
         ),
         (
             "mode.device_overrides.*",
-            "barge_in keyword_interrupt proactive_speech follow_window_enabled follow_window_tone retreat_intent asr_wake_fallback proactive_asr_wake",
+            "barge_in keyword_interrupt proactive_speech follow_window_enabled follow_window_tone retreat_intent asr_wake_fallback proactive_asr_wake media_wake_slice wake_unheard_cue",
             "boolean",
             "unit",
             false,
@@ -454,6 +459,13 @@ pub fn fields() -> Vec<FieldDescriptor> {
             "mode.device_overrides.*",
             "wake_words retreat_words",
             "array",
+            "unit",
+            false,
+        ),
+        (
+            "mode.device_overrides.*",
+            "wake_unheard_ack",
+            "string",
             "unit",
             false,
         ),
@@ -569,6 +581,7 @@ pub fn fields() -> Vec<FieldDescriptor> {
                 | "mode.filler.resynth"
                 | "openapi.operations[].verification"
                 | "unit_acoustic_profiles.*.onset_threshold_dbfs"
+                | "unit_acoustic_profiles.*.media_duck_db"
         ) || (field.path.starts_with("mode.device_overrides.*.")
             && !field.path.starts_with("mode.device_overrides.*.wake_ack."));
         if field.path == "openapi.operations[].verification.expected"
@@ -835,6 +848,10 @@ fn enrich_descriptor(field: &mut FieldDescriptor) {
         "unit_acoustic_profiles.*.onset_threshold_dbfs" => {
             Some(num_bounds(Some(-120.0), Some(0.0)))
         }
+        // Descriptive metadata only: the owning validator
+        // (`UnitAcousticProfile::validate`) narrows 0.0 out (duck must be
+        // strictly negative, mirroring the gateway's `validate_acoustics`).
+        "unit_acoustic_profiles.*.media_duck_db" => Some(num_bounds(Some(-60.0), Some(0.0))),
         "unit_acoustic_profiles.*.mic_gain_offset_db" => Some(num_bounds(Some(-24.0), Some(24.0))),
         "mode.duplex_requested.*" => Some(Bounds {
             allowed: Some(vec!["half".into(), "full".into()]),

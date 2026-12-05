@@ -1,7 +1,10 @@
 <script setup lang="ts">
 /**
- * Sound style (M6c-2). Lives on the DEVICE page: it is a property of this
- * speaker, not of the conversation.
+ * Sound style (M6c-2) — since C2 slice 2 a PER-DEVICE control on the device
+ * page: what is shown and saved here is this speaker's own tone. When the
+ * device has no override the card shows the household default and marks it
+ * as inherited; "恢复默认" drops the override and follows the household
+ * default again.
  *
  * The voicing is fixed — EchoMuse's biscuit numbers: the driver correction
  * measured on this unit, its bass guard (the stock MBCL band 1) and three
@@ -13,7 +16,12 @@
  * point ~1.3 dB, so 均衡 sounds like the setting the user approved.
  */
 import { computed, ref, watch } from 'vue'
-import { getAudioEq, putAudioEq, type AudioCurve, type EqBandConfig } from '../../api'
+import {
+  getDeviceAudio,
+  putDeviceAudio,
+  type AudioCurve,
+  type EqBandConfig,
+} from '../../api'
 import { t } from '../../i18n'
 import { useSave } from '../../hooks/useSave'
 import Panel from '../Panel.vue'
@@ -37,6 +45,8 @@ const PRESETS: Record<Exclude<Preset, 'custom'>, number[]> = {
   bass: [0, -0.5, -1.5, -1.5, -0.5, 0, 0.5, 2, 0, 0],
 }
 
+const props = defineProps<{ device: string }>()
+
 const gains = ref<number[]>(BANDS.map(() => 0))
 const loaded = ref(false)
 const loadError = ref<unknown>(null)
@@ -51,6 +61,8 @@ const restoreCurve = ref<ActiveCurve>('echomuse')
 const defaultCurve = ref<ActiveCurve>('echomuse')
 const hasActiveCurve = ref(false)
 const offGrid = ref<EqBandConfig[]>([])
+/** C2 slice 2: this device's override and the inherited baseline. */
+const hasOverride = ref(false)
 /** Q as loaded per grid frequency: an unchanged save must not rewrite it
  * (the stored config may be a 3-band shape with Q 0.6/1.2/1.0). */
 const originalQ = ref<Record<number, number>>({})
@@ -103,22 +115,25 @@ function fromBands(bands: EqBandConfig[]): number[] {
 
 async function load(): Promise<void> {
   try {
-    const cfg = await getAudioEq()
-    gains.value = fromBands(cfg.bands)
-    baseCurve.value = cfg.curve
+    const cfg = await getDeviceAudio(props.device)
+    gains.value = fromBands(cfg.audio_eq.bands)
+    baseCurve.value = cfg.audio_eq.curve
     if (cfg.default?.curve && cfg.default.curve !== 'off') {
       defaultCurve.value = cfg.default.curve
     }
-    if (cfg.curve !== 'off') {
-      restoreCurve.value = cfg.curve
+    hasOverride.value = cfg.has_override
+    if (cfg.audio_eq.curve !== 'off') {
+      restoreCurve.value = cfg.audio_eq.curve
       hasActiveCurve.value = true
     } else if (!hasActiveCurve.value) {
       restoreCurve.value = defaultCurve.value
     }
     originalQ.value = Object.fromEntries(
-      cfg.bands.filter((b) => BANDS.some((f) => Math.abs(b.freq - f) < 1)).map((b) => [b.freq, b.q]),
+      cfg.audio_eq.bands
+        .filter((b) => BANDS.some((f) => Math.abs(b.freq - f) < 1))
+        .map((b) => [b.freq, b.q]),
     )
-    offGrid.value = cfg.bands
+    offGrid.value = cfg.audio_eq.bands
       .filter((b) => !BANDS.some((f) => Math.abs(b.freq - f) < 1))
       .map((b) => ({ ...b }))
     loaded.value = true
@@ -137,26 +152,49 @@ function retry(): void {
 }
 
 watch(
-  () => loaded.value,
-  () => {
-    if (!loaded.value) void load().catch(() => undefined)
+  () => [props.device, loaded.value] as const,
+  ([device]) => {
+    if (!loaded.value && device) void load().catch(() => undefined)
   },
   { immediate: true },
 )
 
 async function save(): Promise<void> {
   await run(async () => {
-    const res = await putAudioEq({
+    const res = await putDeviceAudio(props.device, {
       curve: baseCurve.value,
       bands: [...toBands(gains.value), ...offGrid.value],
     })
     await load()
-    // HTTP 200 can still mean "saved, not applied" (no device, or the push
-    // failed). The card must not show a green tick for that.
+    // HTTP 200 can still mean "saved, not applied" (the device is offline, or
+    // the push failed). The card must not show a green tick for that.
     const failed = (res.errors ?? []) as Array<{ device?: string; error?: string }>
     if (res.state !== 'applied' || failed.length) {
       const why = failed.map((e) => `${e.device ?? '?'}: ${e.error ?? '?'}`).join('; ')
-      throw new Error(`${t('toneSavedNotApplied')}${why ? ` — ${why}` : ''}`)
+      // A save can succeed while the speaker does not change: name the
+      // backend reason instead of a generic failure.
+      const unsupported = res.reason === 'device_not_eq_capable'
+      const nothingTookIt = res.reason === 'no_eq_capable_device' || unsupported
+      throw new Error(
+        (unsupported
+          ? t('toneSavedDeviceUnsupported')
+          : nothingTookIt
+            ? t('toneSavedNoEqDevice')
+            : t('toneSavedNotApplied')) + (why ? ' — ' + why : ''),
+      )
+    }
+  })
+}
+
+/** Drop this device's override: follow the household default again. */
+async function inherit(): Promise<void> {
+  await run(async () => {
+    const res = await putDeviceAudio(props.device, { inherit: true })
+    await load()
+    const failed = (res.errors ?? []) as Array<{ device?: string; error?: string }>
+    if (res.state !== 'applied' || failed.length) {
+      const why = failed.map((e) => `${e.device ?? '?'}: ${e.error ?? '?'}`).join('; ')
+      throw new Error(t('toneSavedNotApplied') + (why ? ' — ' + why : ''))
     }
   })
 }
@@ -170,9 +208,11 @@ function reset(): void {
   <Panel icon="volume" apply="immediate" :title="t('toneTitle')" :hint="t('toneHint')">
     <template #actions>
       <Pill v-if="loaded && !processingEnabled" size="sm" tone="warn">{{ t('toneBypassedBadge') }}</Pill>
-      <!-- One tone for the whole household (user decision 2026-11-14): the
-           card must not read as a property of the selected speaker. -->
-      <Pill size="sm" tone="neutral">{{ t('toneGlobal') }}</Pill>
+      <!-- C2 slice 2: the card edits THIS device. Without an override it
+           says so — the household default is what the speaker plays. -->
+      <Pill v-if="loaded" size="sm" :tone="hasOverride ? 'info' : 'neutral'">
+        {{ hasOverride ? t('toneScopeDevice') : t('toneScopeInherited') }}
+      </Pill>
     </template>
     <ErrorNotice v-if="loadError" :error="loadError" @retry="retry" />
     <EmptyState v-else-if="!loaded" :title="t('loading')" />
@@ -206,11 +246,22 @@ function reset(): void {
         </button>
         <span class="tone__spacer"></span>
         <button type="button" class="btn" :disabled="busy || !processingEnabled" @click="reset">{{ t('toneReset') }}</button>
+        <button
+          v-if="hasOverride"
+          type="button"
+          class="btn"
+          :disabled="busy"
+          :title="t('toneScopeInherited')"
+          @click="inherit"
+        >
+          {{ t('toneResetToDefault') }}
+        </button>
       </div>
 
       <GraphicEq v-model="gains" :bands="BANDS" :disabled="busy || !processingEnabled" />
 
       <p class="tone__note">{{ processingEnabled ? t('toneNote') : t('toneBypassNote') }}</p>
+      <p v-if="!hasOverride" class="tone__note">{{ t('toneInheritedNote') }}</p>
 
       <div class="tone__actions">
         <button type="button" class="btn btn--primary" :disabled="busy" @click="save">
@@ -256,6 +307,7 @@ function reset(): void {
 }
 
 .tone__note {
+  margin: 0;
   font-size: var(--fs-sm);
   color: var(--muted);
 }
@@ -265,27 +317,6 @@ function reset(): void {
   align-items: center;
   gap: var(--sp-2);
   flex-wrap: wrap;
-}
-
-.btn {
-  border: 1px solid var(--line-strong);
-  background: var(--surface-2);
-  color: var(--ink);
-  border-radius: var(--r-sm);
-  padding: 0.24rem var(--sp-3);
-  font-size: var(--fs-sm);
-  cursor: pointer;
-}
-
-.btn--primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
-}
-
-.btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
 }
 
 .tone__msg--ok {

@@ -1,7 +1,7 @@
 //! Activation: the single writer of `releases/current`, the component slots,
 //! the console symlink and `state.json`.
 //!
-//! Sequence (design: docs/d/m8a-design-20261113.md §5): re-verify the release
+//! Sequence (M8a design, §5): re-verify the release
 //! directory → device preflight → DB snapshot → record `running` → adopt the
 //! current web/model (bootstrap) → write inactive slots → flip pointers →
 //! restart firmware, then core → health confirm. Any failure flips everything

@@ -28,7 +28,9 @@ pub(crate) fn resolve_remote_vad(vad_speech: Option<bool>, vad_prob: Option<f32>
 }
 
 mod audio_pump;
+mod bluetooth;
 mod config;
+pub use bluetooth::BluetoothSlot;
 #[cfg(test)]
 mod config_tests;
 mod frames;
@@ -254,6 +256,8 @@ struct DeviceSlot {
     volume_at_ms: Option<u64>,
     /// Hub frame sequence of the last CONFIRMED volume receipt.
     volume_seq: u64,
+    /// Last device-confirmed Bluetooth sink state (for `bluetooth_sink` devices).
+    bluetooth: Option<BluetoothSlot>,
     /// W1 (#72) & #114 (A5): AEC state and tail length reported in Hello.
     aec_enabled: Option<bool>,
     aec_tail_ms: Option<u32>,
@@ -1292,6 +1296,7 @@ impl DeviceHub {
                             volume: None,
                             volume_at_ms: None,
                             volume_seq: 0,
+                            bluetooth: None,
                             aec_enabled: hello_aec_enabled,
                             aec_tail_ms: hello_aec_tail_ms,
                             aec_tail_samples: hello_aec_tail_samples,
@@ -1708,6 +1713,31 @@ impl DeviceHub {
                     source,
                     task_id,
                 });
+            }
+            GatewayFrame::BluetoothState {
+                device,
+                ts,
+                seq,
+                enabled,
+                connected,
+                peer_name,
+                discoverable,
+                source,
+                task_id,
+            } => {
+                self.handle_bluetooth_state(
+                    &mut st,
+                    generation,
+                    device,
+                    ts,
+                    seq,
+                    enabled,
+                    connected,
+                    peer_name,
+                    discoverable,
+                    source,
+                    task_id,
+                );
             }
             GatewayFrame::PlayReceipt {
                 task_id: play_id,
@@ -2297,6 +2327,7 @@ impl DeviceHub {
                             volume: None,
                             volume_at_ms: None,
                             volume_seq: 0,
+                            bluetooth: None,
                             aec_enabled: None,
                             aec_tail_ms: None,
                             aec_tail_samples: None,
@@ -2388,6 +2419,7 @@ impl DeviceHub {
                 wake_dur_ms,
                 max_gap_ms,
                 l2_passed,
+                class,
             } => {
                 let provenance = InputProvenance {
                     origin,
@@ -2435,7 +2467,7 @@ impl DeviceHub {
                             "self_heard": self_heard, "rms_dbfs": rms_dbfs, "lag_ms": lag_ms,
                             "bundle_id": bundle_id, "kws_generation": kws_generation,
                             "kws_tier": kws_tier, "wake_dur_ms": wake_dur_ms,
-                            "max_gap_ms": max_gap_ms, "l2_passed": l2_passed,
+                            "max_gap_ms": max_gap_ms, "l2_passed": l2_passed, "class": class,
                             "provenance": provenance }),
                 );
                 self.emit_control(DeviceEvent::Keyword {
@@ -2450,6 +2482,7 @@ impl DeviceHub {
                     wake_dur_ms,
                     max_gap_ms,
                     l2_passed,
+                    class,
                     provenance,
                 });
             }

@@ -134,6 +134,59 @@ impl std::io::Read for ChannelReader {
     }
 }
 
+/// Why the decoder pipeline stopped, for the playback-health record
+/// (contract v0.33). Two tasks write it — the HTTP reader and the decoder —
+/// and the pump reads it when the decoded-PCM channel closes. The pump used to
+/// see one bit ("the HTTP body failed"), so a stream that ended early for any
+/// other reason was indistinguishable from a track that ran to its real end.
+#[derive(Default)]
+pub(crate) struct StreamStop {
+    /// The SOURCE failed: a body read raised (timeout, reset, truncated
+    /// connection). Only this is a play-stopping error.
+    errored: std::sync::atomic::AtomicBool,
+    /// What ended the stream. The first writer wins, so the cause that started
+    /// the shutdown is kept rather than the end-of-stream it produced downstream.
+    detail: std::sync::Mutex<Option<String>>,
+}
+
+impl StreamStop {
+    /// The pump's lock-free poll: did the source fail before the stream ended?
+    pub(crate) fn errored(&self) -> bool {
+        self.errored.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The source failed. Recorded first, so the end-of-stream it causes in the
+    /// decoder cannot overwrite it.
+    pub(crate) fn fail(&self, detail: String) {
+        self.record(detail, true);
+    }
+
+    /// The stream ended for a stated reason that is not a source failure.
+    pub(crate) fn ended(&self, detail: impl Into<String>) {
+        self.record(detail.into(), false);
+    }
+
+    /// What ended the stream, if anything has said so yet.
+    pub(crate) fn detail(&self) -> Option<String> {
+        self.detail
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn record(&self, detail: String, errored: bool) {
+        if let Ok(mut slot) = self.detail.lock() {
+            if slot.is_none() {
+                *slot = Some(detail);
+                if errored {
+                    self.errored
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+    }
+}
+
 /// Decode an HTTP audio stream into mono s16 blocks at its NATIVE rate (the
 /// device resamples to 48 kHz itself, so music keeps its bandwidth — sending
 /// 16 kHz here would throw away everything above 8 kHz).
@@ -144,8 +197,9 @@ pub(crate) fn spawn_decoder(
     resp: reqwest::Response,
     out: tokio::sync::mpsc::Sender<PcmBlock>,
     is_live: bool,
-    stream_err: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<StreamStop>,
 ) -> tokio::task::JoinHandle<()> {
+    let reader_stop = stop.clone();
     let max_encoded_bytes: u64 = if is_live {
         1024 * 1024 * 1024
     } else {
@@ -167,6 +221,7 @@ pub(crate) fn spawn_decoder(
                 Ok(Some(b)) => {
                     total += b.len() as u64;
                     if total > max_encoded_bytes {
+                        reader_stop.ended("core_limit: encoded_bytes_cap");
                         break;
                     }
                     if tx.send(b.to_vec()).await.is_err() {
@@ -176,13 +231,13 @@ pub(crate) fn spawn_decoder(
                 Ok(None) => break,
                 Err(e) => {
                     tracing::warn!(error = %e, "music: stream read failed");
-                    stream_err.store(true, std::sync::atomic::Ordering::SeqCst);
+                    reader_stop.fail(format!("source_read_error: {e}"));
                     break;
                 }
             }
         }
     });
-    tokio::task::spawn_blocking(move || decode_into(rx, content_type, out, max_seconds))
+    tokio::task::spawn_blocking(move || decode_into(rx, content_type, out, max_seconds, stop))
 }
 
 fn resolve_decoded_sample_rate(spec_rate: u32, container_rate: u32) -> u32 {
@@ -198,6 +253,7 @@ fn decode_into(
     content_type: String,
     out: tokio::sync::mpsc::Sender<PcmBlock>,
     max_seconds: f64,
+    stop: std::sync::Arc<StreamStop>,
 ) {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::DecoderOptions;
@@ -242,12 +298,14 @@ fn decode_into(
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(error = %e, "music: cannot probe the stream");
+            stop.ended(format!("probe_error: {e}"));
             return;
         }
     };
     let mut format = probed.format;
     let Some(track) = format.default_track().cloned() else {
         tracing::warn!("music: stream has no audio track");
+        stop.ended("no_audio_track");
         return;
     };
     let params = track.codec_params.clone();
@@ -258,6 +316,7 @@ fn decode_into(
         Ok(d) => d,
         Err(e) => {
             tracing::warn!(error = %e, rate = container_rate, "music: no decoder for this stream");
+            stop.ended(format!("no_decoder: {e}"));
             return;
         }
     };
@@ -266,7 +325,13 @@ fn decode_into(
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
-            Err(_) => break, // EOF or a truncated stream: what we have is real
+            // EOF or a truncated stream: what we have is real. A non-seekable
+            // body cannot tell the two apart, and a source read failure has
+            // already been recorded as such by the reader.
+            Err(e) => {
+                stop.ended(format!("end_of_stream: {e}"));
+                break;
+            }
         };
         if packet.track_id() != track.id {
             continue;
@@ -274,7 +339,10 @@ fn decode_into(
         let audio = match decoder.decode(&packet) {
             Ok(a) => a,
             Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
-            Err(_) => break,
+            Err(e) => {
+                stop.ended(format!("decoder_error: {e}"));
+                break;
+            }
         };
         let spec = *audio.spec();
         // HE-AAC (SBR) `.m4a` streams declare the doubled output rate (e.g.
@@ -310,6 +378,7 @@ fn decode_into(
         decoded_seconds += mono.len() as f64 / rate as f64;
         if decoded_seconds > max_seconds {
             tracing::warn!("music: stream longer than the decode cap, stopping");
+            stop.ended("core_limit: decode_seconds_cap");
             break;
         }
         if out
@@ -414,7 +483,8 @@ mod tests {
         in_tx.try_send(m4a).unwrap();
         drop(in_tx);
 
-        decode_into(in_rx, "audio/mp4".to_string(), out_tx, 60.0);
+        let stop = std::sync::Arc::new(StreamStop::default());
+        decode_into(in_rx, "audio/mp4".to_string(), out_tx, 60.0, stop.clone());
 
         let mut blocks = Vec::new();
         while let Ok(block) = out_rx.try_recv() {
@@ -428,5 +498,54 @@ mod tests {
             );
             assert!(!block.pcm.is_empty());
         }
+        // The playback-health record must say the fixture ran to its end, and a
+        // clean end is not a source failure.
+        let end = stop
+            .detail()
+            .expect("a finished stream states why it ended");
+        assert!(end.starts_with("end_of_stream:"), "unexpected end: {end}");
+        assert!(!stop.errored(), "a clean end is not a source error");
+    }
+
+    #[test]
+    fn stream_stop_keeps_the_first_cause_and_flags_only_source_errors() {
+        let stop = StreamStop::default();
+        assert!(stop.detail().is_none(), "nothing ended the stream yet");
+        assert!(!stop.errored());
+
+        stop.ended("end_of_stream: EOF");
+        stop.fail("source_read_error: timed out".to_string());
+        assert_eq!(stop.detail().as_deref(), Some("end_of_stream: EOF"));
+        assert!(!stop.errored(), "a non-source end never becomes an error");
+
+        let stop = StreamStop::default();
+        stop.fail("source_read_error: connection reset".to_string());
+        stop.ended("end_of_stream: EOF");
+        assert_eq!(
+            stop.detail().as_deref(),
+            Some("source_read_error: connection reset")
+        );
+        assert!(stop.errored());
+    }
+
+    #[test]
+    fn undecodable_bytes_state_why_no_audio_came_out() {
+        // An HTML error page: the probe fails, no block is produced, and the
+        // record says "probe_error" instead of an unexplained empty stream.
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<PcmBlock>(16);
+        in_tx
+            .try_send(b"<html><body>404</body></html>".to_vec())
+            .unwrap();
+        drop(in_tx);
+        let stop = std::sync::Arc::new(StreamStop::default());
+        decode_into(in_rx, "text/html".to_string(), out_tx, 60.0, stop.clone());
+        assert!(out_rx.try_recv().is_err(), "an error page yields no PCM");
+        let end = stop.detail().expect("the rejection is recorded");
+        assert!(end.starts_with("probe_error:"), "unexpected end: {end}");
+        assert!(
+            !stop.errored(),
+            "the source answered; the body was not audio"
+        );
     }
 }

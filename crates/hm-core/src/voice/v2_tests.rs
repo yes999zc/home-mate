@@ -2142,6 +2142,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(420),
             l2_passed: Some(false),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2208,6 +2209,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2253,6 +2255,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2333,6 +2336,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2410,6 +2414,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(420),
             l2_passed: Some(false),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2450,6 +2455,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(false),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2488,6 +2494,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2554,6 +2561,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2645,6 +2653,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(150),
             l2_passed: Some(false),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2706,6 +2715,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: None,
+            class: None,
         },
         false,
     );
@@ -2762,6 +2772,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: Some(captured_cursor),
+            class: None,
         },
         true,
     );
@@ -2827,6 +2838,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
                 max_gap_ms: Some(120),
                 l2_passed: Some(true),
                 wake_end_cursor: None,
+                class: None,
             },
             false,
         );
@@ -2931,6 +2943,7 @@ async fn xiaoai_3tier_wake_suspect_drop_mid_segment_bare_wake_and_oneshot_slice(
             max_gap_ms: Some(120),
             l2_passed: Some(true),
             wake_end_cursor: None,
+            class: None,
         },
         true,
     );

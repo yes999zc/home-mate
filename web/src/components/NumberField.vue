@@ -25,6 +25,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{ 'update:modelValue': [value: number] }>()
 const id = useId()
+const hintId = useId()
 const text = ref(String(props.modelValue))
 const editing = ref(false)
 
@@ -83,10 +84,10 @@ function onBlur(): void {
 </script>
 
 <template>
+  <!-- C2 (services alignment): hint after the control, tracks shared via subgrid. -->
   <div class="field" :class="{ 'field--disabled': disabled }">
     <label class="field__label" :for="id">{{ label }}</label>
-    <p v-if="hint" class="field__hint">{{ hint }}</p>
-    <div class="field__row">
+    <div class="field__row" :aria-describedby="hint ? hintId : undefined">
       <input
         :id="id"
         class="field__input mono"
@@ -102,6 +103,7 @@ function onBlur(): void {
       />
       <span v-if="unit" class="field__unit mono">{{ unit }}</span>
     </div>
+    <p v-if="hint" :id="hintId" class="field__hint">{{ hint }}</p>
   </div>
 </template>
 
@@ -111,6 +113,28 @@ function onBlur(): void {
   flex-direction: column;
   gap: var(--sp-1);
   min-width: 0;
+}
+
+@supports (grid-template-rows: subgrid) {
+  .field {
+    display: grid;
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    row-gap: var(--sp-1);
+  }
+
+  .field__label {
+    grid-row: 1;
+    align-self: end;
+  }
+
+  .field__row {
+    grid-row: 2;
+  }
+
+  .field__hint {
+    grid-row: 3;
+  }
 }
 
 .field--disabled {
@@ -123,6 +147,7 @@ function onBlur(): void {
 }
 
 .field__hint {
+  margin: 0;
   font-size: var(--fs-xs);
   color: var(--muted);
 }

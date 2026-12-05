@@ -7,7 +7,7 @@
 #   Zig's own musl. Its malloc is `heap.SmpAllocator`: freed small blocks go
 #   onto per-size free lists and never return to the OS. That is the exact
 #   allocator that grew the armv7 firmware's RSS ~0.33 MB/s until the kernel
-#   killed it (R0, gateway docs/d/r0-20261112.md §1.6).
+#   killed it (R0 gateway measurement record, §1.6).
 #
 #   The core was still built with plain `cargo zigbuild`: `strings` showed
 #   `Linker: Homebrew LLD 22.1.8`, and on-device the core went from

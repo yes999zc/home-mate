@@ -448,6 +448,7 @@ async fn bug1_wake_slice_cursor_race_under_arbitration_admits_command() {
             keyword: "你好小瑞".into(),
             fed_ms: Some(640),
             self_heard: false,
+            class: None,
             rms_dbfs: Some(-14.0),
             lag_ms: Some(94),
             origin: InputOrigin::Legacy,
@@ -1363,6 +1364,7 @@ async fn mg_p0_04_mobile_android_v2_isolated_from_household_acoustic_domain() {
             keyword: "你好小瑞".into(),
             fed_ms: Some(500),
             self_heard: false,
+            class: None,
             rms_dbfs: Some(-10.0),
             lag_ms: Some(20),
             origin: InputOrigin::Legacy,
@@ -1382,6 +1384,7 @@ async fn mg_p0_04_mobile_android_v2_isolated_from_household_acoustic_domain() {
             keyword: "你好小瑞".into(),
             fed_ms: Some(500),
             self_heard: false,
+            class: None,
             rms_dbfs: Some(-28.0),
             lag_ms: Some(20),
             origin: InputOrigin::Legacy,
@@ -1454,6 +1457,7 @@ async fn mg_p0_04_mobile_android_v2_isolated_from_household_acoustic_domain() {
             keyword: "你好小瑞".into(),
             fed_ms: Some(500),
             self_heard: false,
+            class: None,
             rms_dbfs: Some(-35.0),
             lag_ms: Some(20),
             origin: InputOrigin::Legacy,
@@ -1471,6 +1475,274 @@ async fn mg_p0_04_mobile_android_v2_isolated_from_household_acoustic_domain() {
             e["kind"] == "bleed_suppressed_by_fleet_playback" && e["device"] == ANDROID_ID
         }),
         "dot2-d playback notice must NEVER bleed-suppress mobile android-v2"
+    );
+
+    // 4. Isolated mobile `android-v2` must still honor its own retreat ("退下吧")
+    //    even while `dot2-d` owns household room sovereignty (no `retreat_ignored_not_owner`).
+    state
+        .voice
+        .sovereignty
+        .claim_or_renew("", DOT2_ID, hm_core::id::now_ms(), 9_000, 60_000);
+    android
+        .tx
+        .send(GatewayFrame::Keyword {
+            device: ANDROID_ID.into(),
+            ts: hm_core::id::now_ms(),
+            seq: 3,
+            keyword: "退下吧".into(),
+            fed_ms: Some(700),
+            self_heard: false,
+            class: None,
+            rms_dbfs: Some(-30.0),
+            lag_ms: Some(20),
+            origin: InputOrigin::Legacy,
+            bundle_id: None,
+            kws_generation: None,
+            kws_tier: None,
+            wake_dur_ms: None,
+            max_gap_ms: None,
+            l2_passed: None,
+        })
+        .unwrap();
+    let retreat_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut retreated = false;
+    while tokio::time::Instant::now() < retreat_deadline {
+        if state
+            .voice
+            .recent(60)
+            .iter()
+            .any(|e| e["kind"] == "session_retreat" && e["device"] == ANDROID_ID)
+        {
+            retreated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let log_after_retreat = state.voice.recent(60);
+    assert!(
+        retreated,
+        "isolated mobile android-v2 must cleanly retreat even while dot2-d owns room sovereignty: {log_after_retreat:?}"
+    );
+    assert!(
+        !log_after_retreat
+            .iter()
+            .any(|e| e["kind"] == "retreat_ignored_not_owner" && e["device"] == ANDROID_ID),
+        "isolated mobile android-v2 must not emit retreat_ignored_not_owner: {log_after_retreat:?}"
+    );
+}
+
+/// Opted-in stationary Android gateways (`device_overrides[dev].wake_arbitration = enforce`
+/// or assigned a household `room` in `device_meta`) MUST participate in household wake
+/// arbitration with sibling fixed speakers (`dot2-d`), clamp bogus multi-second KWS queue
+/// `lag_ms` (`2000 ms`), and yield when their signal is sub-floor (`-63 dBFS`) vs a clear
+/// above-floor `dot2-d` (`-34 dBFS`) so only ONE speaker answers.
+#[tokio::test]
+async fn opted_in_android_gateway_arbitrates_with_sibling_dot2_and_clamps_backlog_lag() {
+    let (_d, state, token) =
+        boot_state("android-opt-in-arb", None, Some(Arc::new(InstantTts)), None);
+
+    let dot2 = MockGw::connect(
+        state.hub.clone(),
+        "127.0.0.1:42611".parse().unwrap(),
+        DOT2_ID,
+        Some("dot2-array-postaec-v1"),
+        Some(token.clone()),
+        true,
+    )
+    .await;
+    let android = MockGw::connect(
+        state.hub.clone(),
+        "192.168.10.21:42612".parse().unwrap(),
+        ANDROID_ID,
+        Some("android-v2"),
+        Some(token),
+        true,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Default unconfigured mobile android-v2 is isolated; assigning a household room
+    // in `device_meta` opts it in automatically (unless explicitly overridden to `off`).
+    assert!(!state.voice.device_in_household_acoustic_domain(ANDROID_ID));
+    let cfg_svc = hm_core::config::ConfigService::new(state.store.clone());
+    cfg_svc
+        .save_device_meta(ANDROID_ID, "安卓盒子", "儿童房盒子", "test")
+        .unwrap();
+    assert!(
+        state.voice.device_in_household_acoustic_domain(ANDROID_ID),
+        "room-assigned stationary android-v2 must enter household acoustic domain"
+    );
+    // Explicit per-device `wake_arbitration=off` overrides the assigned room back to isolated.
+    let patch_off = FollowWindowPatch {
+        wake_arbitration: Some(WakeArbitration::Off),
+        ..Default::default()
+    };
+    state
+        .voice
+        .set_mode_with_follow_window(
+            ANDROID_ID, None, None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, patch_off, "test",
+        )
+        .unwrap();
+    assert!(
+        !state.voice.device_in_household_acoustic_domain(ANDROID_ID),
+        "explicit per-device wake_arbitration=off must isolate even a room-assigned android-v2"
+    );
+    // Clearing room restores default isolation; explicit per-device `wake_arbitration=enforce`
+    // independently opts android-v2 into the household acoustic domain.
+    cfg_svc
+        .save_device_meta(ANDROID_ID, "安卓盒子", "", "test")
+        .unwrap();
+    assert!(!state.voice.device_in_household_acoustic_domain(ANDROID_ID));
+    let patch_global = FollowWindowPatch {
+        wake_arbitration: Some(WakeArbitration::Enforce),
+        ..Default::default()
+    };
+    state
+        .voice
+        .set_mode_with_follow_window(
+            "global",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            patch_global,
+            "test",
+        )
+        .unwrap();
+    let patch_android = FollowWindowPatch {
+        wake_arbitration: Some(WakeArbitration::Enforce),
+        ..Default::default()
+    };
+    state
+        .voice
+        .set_mode_with_follow_window(
+            ANDROID_ID,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            patch_android,
+            "test",
+        )
+        .unwrap();
+    assert!(
+        state.voice.device_in_household_acoustic_domain(ANDROID_ID),
+        "per-device wake_arbitration=enforce must opt android-v2 into household domain"
+    );
+    assert_eq!(state.voice.online_household_acoustic_device_count(), 2);
+
+    // Simultaneous wake: dot2-d hears clearly (-34.0 dBFS, lag 90 ms), android-v2 hears
+    // sub-floor bleed (-63.2 dBFS) with a bogus 3000 ms KWS queue backlog lag (> COALESCE_MS=2400).
+    // Without `MAX_CLAIM_LAG_MS = 600`, android's `heard_ms` would sit 2850 ms earlier than dot2-d
+    // (outside COALESCE_MS) and BOTH would win solo; clamping keeps them in one round so dot2-d
+    // wins solely and android-v2 yields.
+    let now = hm_core::id::now_ms();
+    dot2.tx
+        .send(GatewayFrame::Keyword {
+            device: DOT2_ID.into(),
+            ts: now,
+            seq: 1,
+            keyword: "你好小瑞".into(),
+            fed_ms: Some(500),
+            self_heard: false,
+            class: None,
+            rms_dbfs: Some(-34.0),
+            lag_ms: Some(90),
+            origin: InputOrigin::Legacy,
+            bundle_id: None,
+            kws_generation: None,
+            kws_tier: None,
+            wake_dur_ms: None,
+            max_gap_ms: None,
+            l2_passed: None,
+        })
+        .unwrap();
+    android
+        .tx
+        .send(GatewayFrame::Keyword {
+            device: ANDROID_ID.into(),
+            ts: now + 60,
+            seq: 1,
+            keyword: "你好小瑞".into(),
+            fed_ms: Some(500),
+            self_heard: false,
+            class: None,
+            rms_dbfs: Some(-63.2),
+            lag_ms: Some(3_000),
+            origin: InputOrigin::Legacy,
+            bundle_id: None,
+            kws_generation: None,
+            kws_tier: None,
+            wake_dur_ms: None,
+            max_gap_ms: None,
+            l2_passed: None,
+        })
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut dot2_woke = false;
+    let mut android_lost = false;
+    while tokio::time::Instant::now() < deadline {
+        let log = state.voice.recent(100);
+        dot2_woke = log
+            .iter()
+            .any(|e| e["kind"] == "keyword_wake" && e["device"] == DOT2_ID);
+        android_lost = log
+            .iter()
+            .any(|e| e["kind"] == "arbitration_lost" && e["device"] == ANDROID_ID);
+        if dot2_woke && android_lost {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let log = state.voice.recent(100);
+    let android_claim = log
+        .iter()
+        .find(|e| e["kind"] == "wake_claim" && e["device"] == ANDROID_ID)
+        .expect("opted-in android-v2 must emit wake_claim");
+    assert_eq!(
+        android_claim["heard_ms"].as_i64(),
+        Some((now + 60 - 600) as i64),
+        "wake_claim must clamp bogus 3000 ms KWS lag to MAX_CLAIM_LAG_MS=600: {android_claim}"
+    );
+    assert!(dot2_woke, "dot2-d must win arbitration: {log:?}");
+    assert!(
+        android_lost,
+        "opted-in android-v2 with -63.2 dBFS bleed must lose arbitration: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|e| e["kind"] == "keyword_wake" && e["device"] == ANDROID_ID),
+        "loser android-v2 must NOT double-wake alongside dot2-d: {log:?}"
     );
 }
 
@@ -1696,6 +1968,7 @@ async fn bug3_wake_ack_play_finished_refreshes_listening_window_and_renews_sover
             keyword: "你好小瑞".into(),
             fed_ms: Some(400),
             self_heard: false,
+            class: None,
             rms_dbfs: Some(-18.0),
             lag_ms: Some(40),
             origin: InputOrigin::Legacy,

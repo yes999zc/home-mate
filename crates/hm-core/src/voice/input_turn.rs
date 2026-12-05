@@ -77,6 +77,10 @@ impl VoicePipeline {
             } else {
                 pcm.clone()
             };
+            // Contract v0.33 trigger evidence, FIRST for the same reason: the
+            // self-echo / barge / mute gates below must not shorten the audio
+            // kept around a keyword hit.
+            self.push_trigger_evidence(&device, &mono, sample_rate);
             let finished_capture = {
                 let mut slot = crate::lock_or_recover(&self.mic_capture, "voice.mic_capture");
                 if let Some(cap) = slot.get_mut(&device) {
@@ -740,6 +744,12 @@ impl VoicePipeline {
         if !usable {
             return self.handle_mic_transcript_unusable(t).await;
         }
+        // C3 (wake_unheard): a usable ASR segment arrived — the keyword window
+        // got its speech. The armed unheard-clock (if any) is consumed here,
+        // so a later window close records nothing.
+        crate::lock_or_recover(&self.states, "voice.states")
+            .get_mut(&t.device)
+            .map(|st| st.wake_unheard_armed.take());
         let mut input_identity = {
             let mut states = crate::lock_or_recover(&self.states, "voice.states");
             let Some(st) = states.get_mut(&t.device) else {
@@ -809,6 +819,14 @@ impl VoicePipeline {
                 return;
             }
             self.retreat_session_at(&t.device, &text, "transcript", input_identity);
+            return;
+        }
+        // Contract v0.33: a pause the spotter heard during media while the
+        // echo path was unreliable was HELD, not executed. The ASR transcript
+        // of that same audio ends with the same word → it is confirmed and
+        // runs here. This sits above the control-only rejection on purpose:
+        // during playback every uplink span is control-only.
+        if self.confirm_held_shortcut(&t.device, &text, input_identity) {
             return;
         }
         let media_playing = self.media_actively_playing(&t.device);
@@ -968,8 +986,33 @@ impl VoicePipeline {
                         })
                         .unwrap_or(false)
                 });
+        // Audit E-4.4: the assistant just asked a question — a bare answer is
+        // the expected input, time-bounded so a stale question never opens a
+        // phantom turn.
+        let answer_expected = in_conversation
+            && crate::lock_or_recover(&self.states, "voice.states")
+                .get(&t.device)
+                .is_some_and(|st| {
+                    st.answer_expected_since_ms
+                        .is_some_and(|at| now_ms.saturating_sub(at) < ANSWER_EXPECTED_TTL_MS)
+                });
 
-        if crate::mic::is_filler_utterance(&text) && !awaiting_confirmation {
+        // Audit E-4.4: the two short-utterance classes are split. The union
+        // (`filler_only`) is exactly the pre-split filler set, so nothing new
+        // is dropped anywhere; a PURE answer ("好的"/"是的"/"行"/"对") passes
+        // through to the turn when the assistant's last answer asked a
+        // question ("要帮你切单曲循环吗？") — that question finally hears
+        // 「好的」. A formal pending confirmation keeps its stronger exemption,
+        // a wake-sliced tail keeps its bare-wake confirmation path, and
+        // everywhere else a bare answer is still dropped (the dot2-d
+        // "拜拜"→"是的。" guard — no question, no answer expected).
+        let filler_only =
+            crate::mic::is_filler_utterance(&text) || crate::mic::is_answer_utterance(&text);
+        let answer_in_conversation = !t.wake_sliced
+            && !awaiting_close_confirm
+            && answer_expected
+            && crate::mic::is_answer_utterance(&text);
+        if filler_only && !awaiting_confirmation && !answer_in_conversation {
             if t.wake_sliced && self.take_keyword_window(&t.device) {
                 self.clear_passive_presence_if_idle(&t.device);
                 self.note(

@@ -1342,3 +1342,146 @@ async fn http_read_timeout_and_decoder_stall_reclaim_session_without_false_repea
         );
     }
 }
+
+// --- C3 (M-5): story auto-advance decision + persisted position ----------------
+
+fn story_tracks(binding: &str, count: usize) -> Vec<Track> {
+    (0..count)
+        .map(|i| Track {
+            source: Source::Story,
+            id: format!("ep{i}"),
+            title: format!("第{i}集"),
+            artist: "story".into(),
+            binding: binding.to_string(),
+        })
+        .collect()
+}
+
+#[test]
+fn next_story_index_advances_mid_album_and_stops_at_the_end() {
+    let now = crate::id::now_ms();
+    let mk = |index: usize| MediaSession {
+        tracks: story_tracks("story|local", 3),
+        index,
+        state: MediaState::Playing,
+        position_ms: 0,
+        play_id: Some("p".into()),
+        started_ms: now,
+        base_ms: 0,
+        updated_ms: now,
+        repeat: RepeatMode::Off,
+    };
+    assert_eq!(next_story_index(&mk(0)), Some(1));
+    assert_eq!(next_story_index(&mk(1)), Some(2));
+    assert_eq!(
+        next_story_index(&mk(2)),
+        None,
+        "the last episode has no next"
+    );
+
+    // Music keeps its own repeat-decision path (never the story one).
+    let mut music = mk(0);
+    music.tracks = two_tracks("story|local");
+    music.tracks[0].source = Source::Library;
+    music.tracks[1].source = Source::Library;
+    assert_eq!(next_story_index(&music), None);
+}
+
+#[tokio::test]
+async fn story_position_persists_and_a_discard_clears_it() {
+    let dev = "dot2-d";
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let rt = MusicRuntime::new(store.clone(), DeviceHub::new());
+    let now = crate::id::now_ms();
+
+    // 1) A story session persists its position (queue + episode + heard ms).
+    rt.seed_media_session_for_test(
+        dev,
+        MediaSession {
+            tracks: story_tracks("story|local", 3),
+            index: 1,
+            state: MediaState::Paused,
+            position_ms: 12_345,
+            play_id: None,
+            started_ms: now,
+            base_ms: 0,
+            updated_ms: now,
+            repeat: RepeatMode::Off,
+        },
+    );
+    rt.persist_story_session(dev);
+    let raw = store
+        .config_get(super::STORY_PROGRESS_KEY)
+        .unwrap()
+        .unwrap();
+    let row: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(row[dev]["index"], 1);
+    assert_eq!(row[dev]["position_ms"], 12_345);
+    assert_eq!(row[dev]["tracks"].as_array().unwrap().len(), 3);
+
+    // 2) A non-story session must not write the row.
+    let mut music = rt.media_session(dev).unwrap();
+    music.tracks[0].source = Source::Library;
+    rt.seed_media_session_for_test(dev, music);
+    rt.persist_story_session(dev);
+    let raw = store
+        .config_get(super::STORY_PROGRESS_KEY)
+        .unwrap()
+        .unwrap();
+    let row: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        row[dev]["index"], 1,
+        "the library session must not overwrite"
+    );
+
+    // 3) A DISCARD (停止播放 / 退下) is terminal: the persisted row goes with
+    //    the session, so a later 「继续」 starts fresh (owner rule 2026-12).
+    rt.discard_media(dev, None);
+    let raw = store.config_get(super::STORY_PROGRESS_KEY).unwrap();
+    assert!(
+        raw.as_ref().is_none_or(|r| !r.contains(dev)),
+        "the discard must clear the persisted row: {raw:?}"
+    );
+}
+
+#[tokio::test]
+async fn auto_resume_answers_only_a_takeover_pause() {
+    let dev = "dot2-d";
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let rt = MusicRuntime::new(store.clone(), DeviceHub::new());
+    let now = crate::id::now_ms();
+    let paused_session = || MediaSession {
+        tracks: story_tracks("story|local", 2),
+        index: 0,
+        state: MediaState::Paused,
+        position_ms: 4_000,
+        play_id: None,
+        started_ms: now,
+        base_ms: 0,
+        updated_ms: now,
+        repeat: RepeatMode::Off,
+    };
+
+    // 1) An EXPLICIT pause (暂停播放) — no takeover marker, nothing resumes:
+    //    the person's hold is never lifted on its own (owner rule 2026-12).
+    rt.seed_media_session_for_test(dev, paused_session());
+    rt.auto_resume_takeover_paused(dev, "test").await;
+    assert!(
+        rt.media_session(dev).is_some(),
+        "an explicit pause stays paused"
+    );
+    rt.discard_media(dev, None);
+
+    // 2) A takeover pause IS consumed, one-shot. The resume attempt itself
+    //    fails here (no story service in this test), which is recorded — and
+    //    a second call finds no marker, so it cannot retry.
+    rt.seed_media_session_for_test(dev, paused_session());
+    crate::lock_or_recover(&rt.takeover_pauses, "music.takeover_pauses")
+        .insert(dev.to_string(), now);
+    rt.auto_resume_takeover_paused(dev, "test").await;
+    {
+        let markers = crate::lock_or_recover(&rt.takeover_pauses, "music.takeover_pauses");
+        assert!(!markers.contains_key(dev), "the marker must be consumed");
+    }
+    rt.auto_resume_takeover_paused(dev, "test").await;
+}

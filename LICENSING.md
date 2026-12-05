@@ -22,3 +22,8 @@ If you wish to pre-install Home Mate on commercial hardware, distribute propriet
 ## 4. Third-Party Components
 
 See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for full attributions, licenses, and source availability notices for third-party libraries and models.
+
+## 5. Companion Android Core APK (`companion/android-core/`)
+
+The standalone Android Core companion (`companion/android-core/`, package `homes.mymate.core`: the Java companion service, device profiles, and the slim `--no-default-features` packaging of `hm-core` into `libhmcore.so`) is part of this repository and is licensed **`AGPL-3.0-only`**, exactly like the rest of the core. The Northbound v2 protocol exception in section 2 does **not** apply to it: that exception covers the wire protocol specification only, not the companion implementation. Pre-built or redistributed companion APKs therefore carry the AGPL-3.0 obligations (including offer of corresponding source), unless a separate commercial license is agreed under section 3.
+

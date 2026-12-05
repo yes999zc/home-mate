@@ -118,6 +118,12 @@ pub struct Claim {
     /// passive claim that must never veto an active KWS wake into dual silence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passive_wake_capable: Option<bool>,
+    /// Explicit household acoustic domain opt-in for stationary/configured
+    /// mobile-profile gateways (e.g. an Android box with per-device
+    /// `wake_arbitration: enforce|observe` or an assigned household room).
+    /// When `None`, peers infer household membership from `profile_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub household_domain: Option<bool>,
 }
 
 impl Claim {
@@ -137,6 +143,7 @@ impl Claim {
             clock_error_ms: None,
             sent_at_ms: None,
             passive_wake_capable: None,
+            household_domain: None,
         }
     }
 
@@ -190,6 +197,12 @@ impl Claim {
 
     pub fn with_passive_wake_capable(mut self, capable: Option<bool>) -> Self {
         self.passive_wake_capable = capable;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_household_domain(mut self, opted_in: Option<bool>) -> Self {
+        self.household_domain = opted_in;
         self
     }
 }
@@ -576,6 +589,37 @@ fn decide_inner(claims: &[Claim], preferred: &[String], coalesce: bool) -> Optio
             .copied()
             .filter(|c| !dominated.contains(c.device.as_str()))
             .collect();
+        // Cross-profile weak-signal guard for opted-in mobile-profile gateways
+        // (`android-v2`): when a fixed household speaker array hears a clear
+        // above-floor active KWS wake (`>= MIN_LOUDNESS_EVIDENCE_DBFS`), prune
+        // any opted-in mobile-profile claim whose raw level is sub-floor bleed
+        // (`< MIN_LOUDNESS_EVIDENCE_DBFS`, e.g. -63 dBFS AGC-boosted KWS) while
+        // preserving cross-array (`dot2` vs `lx06`) profile isolation untouched.
+        let has_above_floor_fixed_active = survivors.iter().any(|c| {
+            !is_passive(c)
+                && !crate::gateway::DeviceHub::is_mobile_profile_version(
+                    c.profile_version.as_deref(),
+                )
+                && loudness_eligible(c).is_some_and(|raw| raw >= MIN_LOUDNESS_EVIDENCE_DBFS)
+        });
+        let survivors: Vec<&Claim> = if has_above_floor_fixed_active {
+            let kept: Vec<&Claim> = survivors
+                .iter()
+                .copied()
+                .filter(|c| {
+                    !crate::gateway::DeviceHub::is_mobile_profile_version(
+                        c.profile_version.as_deref(),
+                    ) || valid_rms(c).is_none_or(|raw| raw >= MIN_LOUDNESS_EVIDENCE_DBFS)
+                })
+                .collect();
+            if kept.is_empty() {
+                survivors
+            } else {
+                kept
+            }
+        } else {
+            survivors
+        };
         if survivors.is_empty() {
             group.clone()
         } else {
@@ -1046,7 +1090,12 @@ impl Arbiter {
     }
 
     fn claim_in_household_domain(claim: &Claim) -> bool {
-        !crate::gateway::DeviceHub::is_mobile_profile_version(claim.profile_version.as_deref())
+        match claim.household_domain {
+            Some(v) => v,
+            None => !crate::gateway::DeviceHub::is_mobile_profile_version(
+                claim.profile_version.as_deref(),
+            ),
+        }
     }
 
     /// Collect compatible claims from sibling local devices attached to this
@@ -2539,5 +2588,76 @@ mod stale_claim_tests {
             "blocked passive sticky dot2-c must not eliminate dot2-b (-19.0) and steal win"
         );
         assert_ne!(dec_3b.why, Why::SessionSticky);
+    }
+
+    #[test]
+    fn mixed_profile_sub_floor_android_bleed_yields_to_clear_dot2() {
+        // Reproduces the 2026-12-03 22:09:06 incident: dot2-e hears "你好小瑞" clearly at
+        // -34.63 dBFS while android-rk322x-box hears -63.21 dBFS far-room bleed with an
+        // earlier heard_ms. Even across mismatched profiles, a sub-floor (< -50 dBFS)
+        // claim must yield to a clear above-floor active KWS claim.
+        let dot2_e = c("dot2-e", 1_000_918, Some(-34.63))
+            .with_word("你好小瑞")
+            .with_snr_db(Some(12.52))
+            .with_echo_health(Some("healthy".into()))
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let android_box = c("android-rk322x-box-3fe5", 1_000_573, Some(-63.21))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("android-v2".into()))
+            .with_household_domain(Some(true));
+
+        let dec = decide(&[dot2_e, android_box], &[]).unwrap();
+        assert_eq!(
+            dec.winner.device, "dot2-e",
+            "clear above-floor dot2-e (-34.63 dBFS) must beat sub-floor cross-room android bleed (-63.21 dBFS)"
+        );
+    }
+
+    #[test]
+    fn opted_in_mobile_android_claim_joins_household_arbiter() {
+        let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let arbiter = Arbiter::new(store);
+        let now = crate::id::now_ms() as i64;
+
+        // Default mobile android-v2 claim (household_domain = None) stays isolated
+        // and omits `household_domain` on the wire for legacy peer compatibility.
+        let mobile_default = c("android-phone", now, Some(-25.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("android-v2".into()));
+        let default_wire = serde_json::to_value(&mobile_default).unwrap();
+        assert!(
+            default_wire.get("household_domain").is_none(),
+            "None household_domain must be omitted on the wire: {default_wire}"
+        );
+        let resp_isolated = arbiter.inbound(mobile_default);
+        assert_eq!(resp_isolated["state"], "no_round");
+
+        // Opted-in stationary android-v2 claim (household_domain = Some(true))
+        // round-trips over JSON, enters peer inbound contention, and sees open Dot2 rounds.
+        let dot2_round = c("dot2-e", now + 50, Some(-34.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("dot2-array-postaec-v1".into()));
+        let rid = arbiter.begin(dot2_round);
+
+        let android_opt_in = c("android-rk322x-box-3fe5", now, Some(-63.0))
+            .with_word("你好小瑞")
+            .with_profile_version(Some("android-v2".into()))
+            .with_household_domain(Some(true));
+        let opt_in_wire = serde_json::to_value(&android_opt_in).unwrap();
+        assert_eq!(opt_in_wire["household_domain"], true);
+        let android_opt_in: Claim = serde_json::from_value(opt_in_wire).unwrap();
+        assert_eq!(android_opt_in.household_domain, Some(true));
+        let resp_opted = arbiter.inbound(android_opt_in);
+        assert_eq!(resp_opted["state"], "collected");
+        assert_eq!(resp_opted["claim"]["device"], "dot2-e");
+
+        let claims = arbiter.claims_so_far(&rid);
+        assert!(
+            claims
+                .iter()
+                .any(|cl| cl.device == "android-rk322x-box-3fe5"),
+            "opted-in android claim must merge into open Dot2 round: {claims:?}"
+        );
+        arbiter.finish(&rid);
     }
 }

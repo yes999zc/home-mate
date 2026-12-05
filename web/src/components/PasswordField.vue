@@ -22,6 +22,7 @@ withDefaults(
 
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
 const id = useId()
+const hintId = useId()
 </script>
 
 <template>
@@ -32,7 +33,6 @@ const id = useId()
         {{ isSet ? t('apiKeySet') : t('apiKeyUnset') }}
       </span>
     </div>
-    <p v-if="hint" class="secret__hint">{{ hint }}</p>
     <input
       :id="id"
       class="secret__input"
@@ -41,8 +41,10 @@ const id = useId()
       :disabled="disabled"
       :placeholder="placeholder || t('apiKeyKeep')"
       :autocomplete="autocomplete"
+      :aria-describedby="hint ? hintId : undefined"
       @input="emit('update:modelValue', ($event.target as HTMLInputElement).value)"
     />
+    <p v-if="hint" :id="hintId" class="secret__hint">{{ hint }}</p>
   </div>
 </template>
 
@@ -52,6 +54,28 @@ const id = useId()
   flex-direction: column;
   gap: var(--sp-1);
   min-width: 0;
+}
+
+@supports (grid-template-rows: subgrid) {
+  .secret {
+    display: grid;
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    row-gap: var(--sp-1);
+  }
+
+  .secret__head {
+    grid-row: 1;
+    align-self: end;
+  }
+
+  .secret__input {
+    grid-row: 2;
+  }
+
+  .secret__hint {
+    grid-row: 3;
+  }
 }
 
 .secret--disabled {
@@ -80,6 +104,7 @@ const id = useId()
 }
 
 .secret__hint {
+  margin: 0;
   font-size: var(--fs-xs);
   color: var(--muted);
 }

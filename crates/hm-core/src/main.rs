@@ -66,8 +66,7 @@ fn web_dir() -> Option<PathBuf> {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     // `hm-core --version` prints the same identity the release tooling reads
     // out of `.rodata`, plus the compiled VAD backend: an operator can check
     // "is this the fat build we meant to ship" on the host before packaging.
@@ -91,7 +90,28 @@ async fn main() {
         return;
     }
 
+    let data_dir = PathBuf::from(std::env::var("HM_DATA_DIR").unwrap_or_else(|_| "./data".into()));
+    load_env_file(&data_dir.join("env.local"));
+    let profile = hm_core::profile::RuntimeProfile::from_env();
+
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.enable_all();
+    if let Some(workers) = profile.tokio_worker_threads() {
+        rt_builder.worker_threads(workers);
+    }
+    let runtime = rt_builder.build().expect("failed to build tokio runtime");
+    runtime.block_on(async_main(data_dir, profile));
+}
+
+async fn async_main(data_dir: PathBuf, profile: hm_core::profile::RuntimeProfile) {
     hm_core::logging::init_tracing();
+    tracing::info!(
+        profile = %profile.as_str(),
+        tokio_workers = ?profile.tokio_worker_threads(),
+        sqlite_cache_kib = ?profile.sqlite_cache_size_kib(),
+        sqlite_mmap_bytes = ?profile.sqlite_mmap_size_bytes(),
+        "hm-core runtime profile active"
+    );
 
     // Embedded emOS speakers share a 4 MiB /run tmpfs with ntpd (/run/net.log.1),
     // gateway logs, and probe tracks. Reclaim any accumulated tmpfs bloat at
@@ -111,9 +131,6 @@ async fn main() {
         }
     }
 
-    let data_dir = PathBuf::from(std::env::var("HM_DATA_DIR").unwrap_or_else(|_| "./data".into()));
-    load_env_file(&data_dir.join("env.local"));
-
     // Speaker deployments (HM_TIME_BOOTSTRAP=1): fix a cold-booted 2010 clock
     // before any cloud TLS starts. Best-effort, bounded, logged — never fatal.
     if let Some(secs) = hm_core::net::time_bootstrap_if_needed().await {
@@ -128,7 +145,7 @@ async fn main() {
     }
 
     let db = data_dir.join("home-mate.db");
-    let store = match hm_core::store::Store::open(&db) {
+    let store = match hm_core::store::Store::open_with_profile(&db, &profile) {
         Ok(s) => Arc::new(s),
         Err(e) => {
             eprintln!("cannot open store at {}: {e}", db.display());

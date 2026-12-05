@@ -34,12 +34,15 @@ const emit = defineEmits<{
   submit: []
 }>()
 const id = useId()
+const hintId = useId()
 </script>
 
 <template>
+  <!-- C2 (services alignment): the optional hint lives AFTER the control and
+       the three tracks are shared with the row via subgrid, so a hinted field
+       no longer pushes its control below its neighbours. -->
   <div class="text" :class="{ 'text--disabled': disabled }">
     <label class="text__label" :for="id">{{ label }}</label>
-    <p v-if="hint" class="text__hint">{{ hint }}</p>
     <input
       :id="id"
       class="text__input"
@@ -51,9 +54,11 @@ const id = useId()
       :disabled="disabled"
       :autocomplete="autocomplete"
       :list="list"
+      :aria-describedby="hint ? hintId : undefined"
       @input="emit('update:modelValue', ($event.target as HTMLInputElement).value)"
       @keydown.enter.prevent="emit('submit')"
     />
+    <p v-if="hint" :id="hintId" class="text__hint">{{ hint }}</p>
   </div>
 </template>
 
@@ -63,6 +68,28 @@ const id = useId()
   flex-direction: column;
   gap: var(--sp-1);
   min-width: 0;
+}
+
+@supports (grid-template-rows: subgrid) {
+  .text {
+    display: grid;
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    row-gap: var(--sp-1);
+  }
+
+  .text__label {
+    grid-row: 1;
+    align-self: end;
+  }
+
+  .text__input {
+    grid-row: 2;
+  }
+
+  .text__hint {
+    grid-row: 3;
+  }
 }
 
 .text--disabled {
@@ -75,6 +102,7 @@ const id = useId()
 }
 
 .text__hint {
+  margin: 0;
   font-size: var(--fs-xs);
   color: var(--muted);
 }

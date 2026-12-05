@@ -2,6 +2,19 @@ use super::*;
 
 const MIC_LEVEL_FRESH_MS: u64 = 5_000;
 
+/// Contract v0.33: the class of one keyword hit and where the knowledge
+/// came from (see [`VoicePipeline::keyword_class_facts`]).
+pub(super) struct KeywordClassFacts {
+    /// The class this core acts on.
+    class: Option<keyword_class::KeywordClass>,
+    /// `"gateway"`: the frame carried a class; `"inferred"`: the core derived
+    /// it from the word→intent table it deploys.
+    source: &'static str,
+    /// The gateway declared one class and the core's table says another —
+    /// the device is running a vocabulary that no longer matches the config.
+    mismatch: bool,
+}
+
 impl VoicePipeline {
     pub(super) fn room_of(&self, device: &str) -> String {
         crate::config::ConfigService::new(self.store.clone())
@@ -71,6 +84,14 @@ impl VoicePipeline {
                 claim.profile_version = s.profile_version.clone();
             }
         }
+        if claim.profile_version.is_none() {
+            claim.profile_version = self.hub.device_profile_version(device);
+        }
+        if crate::gateway::DeviceHub::is_mobile_profile_version(claim.profile_version.as_deref())
+            && self.device_in_household_acoustic_domain(device)
+        {
+            claim.household_domain = Some(true);
+        }
         claim
     }
 
@@ -78,6 +99,8 @@ impl VoicePipeline {
     /// the wall clock at which the phrase's last audio reached this
     /// microphone. Falls back to `ts` when the firmware reports no lag — an
     /// older build, which costs a few tens of ms of accuracy, never the fact.
+    /// `lag_ms` is clamped to `MAX_CLAIM_LAG_MS` so slow-CPU KWS queue backlogs
+    /// cannot push `heard_ms` seconds into the past and distort arrival order.
     pub(super) fn wake_claim_for(
         &self,
         device: &str,
@@ -86,20 +109,20 @@ impl VoicePipeline {
         lag_ms: Option<u64>,
         rms_dbfs: Option<f32>,
     ) -> Option<crate::arbitration::Claim> {
+        const MAX_CLAIM_LAG_MS: u64 = 600;
         if !self.device_in_household_acoustic_domain(device) {
             // Portable/mobile gateways (e.g. non-loopback `android-v2`) sit outside
-            // the fixed household speaker acoustic domain: never block them on
-            // household arbitration or submit their claims into the arbiter.
+            // the fixed household speaker acoustic domain unless explicitly opted in.
             return None;
         }
-        if self.arbiter.peer_count() == 0 && self.hub.online_household_acoustic_device_count() <= 1
-        {
+        if self.arbiter.peer_count() == 0 && self.online_household_acoustic_device_count() <= 1 {
             // A node alone in the house with a single online household speaker has
             // nothing to arbitrate: behave exactly as before arbitration existed, and
             // do not fill the log with decisions that could only ever be "me".
             return None;
         }
-        let heard = ts.saturating_sub(lag_ms.unwrap_or(0)) as i64;
+        let effective_lag = lag_ms.unwrap_or(0).min(MAX_CLAIM_LAG_MS);
+        let heard = ts.saturating_sub(effective_lag) as i64;
         Some(self.build_claim(device, heard, rms_dbfs, keyword))
     }
 
@@ -271,7 +294,7 @@ impl VoicePipeline {
                             .with_passive_wake_capable(Some(true))
                     });
                 let all = if self.arbiter.peer_count() > 0
-                    || self.hub.online_household_acoustic_device_count() > 1
+                    || self.online_household_acoustic_device_count() > 1
                 {
                     let round_id = self.arbiter.begin(local.clone());
                     let (claims, _answered, _peers) = self
@@ -648,6 +671,7 @@ impl VoicePipeline {
                 );
             } else {
                 pipe.arbiter.finish(&id);
+                let sent_before = pipe.assistant_frames_sent(&device);
                 pipe.revoke_arbitration_loser(&device, &winner_dev, "arbitration_initial");
                 pipe.note(
                     "arbitration_lost",
@@ -655,6 +679,16 @@ impl VoicePipeline {
                             "claims": claims, "decision": detail,
                             "action": "stayed silent: no ack, no window, no credit" }),
                 );
+                // Contract v0.33: a loser is a terminal outcome too, and it
+                // never re-enters `on_keyword_at`. Its gateway was told
+                // `keyword` exactly like the winner's, so it gets exactly one
+                // answer — the unchanged (non-active) state — or it could sit
+                // in an optimistic `listening` with external playback paused.
+                pipe.finish_trigger_evidence(
+                    &device,
+                    Some(json!({ "kind": "arbitration_lost", "winner": winner_dev.as_str() })),
+                );
+                pipe.answer_keyword(&device, sent_before);
             }
         });
     }
@@ -845,6 +879,73 @@ impl VoicePipeline {
         )
     }
 
+    /// How long a held pause waits for its ASR confirmation (contract v0.33).
+    pub(super) const SHORTCUT_CONFIRM_WINDOW_MS: u64 = 4_000;
+
+    /// `assistant_state` frames this core has sent to `device`.
+    fn assistant_frames_sent(&self, device: &str) -> u64 {
+        crate::lock_or_recover(&self.states, "voice.states")
+            .get(device)
+            .map(|st| st.assistant_sent)
+            .unwrap_or(0)
+    }
+
+    /// Contract v0.33: a keyword is answered by EXACTLY ONE `assistant_state`
+    /// frame — the state change its own handling already sent, or, when it sent
+    /// none (ignored, held, deduped, a precondition that did not hold), one
+    /// forced frame carrying the unchanged state. Before this, an ignored hit
+    /// was acknowledged only inside the core, so a gateway that had optimistically
+    /// gone `listening` stayed there until some later, unrelated state change
+    /// (R1 2.5.1: 「暂停播放」 left it `listening` with Bluetooth paused).
+    pub(super) fn answer_keyword(&self, device: &str, sent_before: u64) {
+        self.push_assistant_state(device, self.assistant_frames_sent(device) == sent_before);
+    }
+
+    /// The journal sequence of the newest note, for "what was written since".
+    fn last_note_seq(&self) -> Option<u64> {
+        crate::lock_or_recover(&self.log, "voice.log")
+            .last()
+            .and_then(|e| e["seq"].as_u64())
+    }
+
+    /// The terminal keyword note written for `device` after `seq_before`:
+    /// what the core decided about the hit, for its trigger evidence.
+    pub(super) fn keyword_outcome_since(
+        &self,
+        device: &str,
+        seq_before: Option<u64>,
+    ) -> Option<serde_json::Value> {
+        const TERMINAL: [&str; 10] = [
+            "keyword_stop",
+            "keyword_wake",
+            "keyword_ignored",
+            "kws_suspect_wake_dropped",
+            "reflex_retreat",
+            "reflex_pause",
+            "reflex_continue",
+            "reflex_next",
+            "reflex_stop",
+            "shortcut_held",
+        ];
+        crate::lock_or_recover(&self.log, "voice.log")
+            .iter()
+            .filter(|e| seq_before.is_none_or(|s| e["seq"].as_u64().is_some_and(|q| q > s)))
+            .filter(|e| {
+                e["device"].as_str() == Some(device)
+                    && e["kind"].as_str().is_some_and(|k| TERMINAL.contains(&k))
+            })
+            .next_back()
+            .map(|e| json!({ "kind": e["kind"], "reason": e["reason"] }))
+    }
+
+    /// Contract v0.33: one keyword fact, exactly one answer, one recording.
+    ///
+    /// The handler below has many exits and only two of them are not terminal
+    /// (the wake-arbitration hand-offs); rather than touch each one, this
+    /// wrapper does the three things every keyword owes: it opens the trigger
+    /// recording, it records the decision on that recording, and it answers
+    /// the gateway. `deferred` is the only word the handler has for "not mine
+    /// to finish" — arbitration re-enters with `arbitrated = true`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn on_keyword_at(
         self: &Arc<Self>,
@@ -856,14 +957,75 @@ impl VoicePipeline {
         provenance: crate::gateway::InputProvenance,
         rms_dbfs: Option<f32>,
         lag_ms: Option<u64>,
-        mut acoustics: WakeAcoustics,
+        acoustics: WakeAcoustics,
         arbitrated: bool,
     ) {
+        let sent_before = self.assistant_frames_sent(device);
+        let seq_before = self.last_note_seq();
+        let evidence = (!arbitrated)
+            .then(|| self.begin_trigger_evidence(device, keyword, ts))
+            .flatten();
+        let mut deferred = false;
+        self.keyword_at(
+            device,
+            keyword,
+            ts,
+            fed_ms,
+            self_heard,
+            provenance,
+            rms_dbfs,
+            lag_ms,
+            acoustics,
+            arbitrated,
+            evidence.as_deref(),
+            &mut deferred,
+        );
+        if deferred {
+            // Wake arbitration owns this hit: it re-enters with
+            // `arbitrated = true` and answers there, or answers itself when
+            // this speaker loses.
+            return;
+        }
+        self.finish_trigger_evidence(device, self.keyword_outcome_since(device, seq_before));
+        self.answer_keyword(device, sent_before);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn keyword_at(
+        self: &Arc<Self>,
+        device: &str,
+        keyword: &str,
+        ts: u64,
+        fed_ms: Option<u64>,
+        self_heard: bool,
+        provenance: crate::gateway::InputProvenance,
+        rms_dbfs: Option<f32>,
+        lag_ms: Option<u64>,
+        mut acoustics: WakeAcoustics,
+        arbitrated: bool,
+        evidence: Option<&str>,
+        deferred: &mut bool,
+    ) {
+        // Facts the self-hear rule below needs, read once. `media_playing` is
+        // the same `content.media` the matrix decides on.
+        let media_playing = self.active_content(device).media
+            || self.media_state(device) == Some(crate::tool::music::MediaState::Playing);
+        // The device's latest echo-health report, whatever its age: a gateway
+        // re-sends it on every transition, and (Android) every 5 s while
+        // anything plays. `None` = this gateway never said.
+        let echo_health = crate::lock_or_recover(&self.mic_levels, "voice.mic_levels")
+            .get(device)
+            .and_then(|s| s.echo_health.clone());
+        let class = self.keyword_class_facts(device, keyword, acoustics.class.as_deref());
         if !arbitrated {
             if self.check_fleet_bleed(device, keyword, self_heard, fed_ms) {
                 return;
             }
-            self.note("keyword_source", json!({ "device": device, "keyword": keyword, "ts": ts, "fed_ms": fed_ms, "provenance": provenance, "rms_dbfs": rms_dbfs, "lag_ms": lag_ms, "self_heard": self_heard, "kws_tier": acoustics.tier, "wake_dur_ms": acoustics.wake_dur_ms, "max_gap_ms": acoustics.max_gap_ms, "l2_passed": acoustics.l2_passed }));
+            self.note("keyword_source", json!({ "device": device, "keyword": keyword, "ts": ts, "fed_ms": fed_ms, "provenance": provenance, "rms_dbfs": rms_dbfs, "lag_ms": lag_ms, "self_heard": self_heard, "kws_tier": acoustics.tier, "wake_dur_ms": acoustics.wake_dur_ms, "max_gap_ms": acoustics.max_gap_ms, "l2_passed": acoustics.l2_passed,
+                "class": class.class.map(keyword_class::KeywordClass::as_str), "class_source": class.source,
+                "gateway_class": acoustics.class, "class_mismatch": class.mismatch,
+                "media_playing": media_playing, "echo_health": echo_health, "trigger_evidence": evidence }));
+            self.count_keyword_class(device, &class);
         }
         let Some(identity) = self.source_identity(device, &provenance, "keyword") else {
             return;
@@ -999,6 +1161,30 @@ impl VoicePipeline {
         // whether our live program text contains the phrase right now.
         // Run BEFORE `spawn_arbitration` so a self-heard wake in our own
         // answer never broadcasts a bogus claim to the fleet.
+        //
+        // Contract v0.33 — THE SELF-HEAR RULE. The R1g argument only holds
+        // where there IS live text. While MEDIA plays (radio, music) there is
+        // none, so "our live text does not contain the phrase" is not evidence
+        // of anything, and treating it as acquittal is how an R1 playing radio
+        // paused on a wake its own gateway had flagged self-heard
+        // (`radio-stop.md`, 2026-12-04 13:27:56). From now on:
+        //
+        //   wake, self-heard, media playing      → DROPPED. A person the guard
+        //                                          mis-flagged is not locked
+        //                                          out: the ASR transcript
+        //                                          path still wakes on the
+        //                                          same audio.
+        //   pause                                → executed on the spotter's
+        //                                          word alone only when the
+        //                                          echo path is trustworthy
+        //                                          (see the hold below).
+        //   retreat / stop                       → never touched by this rule:
+        //                                          an explicit stop or retreat
+        //                                          is the highest priority and
+        //                                          always executes (owner rule).
+        //   wake, not self-heard                 → the normal takeover, so a
+        //                                          person's wake-plus-command
+        //                                          works exactly as before.
         if self_heard {
             let in_our_own_text = crate::lock_or_recover(&self.states, "voice.states")
                 .get(device)
@@ -1025,13 +1211,62 @@ impl VoicePipeline {
                 );
                 return;
             }
-            if !arbitrated {
+            if media_playing && intent == interaction::KeywordIntent::Wake {
+                self.bump_reflex(device, keyword, false);
+                if let Some(st) =
+                    crate::lock_or_recover(&self.states, "voice.states").get_mut(device)
+                {
+                    st.keyword_ignored += 1;
+                }
+                self.note(
+                    "keyword_ignored",
+                    json!({ "device": device, "keyword": keyword, "fed_ms": fed_ms,
+                            "reason": "self_heard_wake_during_media", "echo_health": echo_health,
+                            "trigger_evidence": evidence,
+                            "why": "media has no live text to overrule the echo guard with, so its self-heard hint stands" }),
+                );
+                return;
+            }
+            // A pause during media is decided by the hold below; any other
+            // intent is accepted, and the note says on what grounds.
+            if !(media_playing && intent == interaction::KeywordIntent::Pause) && !arbitrated {
                 self.note(
                     "keyword_self_heard_accepted",
                     json!({ "device": device, "keyword": keyword, "fed_ms": fed_ms,
-                            "why": "the guard suspected our speakers, but our own live text does not contain the phrase" }),
+                            "intent": Self::intent_name(intent), "media_playing": media_playing,
+                            "why": if media_playing {
+                                "media is playing: there is no live text to compare, and this intent neither pauses nor stops the playback"
+                            } else {
+                                "the guard suspected our speakers, but our own live text does not contain the phrase"
+                            } }),
                 );
             }
+        }
+        // Contract v0.33 — the second half of the self-hear rule. A pause
+        // stops what the household is listening to, and the spotter proved on
+        // 2026-12-04 (13:38:20, 「暂停播放」 at −45 dBFS over radio at 26/30)
+        // that it will fire on the radio's own echo. While media plays, its
+        // word alone may pause only when the echo path is TRUSTWORTHY: the hit
+        // was not flagged self-heard AND the device's latest echo-health
+        // report says `healthy`. A gateway that never reports echo health is
+        // trusted exactly as before (nothing new is known about it); one that
+        // reports anything else has said so itself — that R1 had answered
+        // `unknown` four seconds before the hit. Untrustworthy → the pause is
+        // HELD for the ASR transcript of the same audio to confirm it.
+        if media_playing
+            && intent == interaction::KeywordIntent::Pause
+            && (self_heard || echo_health.as_deref().is_some_and(|h| h != "healthy"))
+        {
+            self.hold_shortcut(
+                device,
+                keyword,
+                ts,
+                fed_ms,
+                self_heard,
+                echo_health.as_deref(),
+                evidence,
+            );
+            return;
         }
         // Tier-3 PreWakeup acoustic gate (#261): runs BEFORE multi-room
         // arbitration so a suspect hit or idle mid-sentence false trigger
@@ -1154,7 +1389,8 @@ impl VoicePipeline {
                             acoustics,
                             provenance,
                         );
-                        return; // the spawned task answers immediately
+                        *deferred = true; // the spawned task answers immediately
+                        return;
                     }
                     WakeArbitration::Enforce => {
                         self.spawn_arbitration(
@@ -1170,7 +1406,8 @@ impl VoicePipeline {
                             acoustics,
                             provenance,
                         );
-                        return; // the spawned task decides, then re-enters
+                        *deferred = true; // the spawned task decides, then re-enters
+                        return;
                     }
                 }
             }
@@ -1210,7 +1447,15 @@ impl VoicePipeline {
                 {
                     return;
                 }
-                let media_paused = if content.media {
+                // C3 (owner plan 2026-12-04): the media-period wake slice is a
+                // PER-DEVICE switch, default OFF. With it ON the wake keeps
+                // the media playing (the gateway ducks its own mix —
+                // `media_duck_db`, PR #98's acoustics setting, no new wire
+                // field) and takes a bounded interaction slice instead of the
+                // hard pause; the ack is the light (assistant_state), never a
+                // spoken TTS play. OFF = exactly today's behaviour.
+                let media_slice_on = content.media && self.media_wake_slice_on(device);
+                let media_paused = if content.media && !media_slice_on {
                     self.pause_media_for_takeover(device)
                 } else {
                     None
@@ -1272,12 +1517,28 @@ impl VoicePipeline {
                     st.window_opener = if content.media || bare_wake_closed {
                         None
                     } else {
+                        // C3 (wake_unheard): an unconsumed KEYWORD window starts
+                        // its heard-clock. If the window closes by timeout with
+                        // no ASR segment ever having formed, the sweep records
+                        // `wake_unheard` instead of leaving the silence
+                        // unexplained.
+                        st.wake_unheard_armed = Some(now);
                         Some("keyword")
                     };
+                    // C3: with the media-period wake slice ON the media keeps
+                    // playing (ducked by the gateway), so the interaction is
+                    // bounded by an explicit slice deadline instead of the
+                    // media-blocked timeout close.
+                    st.media_slice_until_ms = media_slice_on.then(|| now + MEDIA_WAKE_SLICE_MS);
                     // Arm Tier-2 physical timeline slicing while still holding `voice.states`
                     // (respecting `voice.states -> voice.mic -> voice.mic.dev` lock order) so
                     // the `spawn_blocking` VAD worker cannot close the segment before arming.
-                    if !content.media
+                    // C3: with the media slice ON the media keeps playing, so
+                    // the one-shot command tail ("你好小瑞，声音小一点") needs
+                    // the physical slice exactly as much as an idle wake does —
+                    // the old `!content.media` gate is what made the media
+                    // period swallow the second half (audit M-2).
+                    if (media_slice_on || !content.media)
                         && st.input.is_some()
                         && acoustics.tier.as_deref() == Some("real")
                         && wake_timeline_slice_enabled()
@@ -1313,7 +1574,8 @@ impl VoicePipeline {
                             "latency_ms": now.saturating_sub(ts),
                             "content": { "voice": content.voice, "media": content.media },
                             "kws_epoch": epoch, "stop": result, "ack": decision.ack,
-                            "media_paused": media_paused }),
+                            "media_paused": media_paused,
+                            "media_slice": media_slice_on }),
                 );
                 // User decision 2026-11-13 (device report: "播放的时候说你好
                 // 高达，得等一秒多才说来了"): when the wake takes over MEDIA
@@ -1323,7 +1585,22 @@ impl VoicePipeline {
                 // VAD segment already closed during the 200 ms arbitration
                 // exchange (`bare_wake_closed_during_arbitration`), no ASR
                 // confirmation will follow, so the ack must fire now.
-                if content.media {
+                //
+                // C3 (owner plan 2026-12-04): with the per-device media wake
+                // slice ON, that spoken ack is REPLACED by the non-voice one —
+                // the assistant_state frame this keyword already answers with
+                // (contract v0.33) lights the device, and the ducking does the
+                // rest. No TTS play goes out: a voice play would fight the
+                // music and close the half-duplex gate mid-command. The
+                // 2026-11-13 decision itself is not reopened: with the switch
+                // OFF (every device today) the code below runs unchanged.
+                if content.media && media_slice_on {
+                    self.note(
+                        "wake_ack_ducked_slice",
+                        json!({ "device": device, "keyword": keyword,
+                                "why": "media wake slice ON: the ack is the light (assistant_state), not a spoken TTS play; media keeps playing and ducks on the gateway" }),
+                    );
+                } else if content.media {
                     let pipe = self.clone();
                     let ack_device = device.to_string();
                     tokio::spawn(async move {
@@ -1405,8 +1682,10 @@ impl VoicePipeline {
         // lost 「讲个故事」: the phrase is spotted ~1 s in, the ack covers the
         // command). A bare wake still gets its "我在" from the ASR path,
         // which knows whether a command followed (`is_greeting_only(rest)`).
+        //
+        // The state frame is not pushed here any more: `on_keyword_at` sends
+        // exactly one once this handler is terminal (contract v0.33).
         let _ = epoch;
-        self.push_assistant_state(device, false);
     }
 
     /// R1j/P1: compile the reflex vocabulary and hand it to the device. The
@@ -1437,6 +1716,13 @@ impl VoicePipeline {
         let hash = crate::config::fnv1a_hex(compiled.as_bytes());
         let words = compiled.lines().count() as u64;
         let (retreat_words, intents_hash) = crate::config::reflex_intent_map(&cfg);
+        let intents = crate::config::reflex_intent_pairs(&cfg);
+        // Contract v0.33: the map itself rides the deploy — but only to a
+        // gateway that declared it can take it. Every other gateway receives
+        // the frame it always did.
+        let intents_carried = self
+            .hub
+            .device_supports(device, crate::gateway::KWS_INTENTS_CAPABILITY);
         // Contract v2 #4 (2026-11-16): the spotter's sensitivity rides every
         // deploy, so "save the slider" and "the device uses it" are one path.
         let (kws_threshold, kws_score) =
@@ -1463,6 +1749,7 @@ impl VoicePipeline {
                 kws_score,
                 applied_threshold: 0.0,
                 applied_score: 0.0,
+                intents_carried,
             });
         }
         self.hub.kws_deploy(
@@ -1470,6 +1757,7 @@ impl VoicePipeline {
             &compiled,
             &retreat_words,
             &intents_hash,
+            if intents_carried { &intents } else { &[] },
             Some(kws_threshold as f32),
             Some(kws_score as f32),
         )?;
@@ -1478,11 +1766,13 @@ impl VoicePipeline {
             json!({ "device": device, "hash": hash, "words": words,
                     "bytes": compiled.len(),
                     "retreat_words": retreat_words, "intents_hash": intents_hash,
+                    "intents": intents, "intents_carried": intents_carried,
                     "kws_threshold": kws_threshold, "kws_score": kws_score }),
         );
         Ok(json!({ "state": "sent", "hash": hash, "words": words,
                    "device": device, "keywords_file": compiled,
                    "retreat_words": retreat_words, "intents_hash": intents_hash,
+                   "intents": intents, "intents_carried": intents_carried,
                    "kws_threshold": kws_threshold, "kws_score": kws_score }))
     }
 
@@ -1845,6 +2135,191 @@ impl VoicePipeline {
         }
     }
 
+    /// Contract v0.33: resolve the class of a spotted word. The gateway's
+    /// `Keyword.class` is a declaration; the core's own word→intent table —
+    /// the very map it deploys — is the authority, because only it knows what
+    /// the household configured (a word can be wake on one device and unused
+    /// on another). So: the table decides whenever it knows the word; the
+    /// declaration is kept as evidence and a disagreement is flagged. A word
+    /// the table does not know keeps the declared class for the record, but
+    /// is still not acted on (`not_in_reflex_table`, as before): a disabled
+    /// word must stay disabled whatever a stale device vocabulary calls it.
+    pub(super) fn keyword_class_facts(
+        &self,
+        device: &str,
+        keyword: &str,
+        wire: Option<&str>,
+    ) -> KeywordClassFacts {
+        use keyword_class::KeywordClass;
+        let declared = wire.and_then(KeywordClass::parse);
+        let own = self
+            .reflex_intent_for(device, keyword)
+            .map(KeywordClass::of);
+        let (class, mismatch) = match (own, declared) {
+            (Some(own), declared) => (Some(own), declared.is_some_and(|d| d != own)),
+            (None, declared) => (declared, false),
+        };
+        KeywordClassFacts {
+            class,
+            source: if wire.is_some() {
+                "gateway"
+            } else {
+                "inferred"
+            },
+            mismatch,
+        }
+    }
+
+    fn count_keyword_class(&self, device: &str, class: &KeywordClassFacts) {
+        let mut states = crate::lock_or_recover(&self.states, "voice.states");
+        let Some(st) = states.get_mut(device) else {
+            return;
+        };
+        if let Some(c) = class.class {
+            *st.keyword_by_class.entry(c.as_str()).or_default() += 1;
+        }
+        if class.source == "gateway" {
+            st.keyword_class_from_gateway += 1;
+        } else {
+            st.keyword_class_inferred += 1;
+        }
+    }
+
+    /// Contract v0.33: hold a pause the spotter heard during media while the
+    /// echo path was unreliable. Nothing is executed and no dedupe is armed,
+    /// so the transcript path can still run it (`confirm_held_shortcut`).
+    #[allow(clippy::too_many_arguments)]
+    fn hold_shortcut(
+        &self,
+        device: &str,
+        keyword: &str,
+        ts: u64,
+        fed_ms: Option<u64>,
+        self_heard: bool,
+        echo_health: Option<&str>,
+        evidence: Option<&str>,
+    ) {
+        self.bump_reflex(device, keyword, false);
+        let now = id::now_ms();
+        let superseded = {
+            let mut states = crate::lock_or_recover(&self.states, "voice.states");
+            let Some(st) = states.get_mut(device) else {
+                return;
+            };
+            st.shortcuts_held += 1;
+            st.pending_shortcut.replace(PendingShortcut {
+                word: keyword.to_string(),
+                since_ms: now,
+                evidence: evidence.unwrap_or_default().to_string(),
+                why: json!({ "self_heard": self_heard, "echo_health": echo_health }),
+            })
+        };
+        if let Some(prev) = superseded {
+            self.note_shortcut_unconfirmed(device, &prev, "superseded_by_a_newer_keyword");
+        }
+        self.note(
+            "shortcut_held",
+            json!({ "device": device, "keyword": keyword, "intent": "pause", "ts": ts,
+                    "fed_ms": fed_ms, "via": "keyword",
+                    "self_heard": self_heard, "echo_health": echo_health,
+                    "why": "echo_path_unreliable_during_media",
+                    "confirm_window_ms": Self::SHORTCUT_CONFIRM_WINDOW_MS,
+                    "trigger_evidence": evidence,
+                    "action": "not executed: the ASR transcript of the same audio must end with the same word" }),
+        );
+    }
+
+    /// Contract v0.33: does this transcript confirm a held pause? It does when
+    /// its last sentence IS the held word — the ASR heard what the spotter
+    /// heard, in the same audio. Anything else leaves the hold in place.
+    pub(super) fn confirm_held_shortcut(
+        self: &Arc<Self>,
+        device: &str,
+        text: &str,
+        identity: Identity,
+    ) -> bool {
+        let Some((word, intent)) = self.reflex_text_command_for(device, text) else {
+            return false;
+        };
+        if intent != interaction::KeywordIntent::Pause {
+            return false;
+        }
+        let now = id::now_ms();
+        let pending = {
+            let mut states = crate::lock_or_recover(&self.states, "voice.states");
+            let Some(st) = states.get_mut(device) else {
+                return false;
+            };
+            if !st.pending_shortcut.as_ref().is_some_and(|p| p.word == word) {
+                return false;
+            }
+            st.pending_shortcut.take()
+        };
+        let Some(pending) = pending else {
+            return false;
+        };
+        if now.saturating_sub(pending.since_ms) > Self::SHORTCUT_CONFIRM_WINDOW_MS {
+            self.note_shortcut_unconfirmed(device, &pending, "confirm_window_expired");
+            return false;
+        }
+        if !self.media_actively_playing(device) {
+            // Something else stopped the media in the meantime; a pause has
+            // nothing left to do and must not answer for that something.
+            self.note_shortcut_unconfirmed(device, &pending, "media_no_longer_playing");
+            return false;
+        }
+        if let Some(st) = crate::lock_or_recover(&self.states, "voice.states").get_mut(device) {
+            st.shortcuts_confirmed += 1;
+        }
+        self.note(
+            "shortcut_confirmed",
+            json!({ "device": device, "keyword": word, "via": "transcript", "transcript": text,
+                    "held_ms": now.saturating_sub(pending.since_ms),
+                    "trigger_evidence": pending.evidence }),
+        );
+        self.handle_reflex_text(device, &word, intent, "transcript", identity);
+        true
+    }
+
+    /// Once per ticker: a hold nobody confirmed is closed with a reason, so
+    /// every `shortcut_held` has exactly one of three endings in the record.
+    pub(super) fn sweep_pending_shortcuts(&self) {
+        let now = id::now_ms();
+        let due: Vec<String> = {
+            let states = crate::lock_or_recover(&self.states, "voice.states");
+            states
+                .iter()
+                .filter(|(_, st)| {
+                    st.pending_shortcut.as_ref().is_some_and(|p| {
+                        now.saturating_sub(p.since_ms) > Self::SHORTCUT_CONFIRM_WINDOW_MS
+                    })
+                })
+                .map(|(device, _)| device.clone())
+                .collect()
+        };
+        for device in due {
+            let pending = crate::lock_or_recover(&self.states, "voice.states")
+                .get_mut(&device)
+                .and_then(|st| st.pending_shortcut.take());
+            if let Some(pending) = pending {
+                self.note_shortcut_unconfirmed(&device, &pending, "confirm_window_expired");
+            }
+        }
+    }
+
+    fn note_shortcut_unconfirmed(&self, device: &str, pending: &PendingShortcut, why: &str) {
+        if let Some(st) = crate::lock_or_recover(&self.states, "voice.states").get_mut(device) {
+            st.shortcuts_unconfirmed += 1;
+        }
+        self.note(
+            "shortcut_unconfirmed",
+            json!({ "device": device, "keyword": pending.word, "why": why,
+                    "held_ms": id::now_ms().saturating_sub(pending.since_ms),
+                    "evidence": pending.why, "trigger_evidence": pending.evidence,
+                    "action": "the pause was not executed" }),
+        );
+    }
+
     /// R1j/P1 dedupe: record and answer whether the SAME intent already ran
     /// off the spotter inside the transcript-latency window. One window, one
     /// tag (`intent_deduped{via}`), both layers keep their own matching.
@@ -2120,6 +2595,14 @@ impl VoicePipeline {
         self.push_assistant_state(device, false);
     }
 
+    /// C3: the per-device media-period wake slice switch, resolved once so
+    /// the keyword path and the ASR/protocol wake path read one fact.
+    pub(super) fn media_wake_slice_on(&self, device: &str) -> bool {
+        crate::lock_or_recover(&self.settings, "voice.settings")
+            .effective_for(device)
+            .media_wake_slice
+    }
+
     /// R1d: the device cut its own voice playback on the near-end reflex.
     /// Treat it exactly like a stop we issued ourselves — same epoch bump,
     /// same task cancellation, same output bookkeeping — because a turn that
@@ -2261,9 +2744,12 @@ impl VoicePipeline {
             (content, decision)
         };
         // Serial 91-A: pause media OUTSIDE `voice.states` and strictly BEFORE stop-all.
+        // C3: with the per-device media wake slice ON the media keeps playing
+        // (ducked by the gateway) instead of the hard takeover pause — same
+        // rule as the keyword path above.
         let media_paused = if let Some(paused) = pre_paused_media {
             Some(paused)
-        } else if content.media {
+        } else if content.media && !self.media_wake_slice_on(device) {
             self.pause_media_for_takeover(device)
         } else {
             None

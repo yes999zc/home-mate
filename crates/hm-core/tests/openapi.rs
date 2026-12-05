@@ -1448,3 +1448,52 @@ async fn destructive_model_boolean_never_grants_execution_authority() {
         .is_err());
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
+
+// --- C2: validate-before-fetch ordering --------------------------------------
+
+/// The SSRF validation is NOT relaxed — but it must complete BEFORE the
+/// document fetch. The fake runs on a loopback address, which a production
+/// store (no loopback-public escape hatch, as in this app) refuses outright:
+/// the save must answer the validation error and the request counter proves
+/// Core never knocked on the document URL.
+#[tokio::test]
+async fn a_non_public_spec_url_is_refused_before_any_document_fetch() {
+    let fake = spawn_fake(Mode::Ok).await;
+    let store = Arc::new(hm_core::store::Store::open_in_memory().unwrap());
+    let llm = FakeLlm::new(vec![]);
+    let state = AppState::new(
+        store,
+        PathBuf::from("./data-test"),
+        MockInject::default(),
+        Some(Arc::new(llm)),
+    );
+    let app = router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let resp = reqwest::Client::new()
+        .put(format!("{base}/api/v0/config/services/openapi"))
+        .json(&json!({
+            "enabled": true,
+            "spec_url": format!("{}/openapi.json", fake.base),
+            "operations": json!(["getStatus"]),
+            "timeout_ms": 2000,
+            "retries": 0,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await.unwrap();
+    let err = body["error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains("spec_url"),
+        "the refusal must name the URL validation, not a transport error: {body}"
+    );
+    assert_eq!(
+        fake.count("/openapi.json"),
+        0,
+        "validation must complete before any document fetch"
+    );
+}

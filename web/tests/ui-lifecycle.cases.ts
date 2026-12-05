@@ -14,6 +14,12 @@ import LearningCard from '../src/components/tools/LearningCard.vue'
 import AcousticsCard from '../src/components/device/AcousticsCard.vue'
 import HomeCard from '../src/components/tools/HomeCard.vue'
 import SettingsPage from '../src/views/SettingsPage.vue'
+import TextInput from '../src/components/TextInput.vue'
+import Select from '../src/components/Select.vue'
+import NumberField from '../src/components/NumberField.vue'
+import PasswordField from '../src/components/PasswordField.vue'
+import Panel from '../src/components/Panel.vue'
+import { locale } from '../src/i18n'
 import { setAdvancedMode } from '../src/stores/advanced'
 import * as devices from '../src/stores/devices'
 
@@ -717,4 +723,98 @@ const user = { id: 'u1', person_id: 'p1', key: 'language', content: 'English', r
   setAdvancedMode(false)
   sApp2.unmount()
 }
-console.log('UI-01..09: mounted Vue lifecycle, HTTP, drafts, readback, traces, follow-up, story/joke, learning, acoustics and UI/UX simplification checks passed')
+// ── UI-10: services alignment (C2) — field DOM order, aria, Panel hint row ──
+{
+  locale.value = 'zh'
+
+  // Field components: the optional hint renders AFTER the control and the
+  // control points at it via aria-describedby only when a hint exists.
+  const tiRoot = node('root')
+  const tiApp = renderer.createApp(TextInput, { modelValue: '', label: '接口地址', hint: '填写根地址' })
+  tiApp.mount(tiRoot)
+  await flush()
+  // The wrapper div's children are [label, input, hint]; whitespace text
+  // nodes sit between them.
+  const tiKids = tiRoot.children
+    .flatMap((n: any) => (n.props.class === 'text' ? n.children : [n]))
+    .filter((n: any) => n.tag !== '#text' && n.tag !== '#comment')
+  const tiOrder = tiKids.map((n: any) => n.props.class ?? n.tag)
+  assert.deepEqual(
+    tiOrder,
+    ['text__label', 'text__input', 'text__hint'],
+    `label, control, hint order: ${tiOrder}`,
+  )
+  const tiInput = tiKids.find((n: any) => n.props.class === 'text__input')
+  const tiHint = tiKids.find((n: any) => n.props.class === 'text__hint')
+  assert.equal(tiInput.props['aria-describedby'], tiHint.props.id, 'control describes itself with the hint id')
+  tiApp.unmount()
+
+  const tiRoot2 = node('root')
+  const tiApp2 = renderer.createApp(TextInput, { modelValue: '', label: '模型' })
+  tiApp2.mount(tiRoot2)
+  await flush()
+  const ti2Input = all(tiRoot2).find((n: any) => n.props.class === 'text__input')
+  assert.equal(ti2Input.props['aria-describedby'], undefined, 'no hint means no aria-describedby')
+  assert.equal(all(tiRoot2).some((n: any) => n.props.class === 'text__hint'), false)
+  tiApp2.unmount()
+
+  const selRoot = node('root')
+  const selApp = renderer.createApp(Select, { modelValue: 'a', label: '服务商', options: [{ value: 'a', label: 'A' }], hint: '任一兼容标识' })
+  selApp.mount(selRoot)
+  await flush()
+  const selKids = selRoot.children
+    .flatMap((n: any) => (n.props.class === 'select' ? n.children : [n]))
+    .filter((n: any) => n.tag !== '#text' && n.tag !== '#comment')
+  assert.deepEqual(
+    selKids.map((n: any) => n.props.class ?? n.tag),
+    ['select__label', 'select__input', 'select__hint'],
+  )
+  selApp.unmount()
+
+  const numRoot = node('root')
+  const numApp = renderer.createApp(NumberField, { modelValue: 120, label: '静默超时', min: 30, max: 1800, step: 10, unit: 's', hint: '30–1800 秒' })
+  numApp.mount(numRoot)
+  await flush()
+  const numKids = numRoot.children
+    .flatMap((n: any) => (n.props.class === 'field' ? n.children : [n]))
+    .filter((n: any) => n.tag !== '#text' && n.tag !== '#comment')
+  assert.deepEqual(
+    numKids.map((n: any) => n.props.class ?? n.tag),
+    ['field__label', 'field__row', 'field__hint'],
+  )
+  numApp.unmount()
+
+  const pwRoot = node('root')
+  const pwApp = renderer.createApp(PasswordField, { modelValue: '', label: 'API 密钥', isSet: false, hint: '留空保持不变' })
+  pwApp.mount(pwRoot)
+  await flush()
+  const pwKids = pwRoot.children
+    .flatMap((n: any) => (n.props.class === 'secret' ? n.children : [n]))
+    .filter((n: any) => n.tag !== '#text' && n.tag !== '#comment')
+  assert.deepEqual(
+    pwKids.map((n: any) => n.props.class ?? n.tag),
+    ['secret__head', 'secret__input', 'secret__hint'],
+  )
+  pwApp.unmount()
+
+  // Panel: the hint element is ALWAYS present (reserved header row), so a
+  // card without a subtitle aligns with one that has a single line.
+  const pRoot = node('root')
+  const pApp = renderer.createApp(Panel, { title: '对话模型（LLM）', hint: '助手日常对话使用的模型。' })
+  pApp.mount(pRoot)
+  await flush()
+  const withHint = all(pRoot).find((n: any) => n.props.class === 'panel__hint')
+  assert.ok(withHint, 'hint element renders when provided')
+  assert.ok(text(withHint).includes('助手日常对话使用的模型'))
+  pApp.unmount()
+
+  const pRoot2 = node('root')
+  const pApp2 = renderer.createApp(Panel, { title: '语音识别（ASR）' })
+  pApp2.mount(pRoot2)
+  await flush()
+  const withoutHint = all(pRoot2).find((n: any) => n.props.class === 'panel__hint')
+  assert.ok(withoutHint, 'hint element exists even without a hint (reserved row)')
+  assert.equal(text(withoutHint).trim(), '')
+  pApp2.unmount()
+}
+console.log('UI-01..10: mounted Vue lifecycle, HTTP, drafts, readback, traces, follow-up, story/joke, learning, acoustics, UI/UX simplification and services alignment checks passed')

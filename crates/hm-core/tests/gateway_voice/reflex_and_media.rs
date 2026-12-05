@@ -39,6 +39,7 @@ async fn keyword_ignored_when_interrupt_disabled() {
         keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -97,6 +98,7 @@ async fn keyword_stops_media_playback_and_opens_the_window() {
         keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -177,6 +179,7 @@ async fn a_wake_in_media_pauses_the_session_and_keeps_it() {
         keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -276,6 +279,7 @@ async fn a_reflex_word_is_not_undone_by_its_own_transcript() {
         keyword: "暂停播放".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -313,6 +317,7 @@ async fn a_reflex_word_is_not_undone_by_its_own_transcript() {
         keyword: "继续播放".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -904,6 +909,7 @@ async fn keyword_with_no_playback_wakes_and_opens_the_window() {
         keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -1270,6 +1276,7 @@ async fn a_self_heard_hit_inside_our_own_answer_text_is_refused() {
         keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: true,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -1313,6 +1320,7 @@ async fn a_suspected_hit_outside_our_own_text_still_interrupts() {
         keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: true,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -1335,5 +1343,261 @@ async fn a_suspected_hit_outside_our_own_text_still_interrupts() {
         log.iter()
             .any(|e| e["kind"] == "keyword_self_heard_accepted"),
         "the accepted hint must be recorded: {log:?}"
+    );
+}
+
+/// Contract v0.33: while media plays there is no live answer text to acquit a
+/// self-heard wake hit, so `self_heard = true` MUST be vetoed (playback keeps
+/// running, refusal recorded). The companion `self_heard = false` hit on the
+/// same playing session MUST still pause playback.
+#[tokio::test]
+async fn media_self_heard_wake_is_vetoed_while_clean_wake_pauses_playback() {
+    let llm = FakeLlm::new(vec![
+        Scripted::Calls {
+            calls: vec![("music.search".into(), r#"{"query":"晚风"}"#.into())],
+        },
+        Scripted::Calls {
+            calls: vec![(
+                "music.play".into(),
+                r#"{"source":"library","id":"t01"}"#.into(),
+            )],
+        },
+        Scripted::Text {
+            chunks: vec!["放上了。".into()],
+        },
+    ]);
+    let (base, state, gw, _music) = spawn_app_with_gateway_media(llm).await;
+
+    explicit_request(&state, &gw, 1, "放第一名的歌").await;
+    let (media_id, _) = gw.until_media_play().await;
+    let (answer_id, _) = gw.until_any_voice_play().await;
+    gw.confirm_play(&answer_id).await;
+    gw.send(&GatewayFrame::PlayFinished {
+        device: "dot2-d".into(),
+        task_id: answer_id,
+        played_ms: 500,
+        ts: hm_core::id::now_ms(),
+        consumed_ms: None,
+        progress_basis: None,
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        state.music.sessions_json()["dot2-d"]["state"],
+        "playing",
+        "media must be playing before the self-heard hit"
+    );
+
+    // Report degraded echo health over the real gateway frame path and drain
+    // any setup frames before exercising the keyword wire path.
+    send_echo_health(&gw, "dot2-d", "degraded").await;
+    let _ = frames_within(&gw, Duration::from_millis(150)).await;
+
+    // 1) Self-heard wake during media -> vetoed, playback continues.
+    let (_, ignored_before) = reflex_word_hits(&state, "你好小瑞");
+    send_keyword_classed(&gw, 2, "你好小瑞", true, Some("wake")).await;
+    let veto_frames = frames_within(&gw, Duration::from_millis(400)).await;
+    let veto_stops: Vec<&str> = veto_frames
+        .iter()
+        .filter_map(|f| match f {
+            CoreFrame::Stop { task_id, .. } => Some(task_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !veto_stops.contains(&media_id.as_str()),
+        "self-heard wake during media must not stop playback: {veto_stops:?}"
+    );
+
+    let snap_after_veto: Value = reqwest::get(format!("{base}/api/v0/mode"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_after_veto["media"]["dot2-d"]["state"], "playing",
+        "media must remain playing after self-heard veto: {snap_after_veto}"
+    );
+    let (_, ignored_after) = reflex_word_hits(&state, "你好小瑞");
+    assert!(
+        ignored_after > ignored_before,
+        "reflex ignored counter must increment on self-heard veto: before={ignored_before}, after={ignored_after}"
+    );
+    let log = state.voice.recent(200);
+    assert!(
+        log.iter().any(|e| {
+            e["kind"] == "keyword_ignored"
+                && e["reason"] == "self_heard_wake_during_media"
+                && e["echo_health"] == "degraded"
+        }),
+        "refusal must be recorded with self_heard_wake_during_media and echo_health: {log:?}"
+    );
+
+    // 2) Companion control: the SAME hit with self_heard = false DOES pause playback.
+    send_keyword_classed(&gw, 3, "你好小瑞", false, Some("wake")).await;
+    let wake_frames = frames_within(&gw, Duration::from_millis(500)).await;
+    let wake_stops: Vec<&str> = wake_frames
+        .iter()
+        .filter_map(|f| match f {
+            CoreFrame::Stop { task_id, .. } => Some(task_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        wake_stops.contains(&media_id.as_str()),
+        "clean wake (self_heard=false) must stop/pause media playback: {wake_stops:?}"
+    );
+
+    let snap_after_wake: Value = reqwest::get(format!("{base}/api/v0/mode"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_after_wake["media"]["dot2-d"]["state"], "paused",
+        "clean wake must pause media playback: {snap_after_wake}"
+    );
+    let log = state.voice.recent(200);
+    assert!(
+        log.iter()
+            .any(|e| e["kind"] == "media_paused" && e["why"] == "wake_takeover"),
+        "clean wake pause must be recorded: {log:?}"
+    );
+}
+
+/// Contract v0.33: when two speakers compete for a keyword via wake arbitration,
+/// the arbitration loser stays silent (no play/ack, session remains idle) and
+/// receives EXACTLY ONE `assistant_state` frame over the real gateway link.
+#[tokio::test]
+async fn arbitration_loser_gets_exactly_one_assistant_state_answer_and_stays_silent() {
+    use std::io::{BufRead, Read, Write};
+
+    // Local peer stub answering POST /api/v0/fleet/wake with a louder, earlier claim.
+    let peer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer_addr = peer_listener.local_addr().unwrap();
+    let peer_claim = json!({
+        "device": "dot2-e",
+        "heard_ms": hm_core::id::now_ms() as i64,
+        "rms_dbfs": -10.0,
+        "room": "",
+        "word": "你好小瑞",
+    });
+    std::thread::spawn(move || {
+        for conn in peer_listener.incoming() {
+            let Ok(mut stream) = conn else { continue };
+            let mut raw = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if raw.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let want = head
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = vec![0u8; want];
+            if want > 0 {
+                let _ = raw.read_exact(&mut body);
+            }
+            let answer = json!({ "state": "collected", "claim": peer_claim }).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                answer.len(),
+                answer
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let (base, state, gw) = spawn_app_with_gateway(FakeLlm::new(vec![])).await;
+    state
+        .fleet
+        .upsert(
+            "dot2-e",
+            &format!("http://{peer_addr}"),
+            Some("hm1_test_token"),
+            false,
+        )
+        .unwrap();
+    state
+        .voice
+        .set_wake_arbitration("dot2-d", hm_core::voice::WakeArbitration::Enforce, "test")
+        .unwrap();
+
+    // Drain initial connection/setup frames so only frames triggered by this
+    // keyword hit are counted.
+    let _ = frames_within(&gw, Duration::from_millis(250)).await;
+
+    // Quieter hit on dot2-d (-30 dBFS vs peer -10 dBFS) loses arbitration.
+    send_keyword_with_acoustics(
+        &gw,
+        1,
+        "你好小瑞",
+        false,
+        Some("wake"),
+        Some(-30.0),
+        Some(30),
+    )
+    .await;
+
+    let frames = frames_within(&gw, Duration::from_millis(1200)).await;
+    let state_frames: Vec<&str> = frames
+        .iter()
+        .filter_map(|f| match f {
+            CoreFrame::AssistantState { device, state } if device == "dot2-d" => {
+                Some(state.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        state_frames,
+        vec!["idle"],
+        "arbitration loser must receive exactly one unchanged assistant_state answer: {frames:?}"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|f| matches!(f, CoreFrame::Play { .. } | CoreFrame::PlayBegin { .. })),
+        "arbitration loser must stay silent (no play/ack): {frames:?}"
+    );
+
+    let log = state.voice.recent(200);
+    assert!(
+        log.iter().any(|e| e["kind"] == "arbitration_lost"),
+        "loser outcome must be recorded: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|e| e["kind"] == "keyword_wake" || e["kind"] == "keyword_stop"),
+        "loser must not wake or stop: {log:?}"
+    );
+
+    let snap: Value = reqwest::get(format!("{base}/api/v0/mode"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dev = snap["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device"] == "dot2-d")
+        .unwrap();
+    assert_eq!(
+        dev["session"]["state"], "idle",
+        "loser session must remain idle: {dev}"
     );
 }

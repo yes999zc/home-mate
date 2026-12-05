@@ -615,25 +615,36 @@ async fn run_gateway_jobs(
         let expected = block_data.get("expected");
         let current_voice = voice.map(|v| v.settings_snapshot());
         let store_snap = store.clone();
-        let (current_reflex, current_node, current_led_map) = blocking_db(move || {
-            let current_reflex = store_snap
-                .config_get(crate::config::REFLEX_KEY)
-                .ok()
-                .flatten()
-                .and_then(|s| serde_json::from_str::<crate::config::ReflexConfig>(&s).ok());
-            let current_node = store_snap
-                .config_get("node")
-                .ok()
-                .flatten()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-            let current_led_map = store_snap
-                .config_get(crate::config::DEVICE_LED_CONFIGS_KEY)
-                .ok()
-                .flatten()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-            Ok((current_reflex, current_node, current_led_map))
-        })
-        .await?;
+        let (current_reflex, current_node, current_led_map, current_acoustic_map) =
+            blocking_db(move || {
+                let current_reflex = store_snap
+                    .config_get(crate::config::REFLEX_KEY)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<crate::config::ReflexConfig>(&s).ok());
+                let current_node = store_snap
+                    .config_get("node")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                let current_led_map = store_snap
+                    .config_get(crate::config::DEVICE_LED_CONFIGS_KEY)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                let current_acoustic_map = store_snap
+                    .config_get(crate::config::UNIT_ACOUSTIC_PROFILES_KEY)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                Ok((
+                    current_reflex,
+                    current_node,
+                    current_led_map,
+                    current_acoustic_map,
+                ))
+            })
+            .await?;
 
         // Resolve target gateway devices for this config job (`MG-P1-02`):
         // - `unit_acoustic_profiles` and `device_led_configs` target ONLY per-unit
@@ -704,6 +715,10 @@ async fn run_gateway_jobs(
                 .as_ref()
                 .and_then(|v| v.get(target_dev).cloned())
                 .and_then(|v| serde_json::from_value::<crate::config::DeviceLedConfig>(v).ok());
+            let current_acoustic = current_acoustic_map
+                .as_ref()
+                .and_then(|v| v.get(target_dev).cloned())
+                .and_then(|v| serde_json::from_value::<crate::config::UnitAcousticProfile>(v).ok());
             match super::gateway_dispatch::build_gateway_payload(
                 &job.block,
                 target_dev,
@@ -714,6 +729,7 @@ async fn run_gateway_jobs(
                 current_reflex.as_ref(),
                 current_node.as_ref(),
                 current_led.as_ref(),
+                current_acoustic.as_ref(),
             ) {
                 Ok(items) => {
                     let dev_is_online_v2 =
@@ -820,6 +836,7 @@ async fn run_gateway_jobs(
                         current_reflex.as_ref(),
                         current_node.as_ref(),
                         current_led_map.as_ref(),
+                        current_acoustic_map.as_ref(),
                     )
                     .await;
                 }
@@ -900,6 +917,7 @@ async fn run_gateway_jobs(
                     current_reflex.as_ref(),
                     current_node.as_ref(),
                     current_led_map.as_ref(),
+                    current_acoustic_map.as_ref(),
                 )
                 .await;
             }
@@ -916,6 +934,7 @@ async fn run_gateway_jobs(
                     current_reflex.as_ref(),
                     current_node.as_ref(),
                     current_led_map.as_ref(),
+                    current_acoustic_map.as_ref(),
                 )
                 .await;
                 return Err(err);
@@ -938,6 +957,7 @@ async fn rollback_applied_gateway_blocks(
     current_reflex: Option<&crate::config::ReflexConfig>,
     current_node: Option<&Value>,
     current_led_map: Option<&Value>,
+    current_acoustic_map: Option<&Value>,
 ) {
     if applied_blocks.is_empty() {
         return;
@@ -954,6 +974,9 @@ async fn rollback_applied_gateway_blocks(
         let current_led = current_led_map
             .and_then(|v| v.get(target_dev).cloned())
             .and_then(|v| serde_json::from_value::<crate::config::DeviceLedConfig>(v).ok());
+        let current_acoustic = current_acoustic_map
+            .and_then(|v| v.get(target_dev).cloned())
+            .and_then(|v| serde_json::from_value::<crate::config::UnitAcousticProfile>(v).ok());
         let mut rollback_targets = if let Some(exp) = expected {
             super::gateway_dispatch::build_gateway_payload(
                 &job.block,
@@ -965,6 +988,7 @@ async fn rollback_applied_gateway_blocks(
                 current_reflex,
                 current_node,
                 current_led.as_ref(),
+                current_acoustic.as_ref(),
             )
             .unwrap_or_default()
         } else {
@@ -984,6 +1008,35 @@ async fn rollback_applied_gateway_blocks(
                 crate::gateway::ConfigBlock::Duplex,
                 json!({ "duplex_requested": "half" }),
             ));
+        }
+        // P1-1 rollback closure: the slice re-push fires on switch CHANGE, so
+        // the forward OFF->ON apply (duck delivered) rolling back to an
+        // `expected` whose slice was already OFF generates no Acoustics target
+        // — synthesize one from the saved profile so the -12.0 dB default is
+        // removed and the gateway's persisted depth is restored to None.
+        if job.block == "mode"
+            && dev_applied.contains(&crate::gateway::ConfigBlock::Acoustics)
+            && !rollback_targets
+                .iter()
+                .any(|(b, _)| *b == crate::gateway::ConfigBlock::Acoustics)
+        {
+            if let Some(prof) = current_acoustic.as_ref() {
+                if prof.media_duck_db.is_none() {
+                    let exp_slice = expected.is_some_and(|exp| {
+                        super::gateway_dispatch::mode_json_media_wake_slice(Some(exp), target_dev)
+                    });
+                    let onset =
+                        super::gateway_dispatch::resolved_onset_db(prof, current_voice, target_dev);
+                    rollback_targets.push((
+                        crate::gateway::ConfigBlock::Acoustics,
+                        super::gateway_dispatch::acoustics_block_values(
+                            prof,
+                            onset,
+                            exp_slice.then_some(-12.0),
+                        ),
+                    ));
+                }
+            }
         }
         for (rb_block, rb_values) in rollback_targets {
             if dev_applied.contains(&rb_block) {

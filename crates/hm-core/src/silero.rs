@@ -5,7 +5,7 @@
 //! raise it). A speaker 3 m away, or a soft voice, therefore sits under the
 //! ceiling and never opens a segment — measured 2026-11-13 on device
 //! recordings: speech at −35/−40 dBFS p95 over a −64 dBFS room was detected by
-//! Silero and missed by the energy VAD (see docs/d/m1b-m5-20261113.md).
+//! Silero and missed by the energy VAD (M1b measurement record).
 //!
 //! The model is Silero VAD v4's 16 kHz export (MIT). The 643,854 B artifact is
 //! **bit-identical in output** to the 1,806,511 B `silero_vad.onnx` found on the
@@ -30,7 +30,7 @@ use tract_onnx::prelude::*;
 /// Silero v4 consumes exactly 512 samples (32 ms) at 16 kHz.
 pub const WINDOW: usize = 512;
 
-/// RUI's production parameters (documented in docs/d/next-session-s2-20261113.md):
+/// RUI's production parameters (measured S2 tuning record):
 /// threshold 0.5, fixed gain x3, min_speech 200 ms, end_silence 600 ms,
 /// preroll 350 ms. The first two live here; the last three are the block
 /// counts in `VadConfig` (3 blocks = 240 ms onset, 8 blocks = 640 ms hangover).

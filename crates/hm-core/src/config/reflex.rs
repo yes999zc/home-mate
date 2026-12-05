@@ -86,7 +86,7 @@ impl Default for ReflexConfig {
 /// 0.07/4.0 (320 ms, tb 0/1); 继续 `j ì x ù` hits (440 ms); the neutral or
 /// mixed spellings do NOT. 暂停/拜拜 still do not fire. The default table is
 /// unchanged in this round (research only); see
-/// docs/d/kws-model-research-20261113.md §1.1.
+/// the KWS model research record, §1.1.
 pub fn default_reflex_words() -> Vec<ReflexWord> {
     vec![
         ReflexWord {
@@ -195,16 +195,29 @@ pub fn reflex_label_matches(configured: &str, spotted: &str) -> bool {
     false
 }
 
-pub fn reflex_intent_map(cfg: &ReflexConfig) -> (Vec<String>, String) {
-    let enabled: Vec<&ReflexWord> = cfg.words.iter().filter(|w| w.enabled).collect();
-    let mut lines = String::new();
-    for w in &enabled {
-        lines.push_str(&format!("{}\t{}\n", w.text.trim(), w.intent.word()));
-    }
-    let retreat = enabled
+/// Contract v0.33: the deployed word→intent map itself — `(word, intent)`
+/// for every ENABLED word, in table order. Concatenated as `word\tintent\n`
+/// these ARE the bytes [`reflex_intent_map`]'s hash covers, so a gateway can
+/// both classify a hit and prove which meaning it stored from this one value.
+/// (A disabled word is not in the compiled file, so it is not here either.)
+pub fn reflex_intent_pairs(cfg: &ReflexConfig) -> Vec<(String, String)> {
+    cfg.words
         .iter()
-        .filter(|w| w.intent == ReflexIntent::Retreat)
-        .map(|w| reflex_wire_label(&w.text))
+        .filter(|w| w.enabled)
+        .map(|w| (w.text.trim().to_string(), w.intent.word().to_string()))
+        .collect()
+}
+
+pub fn reflex_intent_map(cfg: &ReflexConfig) -> (Vec<String>, String) {
+    let intents = reflex_intent_pairs(cfg);
+    let lines: String = intents
+        .iter()
+        .map(|(text, intent)| format!("{text}\t{intent}\n"))
+        .collect();
+    let retreat = intents
+        .iter()
+        .filter(|(_, intent)| intent == ReflexIntent::Retreat.word())
+        .map(|(text, _)| reflex_wire_label(text))
         .collect();
     (retreat, fnv1a_hex(lines.as_bytes()))
 }

@@ -3,8 +3,8 @@
 
 use super::{digest, DeliveryError, Result};
 use crate::config::{
-    compile_keywords, reflex_intent_map, reflex_tokens, AudioEqConfig, DeviceLedConfig,
-    ReflexConfig, ReflexIntent, ReflexWord, UnitAcousticProfile,
+    compile_keywords, reflex_intent_map, reflex_intent_pairs, reflex_tokens, AudioEqConfig,
+    DeviceLedConfig, ReflexConfig, ReflexIntent, ReflexWord, UnitAcousticProfile,
 };
 use crate::gateway::{
     ConfigApplyRequest, ConfigBlock, ConfigReceiptStatus, ConfigValidateRequest, DeviceHub,
@@ -144,10 +144,13 @@ fn compile_kws_block(
     let keywords =
         compile_keywords(rfx).map_err(|e| DeliveryError::new("INVALID_REFLEX", e).at(err_path))?;
     let (retreat_words, intents_hash) = reflex_intent_map(rfx);
+    // Contract v0.33: the map rides the block, but only as far as a gateway
+    // that declared `kws_intents` — `kws_values_for` strips it for the rest.
     let mut kws = json!({
         "keywords": keywords,
         "retreat_words": retreat_words,
         "intents_hash": intents_hash,
+        "intents": reflex_intent_pairs(rfx),
     });
     if let Some(t) = threshold {
         kws["threshold"] = json!(t);
@@ -156,6 +159,20 @@ fn compile_kws_block(
         kws["score"] = json!(s);
     }
     Ok(kws)
+}
+
+/// The KWS block values a given device may receive. The Linux gateway
+/// validates this block with `deny_unknown_fields`, so a gateway that did not
+/// declare `KWS_INTENTS_CAPABILITY` must get the values it has always had —
+/// byte for byte, which also keeps its block hash (and therefore its loaded
+/// vocabulary) unmoved when this core is upgraded.
+pub(crate) fn kws_values_for(hub: &DeviceHub, device: &str, mut values: Value) -> Value {
+    if !hub.device_supports(device, crate::gateway::KWS_INTENTS_CAPABILITY) {
+        if let Some(obj) = values.as_object_mut() {
+            obj.remove("intents");
+        }
+    }
+    values
 }
 
 fn build_led_payload(led: &DeviceLedConfig, timezone: &str) -> Value {
@@ -175,6 +192,77 @@ fn build_led_payload(led: &DeviceLedConfig, timezone: &str) -> Value {
     })
 }
 
+/// Resolve the effective `onset_threshold_dbfs` for `device`: the profile's
+/// calibrated value, else the node's effective `vad.start_db`, else -40.0.
+pub(super) fn resolved_onset_db(
+    prof: &UnitAcousticProfile,
+    current_voice: Option<&crate::voice::VoiceSettings>,
+    device: &str,
+) -> f32 {
+    prof.onset_threshold_dbfs
+        .unwrap_or_else(|| {
+            current_voice
+                .and_then(|v| {
+                    v.vad_by_device
+                        .get(device)
+                        .or(v.vad.as_ref())
+                        .map(|vad| vad.start_db)
+                })
+                .unwrap_or(-40.0)
+        })
+        .clamp(-120.0, 0.0)
+}
+
+/// Resolve the delivered `media_duck_db` (`P1-1`): an explicit profile value
+/// wins; otherwise a device whose effective `media_wake_slice` switch is ON
+/// gets the -12.0 dB slice default; `None` omits the key entirely so the
+/// gateway keeps its persisted depth instead of overwriting it with null.
+pub(super) fn resolved_media_duck_db(
+    prof: &UnitAcousticProfile,
+    current_voice: Option<&crate::voice::VoiceSettings>,
+    device: &str,
+) -> Option<f32> {
+    prof.media_duck_db.or_else(|| {
+        current_voice
+            .is_some_and(|v| v.effective_for(device).media_wake_slice)
+            .then_some(-12.0)
+    })
+}
+
+/// Assemble the contract-exact `ConfigBlock::Acoustics` values. `media_duck_db`
+/// is included ONLY when resolved, matching `SavedAcoustics` serialization.
+pub(super) fn acoustics_block_values(
+    prof: &UnitAcousticProfile,
+    onset_threshold_dbfs: f32,
+    media_duck_db: Option<f32>,
+) -> Value {
+    let mut values = json!({
+        "volume_cap": prof.volume_cap,
+        "mix_gain": prof.mix_gain,
+        "onset_threshold_dbfs": onset_threshold_dbfs,
+        "mic_gain_offset_db": prof.mic_gain_offset_db,
+    });
+    if let Some(db) = media_duck_db {
+        values["media_duck_db"] = json!(db);
+    }
+    values
+}
+
+/// Effective per-device `media_wake_slice` switch read straight from the
+/// serialized `mode` delivery JSON (`device_overrides[device]` wins over the
+/// node-level default; absent means OFF).
+pub(super) fn mode_json_media_wake_slice(mode: Option<&Value>, device: &str) -> bool {
+    mode.and_then(|m| m.get("device_overrides"))
+        .and_then(|o| o.get(device))
+        .and_then(|o| o.get("media_wake_slice"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            mode.and_then(|m| m.get("media_wake_slice"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false)
+}
+
 /// Build the Gateway `ConfigBlock` and its contract-exact `values` JSON for
 /// a given `ConfigDelivery` block.
 #[allow(clippy::too_many_arguments)]
@@ -188,6 +276,7 @@ pub(super) fn build_gateway_payload(
     current_reflex: Option<&ReflexConfig>,
     current_node: Option<&Value>,
     current_led: Option<&DeviceLedConfig>,
+    current_acoustic: Option<&UnitAcousticProfile>,
 ) -> Result<Vec<(ConfigBlock, Value)>> {
     let mut out = Vec::new();
     match block_name {
@@ -231,27 +320,11 @@ pub(super) fn build_gateway_payload(
                     format!("mix_gain {} exceeds Gateway max 2.0", prof.mix_gain),
                 ));
             }
-            let onset_threshold_dbfs = prof
-                .onset_threshold_dbfs
-                .unwrap_or_else(|| {
-                    current_voice
-                        .and_then(|v| {
-                            v.vad_by_device
-                                .get(device)
-                                .or(v.vad.as_ref())
-                                .map(|vad| vad.start_db)
-                        })
-                        .unwrap_or(-40.0)
-                })
-                .clamp(-120.0, 0.0);
+            let onset_threshold_dbfs = resolved_onset_db(&prof, current_voice, device);
+            let media_duck_db = resolved_media_duck_db(&prof, current_voice, device);
             out.push((
                 ConfigBlock::Acoustics,
-                json!({
-                    "volume_cap": prof.volume_cap,
-                    "mix_gain": prof.mix_gain,
-                    "onset_threshold_dbfs": onset_threshold_dbfs,
-                    "mic_gain_offset_db": prof.mic_gain_offset_db,
-                }),
+                acoustics_block_values(&prof, onset_threshold_dbfs, media_duck_db),
             ));
         }
         "reflex" => {
@@ -463,6 +536,29 @@ pub(super) fn build_gateway_payload(
                 let kws = compile_kws_block(&rfx, threshold, score, "mode")?;
                 out.push((ConfigBlock::Kws, kws));
             }
+            // P1-1: when a device's effective `media_wake_slice` switch
+            // changes, the slice-default duck depth (-12.0 dB) moves in or
+            // out of the Acoustics payload. Schedule ONE `ConfigBlock::Acoustics`
+            // re-push from the SAVED per-unit profile so the default takes
+            // effect immediately instead of waiting for the next acoustic
+            // write. Requires an explicitly saved profile (measured per unit
+            // and never invented) and no explicit `media_duck_db` (an explicit
+            // depth never changes with the switch). Device capability is
+            // checked per block by the dispatch loop.
+            let prev_slice = mode_json_media_wake_slice(expected, device);
+            let next_slice = mode_json_media_wake_slice(Some(desired), device);
+            if expected.is_some() && prev_slice != next_slice {
+                if let Some(prof) = current_acoustic {
+                    if prof.media_duck_db.is_none() {
+                        let onset = resolved_onset_db(prof, current_voice, device);
+                        let duck = next_slice.then_some(-12.0);
+                        out.push((
+                            ConfigBlock::Acoustics,
+                            acoustics_block_values(prof, onset, duck),
+                        ));
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -570,6 +666,14 @@ async fn dispatch_block_v2_inner(
     clamp_generation: bool,
     skip_if_active_hash_matches: bool,
 ) -> GatewayDispatchOutcome {
+    // The one place every v2 path hands a block to a gateway: shape the
+    // values for THIS gateway before the hash is taken, so what is hashed is
+    // exactly what the gateway will validate.
+    let values = if block == ConfigBlock::Kws {
+        kws_values_for(hub, device, values)
+    } else {
+        values
+    };
     let block_hash = match digest(&values) {
         Ok(h) => h,
         Err(e) => {
@@ -940,6 +1044,7 @@ pub(crate) async fn dispatch_unit_acoustics_parts(
         None,
         None,
         None,
+        Some(profile),
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -1159,6 +1264,11 @@ async fn dispatch_reflex_v2_inner(
             .unwrap_or_else(|| format!("config_apply_v2 kws {}", outcome.state)));
     }
     let acked_ms = id::now_ms();
+    // Contract v0.33: `compile_kws_block` put the `intents` map in the values;
+    // `dispatch_block_v2_inner` keeps it only for a gateway that declared
+    // `kws_intents`. Say which one this was.
+    let intents_carried = hub.device_supports(device, crate::gateway::KWS_INTENTS_CAPABILITY);
+    let intents = reflex_intent_pairs(&cfg);
     let rec = crate::voice::ReflexDeploy {
         state: "applied".into(),
         hash: hash.clone(),
@@ -1179,6 +1289,7 @@ async fn dispatch_reflex_v2_inner(
         kws_score,
         applied_threshold: kws_threshold as f32,
         applied_score: kws_score as f32,
+        intents_carried,
     };
     let note = json!({
         "device": device,
@@ -1187,6 +1298,8 @@ async fn dispatch_reflex_v2_inner(
         "bytes": compiled.len(),
         "retreat_words": retreat_words,
         "intents_hash": intents_hash,
+        "intents": intents,
+        "intents_carried": intents_carried,
         "kws_threshold": kws_threshold,
         "kws_score": kws_score,
         "via": "config_apply_v2",
@@ -1199,6 +1312,8 @@ async fn dispatch_reflex_v2_inner(
         "keywords_file": compiled,
         "retreat_words": retreat_words,
         "intents_hash": intents_hash,
+        "intents": intents,
+        "intents_carried": intents_carried,
         "kws_threshold": kws_threshold,
         "kws_score": kws_score,
         "via": "config_apply_v2",
@@ -1238,15 +1353,26 @@ pub(crate) async fn dispatch_audio_eq_v2(
     hub: &crate::gateway::DeviceHub,
     device: &str,
 ) -> GatewayDispatchOutcome {
-    let cfg = crate::config::ConfigService::new(store.clone())
-        .audio_eq()
-        .unwrap_or_default();
+    // C2 slice 2: resolve the tone for THIS device (override, else household
+    // row, else class/profile default). The old `unwrap_or_default()` here
+    // also bypassed the `phicomm-r1` profile default on a read error — the
+    // shared resolver keeps every fallback honest.
+    let config = crate::config::ConfigService::new(store.clone());
+    let class = hub.kws_device_class(device);
+    let profile_default = store.runtime_profile().default_audio_eq();
+    let (cfg, _source) = crate::config::resolve_device_audio_eq(
+        config.device_audio_eq(device).unwrap_or(None),
+        config.stored_audio_eq().unwrap_or(None),
+        class,
+        &profile_default,
+    );
     let desired = serde_json::to_value(&cfg).unwrap_or_else(|_| json!({}));
     let targets = match build_gateway_payload(
         "audio_eq",
         device,
         hub.kws_device_class(device),
         &desired,
+        None,
         None,
         None,
         None,
@@ -1378,6 +1504,7 @@ mod kws_device_family_tests {
             Some(&reflex),
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(android_reflex[0].0, ConfigBlock::Kws);
@@ -1392,6 +1519,7 @@ mod kws_device_family_tests {
             Some(&mode_expected),
             Some(&voice),
             Some(&reflex),
+            None,
             None,
             None,
         )
@@ -1411,6 +1539,7 @@ mod kws_device_family_tests {
             Some(&reflex),
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(android_ov[0].0, ConfigBlock::Kws);
@@ -1428,6 +1557,7 @@ mod kws_device_family_tests {
             Some(&reflex),
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(lx06_reflex[0].0, ConfigBlock::Kws);
@@ -1442,6 +1572,7 @@ mod kws_device_family_tests {
             Some(&mode_expected),
             Some(&voice),
             Some(&reflex),
+            None,
             None,
             None,
         )
@@ -1461,6 +1592,7 @@ mod kws_device_family_tests {
             Some(&reflex),
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(lx06_ov[0].0, ConfigBlock::Kws);
@@ -1476,6 +1608,7 @@ mod kws_device_family_tests {
             None,
             Some(&voice),
             Some(&reflex),
+            None,
             None,
             None,
         )
@@ -1494,10 +1627,330 @@ mod kws_device_family_tests {
             Some(&reflex),
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(dot2_mode[0].0, ConfigBlock::Kws);
         assert_eq!(dot2_mode[0].1["threshold"], json!(0.32));
         assert_eq!(dot2_mode[0].1["score"], json!(2.5));
+    }
+}
+
+#[cfg(test)]
+mod media_duck_delivery_tests {
+    use super::*;
+    use crate::voice::{DeviceVoiceOverrides, VoiceSettings};
+
+    fn voice_with_slice(slice_on: bool) -> VoiceSettings {
+        VoiceSettings {
+            media_wake_slice: slice_on,
+            ..Default::default()
+        }
+    }
+
+    fn mode_json(slice: bool) -> Value {
+        json!({ "media_wake_slice": slice })
+    }
+
+    fn acoustics_of(targets: &[(ConfigBlock, Value)]) -> Option<&Value> {
+        targets
+            .iter()
+            .find(|(b, _)| *b == ConfigBlock::Acoustics)
+            .map(|(_, v)| v)
+    }
+
+    #[test]
+    fn explicit_media_duck_db_is_delivered_even_when_the_slice_is_off() {
+        let prof = UnitAcousticProfile {
+            media_duck_db: Some(-18.0),
+            ..Default::default()
+        };
+        let desired = json!({ "dot2-d": prof });
+        let targets = build_gateway_payload(
+            "unit_acoustic_profiles",
+            "dot2-d",
+            crate::voice::DeviceKwsClass::Standard,
+            &desired,
+            None,
+            Some(&voice_with_slice(false)),
+            None,
+            None,
+            None,
+            Some(&prof),
+        )
+        .unwrap();
+        let values = acoustics_of(&targets).expect("acoustics block must be built");
+        assert_eq!(values["media_duck_db"], json!(-18.0));
+    }
+
+    #[test]
+    fn slice_on_with_no_explicit_depth_delivers_the_minus_twelve_default() {
+        let prof = UnitAcousticProfile::default();
+        let desired = json!({ "dot2-d": prof });
+        let targets = build_gateway_payload(
+            "unit_acoustic_profiles",
+            "dot2-d",
+            crate::voice::DeviceKwsClass::Standard,
+            &desired,
+            None,
+            Some(&voice_with_slice(true)),
+            None,
+            None,
+            None,
+            Some(&prof),
+        )
+        .unwrap();
+        let values = acoustics_of(&targets).expect("acoustics block must be built");
+        assert_eq!(values["media_duck_db"], json!(-12.0));
+    }
+
+    #[test]
+    fn slice_off_with_no_explicit_depth_omits_the_key_and_keeps_legacy_hash_shape() {
+        let prof = UnitAcousticProfile::default();
+        let desired = json!({ "dot2-d": prof });
+        let targets = build_gateway_payload(
+            "unit_acoustic_profiles",
+            "dot2-d",
+            crate::voice::DeviceKwsClass::Standard,
+            &desired,
+            None,
+            Some(&voice_with_slice(false)),
+            None,
+            None,
+            None,
+            Some(&prof),
+        )
+        .unwrap();
+        let values = acoustics_of(&targets).expect("acoustics block must be built");
+        assert!(
+            values.get("media_duck_db").is_none(),
+            "omitted key keeps the gateway's persisted depth and the legacy payload hash: {values}"
+        );
+        // Byte-exact legacy shape (pre-P1-1 payloads are unchanged).
+        let expected = json!({
+            "volume_cap": 1.0,
+            "mix_gain": 1.0,
+            "onset_threshold_dbfs": -40.0,
+            "mic_gain_offset_db": 0.0,
+        });
+        assert_eq!(*values, expected);
+    }
+
+    #[test]
+    fn explicit_depth_survives_a_slice_on_device() {
+        let prof = UnitAcousticProfile {
+            media_duck_db: Some(-30.0),
+            ..Default::default()
+        };
+        let desired = json!({ "dot2-d": prof });
+        let targets = build_gateway_payload(
+            "unit_acoustic_profiles",
+            "dot2-d",
+            crate::voice::DeviceKwsClass::Standard,
+            &desired,
+            None,
+            Some(&voice_with_slice(true)),
+            None,
+            None,
+            None,
+            Some(&prof),
+        )
+        .unwrap();
+        let values = acoustics_of(&targets).expect("acoustics block must be built");
+        assert_eq!(values["media_duck_db"], json!(-30.0));
+    }
+
+    #[test]
+    fn mode_slice_switch_on_schedules_one_acoustics_repush_with_the_default() {
+        let prof = UnitAcousticProfile::default();
+        let desired = mode_json(true);
+        let expected = mode_json(false);
+        let targets = build_gateway_payload(
+            "mode",
+            "dot2-d",
+            crate::voice::DeviceKwsClass::Standard,
+            &desired,
+            Some(&expected),
+            Some(&voice_with_slice(true)),
+            None,
+            None,
+            None,
+            Some(&prof),
+        )
+        .unwrap();
+        let values = acoustics_of(&targets).expect("switch change must schedule the re-push");
+        assert_eq!(values["media_duck_db"], json!(-12.0));
+        assert_eq!(values["volume_cap"], json!(1.0));
+    }
+
+    #[test]
+    fn mode_slice_switch_off_schedules_repush_without_the_key() {
+        let prof = UnitAcousticProfile::default();
+        let desired = mode_json(false);
+        let expected = mode_json(true);
+        let targets = build_gateway_payload(
+            "mode",
+            "dot2-d",
+            crate::voice::DeviceKwsClass::Standard,
+            &desired,
+            Some(&expected),
+            Some(&voice_with_slice(false)),
+            None,
+            None,
+            None,
+            Some(&prof),
+        )
+        .unwrap();
+        let values = acoustics_of(&targets).expect("switch change must schedule the re-push");
+        assert!(
+            values.get("media_duck_db").is_none(),
+            "OFF restores the gateway's persisted (None) depth: {values}"
+        );
+    }
+
+    #[test]
+    fn mode_slice_unchanged_never_schedules_an_acoustics_repush() {
+        let prof = UnitAcousticProfile::default();
+        let targets = build_gateway_payload(
+            "mode",
+            "dot2-d",
+            crate::voice::DeviceKwsClass::Standard,
+            &mode_json(true),
+            Some(&mode_json(true)),
+            Some(&voice_with_slice(true)),
+            None,
+            None,
+            None,
+            Some(&prof),
+        )
+        .unwrap();
+        assert!(
+            acoustics_of(&targets).is_none(),
+            "no switch change, no acoustics push: {targets:?}"
+        );
+    }
+
+    #[test]
+    fn mode_slice_repush_requires_a_saved_profile_and_no_explicit_depth() {
+        // No saved profile entry: never invent defaults for measured units.
+        let targets = build_gateway_payload(
+            "mode",
+            "dot2-d",
+            crate::voice::DeviceKwsClass::Standard,
+            &mode_json(true),
+            Some(&mode_json(false)),
+            Some(&voice_with_slice(true)),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            acoustics_of(&targets).is_none(),
+            "no saved profile, no acoustics push: {targets:?}"
+        );
+
+        // Explicit depth: the switch never changes what is delivered.
+        let prof = UnitAcousticProfile {
+            media_duck_db: Some(-18.0),
+            ..Default::default()
+        };
+        let targets = build_gateway_payload(
+            "mode",
+            "dot2-d",
+            crate::voice::DeviceKwsClass::Standard,
+            &mode_json(true),
+            Some(&mode_json(false)),
+            Some(&voice_with_slice(true)),
+            None,
+            None,
+            None,
+            Some(&prof),
+        )
+        .unwrap();
+        assert!(
+            acoustics_of(&targets).is_none(),
+            "explicit depth is switch-independent, no re-push: {targets:?}"
+        );
+    }
+
+    #[test]
+    fn mode_first_job_without_expected_snapshot_does_not_repush() {
+        let prof = UnitAcousticProfile::default();
+        let targets = build_gateway_payload(
+            "mode",
+            "dot2-d",
+            crate::voice::DeviceKwsClass::Standard,
+            &mode_json(true),
+            None,
+            Some(&voice_with_slice(true)),
+            None,
+            None,
+            None,
+            Some(&prof),
+        )
+        .unwrap();
+        assert!(
+            acoustics_of(&targets).is_none(),
+            "baseline unknown (expected=None), no change-detectable re-push: {targets:?}"
+        );
+    }
+
+    #[test]
+    fn per_device_override_wins_over_the_node_level_slice() {
+        let prof = UnitAcousticProfile::default();
+        let mut voice = VoiceSettings {
+            media_wake_slice: false,
+            ..Default::default()
+        };
+        voice.device_overrides.insert(
+            "dot2-d".into(),
+            DeviceVoiceOverrides {
+                media_wake_slice: Some(true),
+                ..Default::default()
+            },
+        );
+        let desired = json!({
+            "media_wake_slice": false,
+            "device_overrides": { "dot2-d": { "media_wake_slice": true } }
+        });
+        let expected = json!({
+            "media_wake_slice": false,
+            "device_overrides": { "dot2-d": { "media_wake_slice": false } }
+        });
+        let targets = build_gateway_payload(
+            "mode",
+            "dot2-d",
+            crate::voice::DeviceKwsClass::Standard,
+            &desired,
+            Some(&expected),
+            Some(&voice),
+            None,
+            None,
+            None,
+            Some(&prof),
+        )
+        .unwrap();
+        let values = acoustics_of(&targets).expect("override flip must schedule the re-push");
+        assert_eq!(values["media_duck_db"], json!(-12.0));
+
+        // And the unit_acoustic_profiles branch uses the same effective view.
+        let desired = json!({ "dot2-d": UnitAcousticProfile::default() });
+        let targets = build_gateway_payload(
+            "unit_acoustic_profiles",
+            "dot2-d",
+            crate::voice::DeviceKwsClass::Standard,
+            &desired,
+            None,
+            Some(&voice),
+            None,
+            None,
+            None,
+            Some(&UnitAcousticProfile::default()),
+        )
+        .unwrap();
+        let values = acoustics_of(&targets).expect("acoustics block must be built");
+        assert_eq!(values["media_duck_db"], json!(-12.0));
     }
 }

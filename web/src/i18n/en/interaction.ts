@@ -56,8 +56,6 @@ export default {
   panelStyleSave: 'Save reply style & cues',
   sectionAdvancedTitle: 'Advanced & Diagnostics',
   wakeTitle: 'Wake words',
-  scopeSharedTitle: 'Policy shared by this core',
-  scopeSharedSub: 'These settings affect every device on this core. Other cores need an explicit push. History records the source; wake words stay local to each node.',
   scopeGlobalHint: 'Node-wide setting: applies to all devices on this core.',
   scopeDeviceHint: 'Per-device override: applies only to {device} without altering global defaults or sibling devices.',
   followGlobalAcksTitle: 'Node-wide goodbye & ack phrases',
@@ -203,8 +201,16 @@ export default {
     'On (default): idle room speech is transcribed to match wake words, so a missed wake word can still wake the speaker. Room speech is sent to the speech recognition service.',
   asrFallbackOffNote:
     'Off: speech is transcribed only while a conversation is active (after waking or inside the {seconds} s continuous window). Idle speech is never transcribed or uploaded. Use mute to stop capture completely.',
+  mediaWakeSliceEnabled: 'Wake during media: duck & slice',
+  mediaWakeSliceHint:
+    'On: a wake word while music or a story plays keeps it playing (the speaker lowers its volume for the exchange) and confirms the wake with the light instead of a spoken reply. Off (default everywhere): the playback pauses and the speaker answers out loud.',
+  mediaWakeSliceWarn:
+    'Experimental: the ducking gain is tuned per unit and rolled out by the owner. Keep it off until your speaker has been enabled for it.',
+  wakeUnheardCueEnabled: 'Cue when a wake hears nothing',
+  wakeUnheardCueHint:
+    'When a wake word opens a listening window and no speech is recognised before it closes, the speaker plays one short "没听清" cue instead of staying silent. The event is always recorded.',
   toneTitle: 'Sound style',
-  toneHint: 'Global setting: one tone for every speaker. The small driver\'s voicing is fixed — the correction EchoMuse measured on this unit, its bass protection and three compressors — with a ten-band graphic EQ (31.5 Hz–16 kHz) on top. Saving applies immediately, no restart.',
+  toneHint: 'Tune this speaker\'s tone: driver correction, bass protection and compression are fixed, with a ten-band graphic EQ (31.5 Hz–16 kHz) on top. Saving applies immediately, no restart; speakers without their own setting follow this Core\'s default tone.',
   tonePresetBalanced: 'Balanced',
   tonePresetTreble: 'Treble',
   tonePresetBass: 'Bass',
@@ -219,7 +225,13 @@ export default {
   toneBypassNote:
     'Audio processing is off (original-sound passthrough). Faders are locked with your bands preserved — click “Save and listen” to apply immediately.',
   toneSavedNotApplied: 'Saved, but the device did not confirm it',
-  toneGlobal: 'all speakers',
+  toneSavedNoEqDevice: 'Saved, but no connected device accepts Core audio processing, so the speaker sound did not change.',
+  toneUnsupported: 'This device manages its own sound; Core does not send audio processing to it.',
+  toneScopeDevice: 'This device only',
+  toneScopeInherited: 'Default: follows this core',
+  toneResetToDefault: 'Reset to default',
+  toneInheritedNote: 'This speaker has no tone of its own and follows this Core\'s default sound; saving here applies to it only.',
+  toneSavedDeviceUnsupported: 'Saved, but this device does not accept Core audio processing, so the sound did not change.',
   wakeLogTitle: 'Wake log',
   wakeLogHint: 'For the last 24 h: which path and which word opened each conversation. When a false wake happens, remove that word or change its spelling here; the “transcribed, not woken” list is the near misses that show a word is too easy to hit.',
   wakeLogWindow: 'last 24 h',

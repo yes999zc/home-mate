@@ -81,6 +81,13 @@
 // 文本输入有自己的不可变 ID，没有音频区间；不能用文本/到达时间猜音频归属。
 {"type":"utterance","device":"dot2-d","ts":123,"seq":41,"source":"text","text":"你好",
  "origin":{"kind":"text","input_id":"console-input-93"}}
+//
+// vad_speech 语义（2026-12-05 起，网关 G2 #98 后为确定性契约）：`audio_chunk` 可携带可选
+// `vad_speech: bool`（该块是否处于语音段；`None`＝侧车不可用）。网关侧保证：块 N 帧上的判定是
+// 已喂入块序列的确定性因果函数（N 帧附带的判定只覆盖 ≤ N−1 的块；同块判定物理不可达——立即
+// 发送设计）；侧车 spawn/exit/error/restart 的每个不连续点恰好一个 `None` 边界块（代际台账防旧
+// 状态跨重启拼接）。Core 侧消费：`None` 退回能量 VAD；段关闭需连续 `end_blocks=8` 个静音判定，
+// 单个 `None` 永不关闭段（mic.rs 前向 provenance 消费）。
 ```
 
 **签发与切换边界**：采集源拥有 `capture_epoch`，在源重启、采样坐标重置、格式/采样率变化或
@@ -358,7 +365,7 @@ The same Core gateway management snapshot exposes counts from its existing colle
 > **状态警告**：本补篇的帧与字段已在两仓实现、单测全绿并随 fw 0.0.17 / core_b 上机，
 > 但 **T5 真机验收失败**（自激循环，用户真人「一直卡」）。用户 2026-11-09 夜指示
 > 「本回合不处理」。**不得把本补篇当作功能验收记录**；失败详录＝网关仓
-> `docs/d/t5-semantic-bargein-20261109.md`。`hello.protocol` 仍为 0（加帧不加版，
+> `internal note t5-semantic-bargein-20261109.md`。`hello.protocol` 仍为 0（加帧不加版，
 > 新帧只在 gateway→core 方向，部署顺序＝固件先；两仓镜像枚举，无共享代码）。
 
 新增 gateway→core 帧（设备只报**事实**，停不停由核心规则决定）：
@@ -379,6 +386,10 @@ The same Core gateway management snapshot exposes counts from its existing colle
 - 每个播放 episode 最多一帧（设备侧锁存，voice 通道转静后复位）。
 - `kws_report` 增加 `guarded`（默认 0）：设备回声守卫抑制掉的自听命中数，
   供控制台显示「自听拦截」。旧核心忽略未知字段。
+- 实际生效的 KWS 输入增益是**设备事实**：网关 `hm-kws` 驱动在其 `ready` 行自报
+  `kws_gain=<x>`，网关把该行原文转发在 `kws_report.detail` 中，核心解析为 `/mode` 的
+  `devices[].kws.kws_gain`（未上报为 `null`）。它是只读的设备事实：不进入任何配置
+  导出，也不参与 `config_apply_v2` 回写；按设备测量的声学参数不跨机复制。
 
 管理 API：`GET /api/v0/mode` 顶层 `barge_in`（全局开关）；每台设备
 `barge{stops,ignored,last_barge_in_ms,preroll_held,window_open}`；
@@ -1159,8 +1170,22 @@ PUT  /api/v0/mode/{device}  { "asr_wake_fallback": false }
 GET  /api/v0/config/audio
 // { curve, bands, curves:["echomuse","official","rui","custom"], default, devices }
 PUT  /api/v0/config/audio  { "curve":"echomuse", "bands":[{"freq":175,"gain_db":-6,"q":0.6}, …] }
-// 200 { state:"applied"|"saved_not_applied", curve, bands, sent:[…], errors:[…] }
+// 200 { state:"applied"|"saved_not_applied", reason: "no_eq_capable_device"|null, curve, bands, sent:[…], errors:[…] }
+// v0.34（2026-12-05，C2 PR1 #340）：音频 EQ 只投递给通告了 `audio_eq` 或 `config_block_audio_eq` 的设备
+//（v2 与否一律按 caps，无 v0 兼容例外；owner 裁定）。三个发送点一致强制：`PUT /config/audio` 保存下发、
+// 设备上线的 legacy push、配置导入/下发。无一可收时 `state=saved_not_applied`、`reason=no_eq_capable_device`；
+// 单台投递失败经 `errors[]` 呈现（控制台对 `no_audio_out_device` 防御性兼容）。旧控制台只读 `state`，加法兼容。
 // 设备协议（核心→网关）：{ "type":"audio_eq", "device":"dot2-d", "curve":"echomuse", "bands":[…] }
+//
+// v0.35（2026-12-05，C2 slice 2 #344）：按设备音频 EQ——存储 `device_audio_eqs`（复用 device_led_configs 模式），
+// 管理 API `GET/PUT /api/v0/devices/{id}/audio`（`{curve?,bands?,inherit?}`；`inherit` 清除覆盖恢复继承；
+// `reason` 恒在、不适用为 null）。解析优先级：设备覆盖 → 类默认（LX06/Android＝off passthrough，Dot2 类＝
+// profile 默认 echomuse）→ 家庭行 → profile 默认。交付仍遵守 v0.34 的严格 caps 规则（四站点一致）；
+// 家庭保存跳过被覆盖设备并如实报 `all_eq_devices_overridden`（附加 `skipped_overrides`）；不可 EQ 设备报
+// `device_not_eq_capable`。开机协调 `audio_eq_reconciled` 每启动一次（join/offline/apply 失败复位并在线重试）；
+// 恢复出厂重推在线 EQ 设备默认。导出携带 `device_audio_eqs`，导入拒绝未知设备。历史：`device_audio` 行
+// （保存/清除）与 `fleet` 行（commit_fleet/commit_at）均带快照。OpenAPI 保存改为 validate-before-fetch
+// （`normalized()` 前置于文档抓取；SSRF 规则不放宽）。
 ```
 
 - **curve**：`echomuse`（EchoMuse 的 biscuit voicing：80 Hz LR4＋65 Hz 陷波＋喇叭校正＋

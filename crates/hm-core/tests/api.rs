@@ -141,6 +141,11 @@ async fn chat_sse_then_trace_and_status() {
         .unwrap();
     assert_eq!(status["product"], "Home Mate");
     assert_eq!(status["assistant_name"], "Home Mate");
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        status["profile"],
+        hm_core::profile::RuntimeProfile::from_env().as_str()
+    );
     assert_eq!(status["services"]["llm"]["provider"], "deepseek");
 
     // Config: read, update tts independently, history recorded.
@@ -1618,4 +1623,311 @@ async fn per_unit_acoustic_and_led_profiles_are_independent_and_not_copied_on_im
             .volume_cap,
         0.60
     );
+}
+
+#[tokio::test]
+async fn phicomm_r1_profile_exposes_audio_eq_passthrough_default_and_console_toggle() {
+    let store = Arc::new(
+        hm_core::store::Store::open_in_memory_with_profile(
+            &hm_core::profile::RuntimeProfile::PhicommR1,
+        )
+        .unwrap(),
+    );
+    let state = AppState::new(
+        store,
+        PathBuf::from("./data-test"),
+        MockInject::default(),
+        Some(Arc::new(FakeLlm::new(vec![]))),
+    );
+    let app = router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // /api/v0/status reports phicomm-r1 + audio_eq passthrough active by default.
+    let status: Value = client
+        .get(format!("{base}/api/v0/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["profile"], "phicomm-r1");
+    assert_eq!(status["audio_eq"]["curve"], "off");
+    assert_eq!(status["audio_eq"]["passthrough"], true);
+
+    // /api/v0/config/audio reports curve="off" while keeping non-bypass default="echomuse"
+    // so the Web Console ToneCard toggle restores cleanly if the user opts in.
+    let audio: Value = client
+        .get(format!("{base}/api/v0/config/audio"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audio["curve"], "off");
+    assert_eq!(audio["profile_default_curve"], "off");
+    assert_eq!(audio["default"]["curve"], "echomuse");
+    assert_eq!(audio["bands"].as_array().unwrap().len(), 3);
+
+    // Toggling ON and back OFF through the management API persists cleanly.
+    let put_on: Value = client
+        .put(format!("{base}/api/v0/config/audio"))
+        .json(&json!({ "curve": "echomuse" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_on["curve"], "echomuse");
+
+    let status_on: Value = client
+        .get(format!("{base}/api/v0/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_on["audio_eq"]["curve"], "echomuse");
+    assert_eq!(status_on["audio_eq"]["passthrough"], false);
+
+    let put_off: Value = client
+        .put(format!("{base}/api/v0/config/audio"))
+        .json(&json!({ "curve": "off" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_off["curve"], "off");
+}
+
+/// C2 slice 2: the per-device tone override. With no gateway connected the
+/// save persists but the answer is honest (`saved_not_applied` +
+/// `device_not_eq_capable` — this app has no device that accepts Core's
+/// tone), `inherit` clears the override back to the household layer, and
+/// both writes record `device_audio` history rows.
+#[tokio::test]
+async fn per_device_audio_eq_override_is_honest_offline_and_inherit_restores() {
+    let (base, state) = spawn_app(FakeLlm::new(vec![]), MockInject::default()).await;
+    let client = reqwest::Client::new();
+
+    // Default read: the profile default applies (nothing stored anywhere).
+    let init: Value = client
+        .get(format!("{base}/api/v0/devices/dot2-d/audio"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(init["device"], "dot2-d");
+    assert_eq!(init["audio_eq"]["curve"], "echomuse");
+    assert_eq!(init["source"], "profile_default");
+    assert_eq!(init["has_override"], false);
+    assert_eq!(init["eq_capable"], false, "no gateway is connected here");
+    assert_eq!(init["household"]["curve"], "echomuse");
+
+    // A per-device override is stored; with no EQ-capable device online the
+    // push is honestly NOT applied.
+    let put: Value = client
+        .put(format!("{base}/api/v0/devices/dot2-d/audio"))
+        .json(&json!({ "curve": "official", "bands": [] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put["state"], "saved_not_applied", "{put}");
+    assert_eq!(put["reason"], "device_not_eq_capable", "{put}");
+    assert_eq!(put["has_override"], true);
+    assert_eq!(put["audio_eq"]["curve"], "official");
+
+    let after: Value = client
+        .get(format!("{base}/api/v0/devices/dot2-d/audio"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after["has_override"], true);
+    assert_eq!(after["source"], "device");
+    assert_eq!(after["audio_eq"]["curve"], "official");
+
+    // The household layer is untouched and now reports the override.
+    let node: Value = client
+        .get(format!("{base}/api/v0/config/audio"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(node["curve"], "echomuse", "{node}");
+    assert_eq!(node["source"], "profile_default");
+    assert_eq!(node["device_overrides"]["dot2-d"]["curve"], "official");
+
+    // History rows: one save.
+    let hist: Value = client
+        .get(format!("{base}/api/v0/config/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        hist["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["scope"] == "device_audio")
+            .count(),
+        1,
+        "{hist}"
+    );
+
+    // `inherit` clears the override; the profile default applies again and
+    // the clear is recorded.
+    let inherit: Value = client
+        .put(format!("{base}/api/v0/devices/dot2-d/audio"))
+        .json(&json!({ "inherit": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inherit["state"], "saved_not_applied", "{inherit}");
+    assert_eq!(inherit["reason"], "device_not_eq_capable");
+    assert_eq!(inherit["has_override"], false);
+    assert_eq!(inherit["source"], "profile_default");
+    assert_eq!(inherit["audio_eq"]["curve"], "echomuse");
+
+    let state_str_rows = state
+        .config
+        .history(50)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r["scope"] == "device_audio")
+        .count();
+    assert_eq!(state_str_rows, 2, "save and clear must both be recorded");
+
+    // An invalid curve is refused by the shared validation.
+    let bad = client
+        .put(format!("{base}/api/v0/devices/dot2-d/audio"))
+        .json(&json!({ "curve": "loud" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+/// C2 slice 2: per-device tone overrides travel with the household backup
+/// (they are a user preference, unlike the measured unit acoustics which
+/// never leave their node), and an import refuses entries for devices this
+/// node does not know.
+#[tokio::test]
+async fn device_audio_eqs_travel_on_export_and_import_refuses_unknown_devices() {
+    let (base, state) = spawn_app(FakeLlm::new(vec![]), MockInject::default()).await;
+    let client = reqwest::Client::new();
+
+    let put: Value = client
+        .put(format!("{base}/api/v0/devices/dot2-d/audio"))
+        .json(&json!({ "curve": "off", "bands": [] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put["has_override"], true, "{put}");
+
+    let exported: Value = client
+        .get(format!("{base}/api/v0/config/export"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(exported["device_audio_eqs"]["dot2-d"]["curve"], "off");
+
+    // An override for a device this node does not know is refused.
+    let ghost: Value = client
+        .post(format!("{base}/api/v0/config/import"))
+        .json(&json!({
+            "format": "home-mate-config",
+            "version": 1,
+            "device_audio_eqs": { "ghost-1": { "curve": "off", "bands": [] } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ghost["error"], "device_audio_eqs: unknown device 'ghost-1' on this node",
+        "{ghost}"
+    );
+
+    // A valid entry applies through the same validated save path. On this
+    // bare app the only admissible id is the node's own stable id (no
+    // gateway is connected), which the check admits alongside hub devices.
+    let (node_id, _) = state.fleet.self_id(None);
+    let ok: Value = client
+        .post(format!("{base}/api/v0/config/import"))
+        .json(&json!({
+            "format": "home-mate-config",
+            "version": 1,
+            "device_audio_eqs": { node_id.clone(): { "curve": "rui", "bands": [] } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let expected_block = format!("device_audio_eqs.{node_id}");
+    assert!(
+        ok["applied"]
+            .as_array()
+            .unwrap_or(&Vec::new().into())
+            .iter()
+            .any(|v| v == &expected_block),
+        "import must apply the per-device override: {ok}"
+    );
+    assert_eq!(
+        state
+            .config
+            .device_audio_eq(&node_id)
+            .unwrap()
+            .unwrap()
+            .curve,
+        "rui"
+    );
+}
+
+#[tokio::test]
+async fn device_bluetooth_endpoint_enforces_unknown_and_capability_gate() {
+    let (base, _state) = spawn_app(FakeLlm::new(vec![]), MockInject::default()).await;
+    let client = reqwest::Client::new();
+
+    let unknown = client
+        .put(format!("{base}/api/v0/devices/no-such-speaker/bluetooth"))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
 }

@@ -48,14 +48,16 @@ const applyMeta = computed<{
 
 <template>
   <section class="panel" :class="[`panel--${tone}`, { 'panel--dense': dense }]">
+    <!-- C2 (services alignment): the header is a two-row grid with a RESERVED
+         hint row, so a card without a subtitle aligns with one that has one.
+         The subtitle copy rule is one short line; long explanations belong in
+         the body. -->
     <header class="panel__head">
-      <div class="panel__headings">
-        <div class="panel__title-row">
-          <AppIcon v-if="icon" :name="icon" :size="18" class="panel__icon" />
-          <h2 class="panel__title">{{ title }}</h2>
-        </div>
-        <p v-if="hint" class="panel__hint">{{ hint }}</p>
+      <div class="panel__title-row">
+        <AppIcon v-if="icon" :name="icon" :size="18" class="panel__icon" />
+        <h2 class="panel__title">{{ title }}</h2>
       </div>
+      <p class="panel__hint" :aria-hidden="!hint">{{ hint }}</p>
       <div v-if="$slots.actions || applyMeta" class="panel__actions">
         <Pill
           v-if="applyMeta"
@@ -107,18 +109,18 @@ const applyMeta = computed<{
 }
 
 .panel__head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--sp-3);
-  flex-wrap: wrap;
-}
-
-.panel__headings {
-  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(calc(var(--fs-sm) * var(--lh-base)), auto);
+  grid-template-areas:
+    'title actions'
+    'hint actions';
+  column-gap: var(--sp-3);
+  align-items: start;
 }
 
 .panel__title-row {
+  grid-area: title;
   display: flex;
   align-items: center;
   gap: var(--sp-2);
@@ -136,17 +138,23 @@ const applyMeta = computed<{
 }
 
 .panel__hint {
-  margin-top: var(--sp-1);
+  grid-area: hint;
+  margin: var(--sp-1) 0 0;
   color: var(--muted);
   font-size: var(--fs-sm);
-  max-width: 60ch;
+}
+
+.panel__hint:empty {
+  margin: 0;
 }
 
 .panel__actions {
+  grid-area: actions;
   display: flex;
   align-items: center;
   gap: var(--sp-2);
   flex-wrap: wrap;
+  justify-self: end;
 }
 
 .panel__body {

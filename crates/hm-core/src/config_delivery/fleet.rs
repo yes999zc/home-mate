@@ -1062,6 +1062,30 @@ pub async fn commit_fleet(
         })
         .map_err(DeliveryError::internal)?;
 
+    // C2 slice 2: a fleet push records a config_history row like every other
+    // config change (scope `fleet`), with the run's target + block snapshot.
+    // Best-effort: the run itself is durable in `config_fleet_runs`.
+    let _ = crate::config::append_history(
+        &delivery.store,
+        principal,
+        "fleet",
+        &format!(
+            "fleet push {}: {} target(s), {} block(s), package {}",
+            run_id,
+            target_urls.len(),
+            pkg.blocks.len(),
+            &pkg_hash[..8.min(pkg_hash.len())],
+        ),
+        &serde_json::json!({
+            "run_id": run_id,
+            "household_id": household_id,
+            "package_hash": pkg_hash,
+            "purpose": pkg.purpose,
+            "targets": target_urls.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+            "blocks": pkg.blocks.iter().map(|b| b.name.clone()).collect::<Vec<_>>(),
+        }),
+    );
+
     execute_fleet_targets(delivery, fleet, principal, &run_id, &household_id, &pkg).await?;
     run_status(delivery, principal, &run_id)
 }

@@ -22,7 +22,7 @@
 
 1. **边缘大脑（`hm-core`）：可 100% 跑在音箱本体，也可作为 NAS 全屋中枢**
    - 告别第一代 `rui` 必须依赖常开外部 Python 服务器的限制：在 **Echo Dot 2** 与 **256 MB 小米小爱 Pro（`LX06`）** 上，`hm-core`、Vue 3 控制台（`:8930`）、`hm-gateway` 与离线热词/VAD 引擎（`hm-kws`）**100% 运行在音箱本体**，插电即独立工作。
-   - 同一套 `hm-core` 也原生提供 **NAS / 服务器全量 Docker 镜像**（`linux/amd64` + `linux/arm64`，含内置 Silero VAD），统一接入 **128 MB 小内存版 LX06 瘦网关**、**ESP32-S3 桌面带屏/无屏语音终端**与 **全屋安卓终端（带屏音箱、86 墙面屏、平板与废旧手机）**。
+   - 同一套 `hm-core` 也原生提供 **NAS / 服务器全量 Docker 镜像**（`linux/amd64` + `linux/arm64`，含内置 Silero VAD），统一接入 **128 MB 小内存版 LX06 瘦网关**、**ESP32-S3 桌面带屏/无屏语音终端**与 **全屋安卓终端（带屏音箱、86 墙面屏、斐讯 R1、平板与废旧手机）**；同时提供独立安卓核心伴侣包 **`companion/android-core/`**（详见 [`docs/android-standalone-core.zh-CN.md`](docs/android-standalone-core.zh-CN.md)），让斐讯 R1 或旧安卓设备免 NAS 单机独立运行。
 2. **主脑 / 家庭 Agent 编排（Master Brain）**
    - 边缘音箱负责毫秒级唤醒、日常快答、音乐/故事/提醒与 Home Assistant 写后回读控家；
    - 复杂长任务、深度多工具检索、家庭汇报与全屋节点巡检（内置 `skills/home-mate-fleet`）通过 `brain.delegate / status / steer / cancel` **异步委派给家庭主脑 Agent**（兼容 Hermes / OpenAI-Compatible Agent 网关）后台执行，绝不阻塞日常语音对话，完成后自动回播到发起房间。
@@ -57,7 +57,7 @@
 | **[yes999zc/home-mate](https://github.com/yes999zc/home-mate)** *（本仓）* | [`v0.5.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.5.1) | **边缘大脑与控制台**：`hm-core`（NAS 全量版 & 音箱 `--slim` 精简版）、`DisplayImage` 投屏接口与控制台推送卡片、ESP32 WakeNet9 唤醒词接入、家庭主脑 Agent 委派、多网关隔离、`hm-release` Ed25519 签名 OTA、Vue 3 控制台（`web/`）与北向 v2 协议契约 | `AGPL-3.0`（北向 v2 协议规范 `Apache-2.0`） |
 | **[yes999zc/home-mate-gateway-linux](https://github.com/yes999zc/home-mate-gateway-linux)** *（统一 Linux 网关仓）* | [`v0.2.1`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.2.1) | **统一 Linux 智能音箱网关**：一套特征门控 Rust 代码支持 **Echo Dot 2（`board-dot2`）** 与 **小米 LX06（`board-lx06`，256 MB 本机双唤醒 / 128 MB 瘦网关）**，内置 Issue #13 播歌唤醒/退场根因修复与 STFT-ERB RES 全双工 S2S | `AGPL-3.0` |
 | **[yes999zc/home-mate-gateway-esp32](https://github.com/yes999zc/home-mate-gateway-esp32)** *（新增 ESP32-S3 网关仓）* | [`v0.1.1`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.1) | **全新 ESP-IDF 6.1 一仓三板网关**：原生支持 **CHD 3.5 寸纸墨桌面终端**（全双工 S2S + ES7210 硬件参考 AEC + 0°/180° 自动旋转 + `DisplayImage` 投屏）、**Xingzhi Cube 1.54 寸伙伴屏**（240×240 + `DisplayImage`）与 **无屏通用 ESP32-S3**（零 LVGL），UDP `:8933` 自动发现直连 `hm-core v0.5.1+` | `AGPL-3.0`（北向 v2 编解码 `Apache-2.0`） |
-| **[yes999zc/home-mate-gateway-android](https://github.com/yes999zc/home-mate-gateway-android)** *（Android 通用网关仓）* | [`v2.5.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.5.0) | **一个自适应零依赖 APK**（Android 5–16），适配带屏音箱、4 寸 86 墙面屏、平板与废旧手机，支持离线唤醒、全双工 S2S 回声门控、GitHub Releases 自动更新与**全新小瑞像素桌宠**（星云球 ↔ 像素小瑞、息屏待机与边缘悬浮探头） | `AGPL-3.0` |
+| **[yes999zc/home-mate-gateway-android](https://github.com/yes999zc/home-mate-gateway-android)** *（Android 通用网关仓）* | [`v2.5.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.5.0) | **一个自适应零依赖 APK**（Android 5–16），适配带屏音箱、4 寸 86 墙面屏、平板与废旧手机，支持离线唤醒、全双工 S2S 回声门控、GitHub Releases 自动更新与**全新小瑞像素桌宠**（星云球 ↔ 像素小瑞、息屏待机与边缘悬浮探头）。已合入待发布的 `v2.6.0` 轨道新增：按类关键词处理、退场自闻守卫、Silero VAD（`gateway_vad` 能力）、硬件 AEC 测量工具、应用核心 `audio_eq`，以及斐讯 R1 的稳定预配设备 id（`provision_r1.py --device-id`）。 | `AGPL-3.0` |
 
 <p align="center">
   <img src="docs/assets/xiaorui-showcase.png" alt="小瑞 48x48 像素桌面精灵 — Android v2.5.0（8 种表情动作态）" width="82%" />
@@ -109,7 +109,7 @@ flowchart TD
 | **小米小爱 Pro (`LX06`, 128 MB · 实验性有 NAS)** | `open-xiaoai` 开 Root SSH + 局域网 NAS 全量 Docker Core | 实验性 **瘦网关**（`v0.2.1 --thin`）→ **NAS 全量 Docker `hm-core`** *(维护者暂未在 128 MB 真机验收，请降低预期)* | **需要** | [轨道 A](#轨道-a小米小爱音箱-pro-lx06--256-mb--128-mb-自适应免刷机部署) + [轨道 C](#轨道-cnas--服务器全量-docker-部署esp32-s3128-mb-lx06-与全屋安卓终端中枢) |
 | **小米小爱 Pro (`LX06`, 128 MB · 无 NAS 不推荐)** | `open-xiaoai` 开 Root SSH，`/data ≥ 5.5 MiB` | 实验性 **纯 ASR 模式**（`--standalone-asr`）：开机仅剩 ~51 MiB 内存，极易高负载卡顿与唤醒困难 | **不需要** *(不推荐日常折腾)* | [轨道 A (LX06)](#轨道-a小米小爱音箱-pro-lx06--256-mb--128-mb-自适应免刷机部署) |
 | **ESP32-S3（CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏）** | USB-C 数据线 + ESP-IDF 6.1 *（或直接下载 `v0.1.1` 预编译固件）* | **NAS 全量 Docker `hm-core v0.5.1`** + **ESP32-S3 网关 `v0.1.1`**（CHD 3.5 寸支持全双工 S2S 与 `DisplayImage` 投屏） | **需要** *（或连已有音箱 Core）* | [轨道 C](#轨道-cnas--服务器全量-docker-部署esp32-s3128-mb-lx06-与全屋安卓终端中枢) + [轨道 E](#轨道-eesp32-s3-桌面智能屏与语音终端chd-35-寸--cubebox--无屏) |
-| **安卓带屏音箱 / 86 屏 / 平板 / 废旧手机 / 斐讯 R1** | Android 5–16（零硬件刷机！） | **NAS / 电脑全量 Docker `hm-core v0.5.1`** + **Android 通用 APK**（`v2.5.0` + 小瑞像素桌宠） | **需要** *(或仅管理模式连音箱 Core)* | [轨道 C](#轨道-cnas--服务器全量-docker-部署esp32-s3128-mb-lx06-与全屋安卓终端中枢) + [轨道 D](#轨道-dandroid-通用终端带屏音箱--86-墙面屏--平板--废旧安卓手机) |
+| **安卓带屏音箱 / 86 屏 / 平板 / 废旧手机 / 斐讯 R1** | Android 5–16（零硬件刷机！） | **NAS / 电脑全量 Docker `hm-core v0.5.1`** + **Android 通用 APK**（`v2.5.0` + 小瑞像素桌宠；待发布 `v2.6.0` 轨道新增 R1 按类关键词、Silero VAD `gateway_vad`、AEC 测量工具与稳定预配 R1 设备 id） | **需要** *(或仅管理模式连音箱 Core)* | [轨道 C](#轨道-cnas--服务器全量-docker-部署esp32-s3128-mb-lx06-与全屋安卓终端中枢) + [轨道 D](#轨道-dandroid-通用终端带屏音箱--86-墙面屏--平板--废旧安卓手机) |
 
 > [!WARNING]
 > **关于 128 MB 批次小米 LX06（`MemTotal < 180,000 kB`）的如实说明（请降低预期）**：

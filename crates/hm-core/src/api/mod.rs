@@ -20,8 +20,8 @@ mod devices;
 pub(crate) mod services;
 mod voice;
 
-pub use devices::DeviceMuteBody;
 use devices::*;
+pub use devices::{DeviceBluetoothBody, DeviceMuteBody};
 use services::*;
 pub use services::{
     apply_config_import, build_config_document, ConfigImportBody, ImportOutcome,
@@ -804,6 +804,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v0/devices/{id}/wifi", post(device_wifi))
         .route("/api/v0/devices/{id}/mute", put(device_mute))
         .route(
+            "/api/v0/devices/{id}/bluetooth",
+            put(device_bluetooth).post(device_bluetooth),
+        )
+        .route(
             "/api/v0/devices/{id}/display-image",
             post(device_display_image)
                 .delete(device_dismiss_image)
@@ -814,6 +818,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v0/devices/{id}/profile",
             get(device_profile_get).put(device_profile_put),
+        )
+        .route(
+            "/api/v0/devices/{id}/audio",
+            get(device_audio_get).put(device_audio_put),
         )
         .route("/api/v0/mode", get(mode_get).put(mode_put_global))
         .route("/api/v0/session/close", post(session_close))

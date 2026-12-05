@@ -202,6 +202,7 @@ fn optional_scalars_containers_and_opaque_json_report_their_actual_shapes() {
         "mode.filler.resynth",
         "openapi.operations[].verification",
         "unit_acoustic_profiles.*.onset_threshold_dbfs",
+        "unit_acoustic_profiles.*.media_duck_db",
     ] {
         assert!(descriptor(path).unwrap().nullable, "{path}");
     }
@@ -295,8 +296,8 @@ fn concrete_wildcards_stay_protected_and_catalog_never_grants_new_apply_authorit
     assert_eq!(names.len(), catalog.len(), "duplicate descriptors");
     assert_eq!(
         catalog.iter().filter(|field| field.supported).count(),
-        127,
-        "descriptive coverage must not enable unexpected fields"
+        131,
+        "descriptive coverage must not enable unexpected fields (P1-1 added unit_acoustic_profiles.*.media_duck_db)"
     );
     for path in [
         "mode.wake_ack.enabled",
@@ -331,6 +332,7 @@ fn concrete_wildcards_stay_protected_and_catalog_never_grants_new_apply_authorit
         "unit_acoustic_profiles.dot2-d.volume_cap",
         "unit_acoustic_profiles.dot2-d.mix_gain",
         "unit_acoustic_profiles.dot2-d.onset_threshold_dbfs",
+        "unit_acoustic_profiles.dot2-d.media_duck_db",
     ] {
         assert!(
             descriptor(path).unwrap().supported,
@@ -377,7 +379,10 @@ fn concrete_wildcards_stay_protected_and_catalog_never_grants_new_apply_authorit
 #[test]
 fn all_descriptors_have_typed_metadata_bounds_and_unit_isolation() {
     let catalog = fields();
-    assert_eq!(catalog.len(), 268);
+    // C3 added mode.media_wake_slice / mode.wake_unheard_{cue,ack} and their
+    // three mode.device_overrides.* halves (6 rows). P1-1 added
+    // unit_acoustic_profiles.*.media_duck_db (1 row).
+    assert_eq!(catalog.len(), 275);
     for field in &catalog {
         assert!(!field.unit.is_empty(), "{} missing unit", field.path);
         assert!(

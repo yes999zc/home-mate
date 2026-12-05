@@ -13,13 +13,105 @@ use std::time::Duration;
 use crate::gateway::{PlayTicket, StopOutcome, StopSubmission};
 use crate::tool::{Evidence, ToolCtx};
 
-use super::decode::{select_media_decimation, spawn_decoder, PcmBlock, PcmDecimator};
+use super::decode::{select_media_decimation, spawn_decoder, PcmBlock, PcmDecimator, StreamStop};
 use super::remote::open_stream;
 use super::{
-    describe, remote_play_ahead_budget_secs, MediaSession, MediaState, MusicError, MusicRuntime,
-    RepeatMode, Source, Track, MEDIA_SESSION_TTL_MS, PLAY_AHEAD_SECS, PUSH_CHUNK_SECS,
-    REMOTE_MEDIA_CONGESTION_WAIT_MS, REMOTE_MEDIA_QUEUE_HIGH_WATER,
+    describe, next_story_index, remote_play_ahead_budget_secs, MediaSession, MediaState,
+    MusicError, MusicRuntime, RepeatMode, Source, Track, MEDIA_SESSION_TTL_MS, PLAY_AHEAD_SECS,
+    PUSH_CHUNK_SECS, REMOTE_MEDIA_CONGESTION_WAIT_MS, REMOTE_MEDIA_QUEUE_HIGH_WATER,
+    STORY_ADVANCE_GAP_MS, STORY_PERSIST_TTL_MS, STORY_PROGRESS_KEY,
 };
+
+/// A decoded-PCM gap shorter than this is normal cadence (packet size, decoder
+/// frame boundaries), not a hole a listener can hear.
+pub(crate) const PLAYBACK_GAP_MIN_MS: u64 = 300;
+/// Push lead under this share of the play-ahead budget the pump is allowed to
+/// hold counts as low, once the play has reached a healthy lead: a remote
+/// speaker starts at a 0.65 s budget, so a fixed threshold would flag every
+/// start. A collapse is only meaningful after a recovery.
+pub(crate) const PLAYBACK_LOW_LEAD_SHARE: f64 = 0.25;
+/// Per-gap events stop after this many in one session; the counters keep going.
+const PLAYBACK_GAP_EVENTS_MAX: u32 = 5;
+
+/// Contract v0.33: the playback-health counters one pump accumulates over a
+/// media session. They ride on every terminal event of that session, so a later
+/// "it stopped by itself" / "it stuttered" can be read off the record alone:
+/// a source that stopped delivering shows as gaps and a falling lead, while a
+/// session that ended with none of them was stopped by someone's decision.
+#[derive(Default)]
+pub(crate) struct PlayHealth {
+    /// Decoded-PCM gaps of at least `PLAYBACK_GAP_MIN_MS` while the play was live.
+    source_gaps: u32,
+    /// Longest of those gaps.
+    max_gap_ms: u64,
+    /// Smallest push lead seen once the play had reached a healthy lead.
+    min_lead_ms: Option<f64>,
+    /// Episodes in which a healthy lead collapsed under the low-lead share.
+    lead_low_episodes: u32,
+    reached_healthy_lead: bool,
+    in_low_lead: bool,
+}
+
+impl PlayHealth {
+    /// A chunk went out while `ahead_secs` of audio stood between the speaker
+    /// and this core's wall clock, under a budget of `budget_secs`. Returns true
+    /// when a low-lead episode began.
+    fn pushed(&mut self, ahead_secs: f64, budget_secs: f64) -> bool {
+        let lead_ms = ahead_secs * 1000.0;
+        if lead_ms >= budget_secs * PLAYBACK_LOW_LEAD_SHARE * 1000.0 {
+            self.reached_healthy_lead = true;
+            self.in_low_lead = false;
+            return false;
+        }
+        if !self.reached_healthy_lead {
+            return false;
+        }
+        self.min_lead_ms = Some(self.min_lead_ms.map_or(lead_ms, |min| min.min(lead_ms)));
+        let began = !self.in_low_lead;
+        self.in_low_lead = true;
+        if began {
+            self.lead_low_episodes += 1;
+        }
+        began
+    }
+
+    /// The decoder delivered nothing for `gap_ms`. Returns true when the gap is
+    /// long enough to be heard.
+    fn gapped(&mut self, gap_ms: u64) -> bool {
+        self.max_gap_ms = self.max_gap_ms.max(gap_ms);
+        if gap_ms >= PLAYBACK_GAP_MIN_MS {
+            self.source_gaps += 1;
+            return true;
+        }
+        false
+    }
+}
+
+/// The `playback_health` object every terminal event of a play carries: what
+/// the decoder/source did and what this core observed while feeding the device.
+fn playback_health(stream_stop: &StreamStop, health: &PlayHealth) -> Value {
+    json!({
+        "source_errored": stream_stop.errored(),
+        "stream_end": stream_stop.detail(),
+        "source_gaps": health.source_gaps,
+        "max_gap_ms": health.max_gap_ms,
+        "min_lead_ms": health.min_lead_ms,
+        "lead_low_episodes": health.lead_low_episodes,
+    })
+}
+
+/// `extra` (identity and cause) with the playback-health record added under
+/// `playback_health`.
+fn with_health(extra: Value, stream_stop: &StreamStop, health: &PlayHealth) -> Value {
+    let mut event = extra;
+    if let Some(event) = event.as_object_mut() {
+        event.insert(
+            "playback_health".to_string(),
+            playback_health(stream_stop, health),
+        );
+    }
+    event
+}
 
 /// Pure repeat decision for natural end-of-track transitions (music only).
 pub(crate) fn next_repeat_index(session: &MediaSession) -> Option<usize> {
@@ -119,17 +211,39 @@ impl MusicRuntime {
             "advance": repeat_guard.is_some(),
         });
         self.note("music_stream_open", opened);
-        let stream_err = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let decoder = spawn_decoder(resp, tx, is_live, stream_err.clone());
-        let first = tokio::time::timeout(Duration::from_secs(12), rx.recv())
-            .await
-            .map_err(|_| ("MUSIC_DECODE".to_string(), "解码超时：没有播放".to_string()))?
-            .ok_or_else(|| {
-                (
-                    "MUSIC_DECODE".to_string(),
-                    "音频流无法解码（格式不支持）：没有播放".to_string(),
-                )
-            })?;
+        let stream_stop = Arc::new(StreamStop::default());
+        let decoder = spawn_decoder(resp, tx, is_live, stream_stop.clone());
+        let first = match tokio::time::timeout(Duration::from_secs(12), rx.recv()).await {
+            Ok(Some(first)) => first,
+            outcome => {
+                // No audio came out. The tool error is what it always was; the
+                // record additionally says WHICH failure it was, because "cannot
+                // decode" and "the source never answered" look alike to the user.
+                let cause = match &outcome {
+                    Ok(None) => stream_stop
+                        .detail()
+                        .unwrap_or_else(|| "decoder_stopped".to_string()),
+                    Err(_) => "no_decoded_audio_within_12s".to_string(),
+                    Ok(Some(_)) => "decoder_stopped".to_string(),
+                };
+                self.note(
+                    "music_stream_rejected",
+                    json!({ "device": device, "source": track.source.as_str(),
+                            "id": track.id, "title": track.title, "cause": cause }),
+                );
+                return Err(match outcome {
+                    Ok(None) => (
+                        "MUSIC_DECODE".to_string(),
+                        "音频流无法解码（格式不支持）：没有播放".to_string(),
+                    ),
+                    Err(_) => ("MUSIC_DECODE".to_string(), "解码超时：没有播放".to_string()),
+                    Ok(Some(_)) => (
+                        "MUSIC_DECODE".to_string(),
+                        "音频流无法解码：没有播放".to_string(),
+                    ),
+                });
+            }
+        };
         if first.pcm.is_empty() {
             return Err(("MUSIC_DECODE".into(), "音频流是空的：没有播放".into()));
         }
@@ -188,9 +302,17 @@ impl MusicRuntime {
                 );
             }
             self.bump_media_epoch(&device);
+            // C3: a NEW play replaces any takeover-pause marker — the marker
+            // belongs to the session it paused, never to whatever plays next.
+            crate::lock_or_recover(&self.takeover_pauses, "music.takeover_pauses").remove(&device);
             self.register_playback(&device, &play_id);
             (ticket, play_id)
         };
+        // C3: a story's persisted position row follows every episode start, so
+        // the row always names the episode actually playing.
+        if track.source == Source::Story {
+            self.persist_story_session(&device);
+        }
         let stream_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.supervise_playback(
             device.clone(),
@@ -227,7 +349,7 @@ impl MusicRuntime {
                     rx,
                     cancel,
                     stream_ended,
-                    stream_err,
+                    stream_stop,
                 )
                 .await;
                 let _ = decoder.await;
@@ -311,6 +433,11 @@ impl MusicRuntime {
 
     /// Push decoded PCM to the device, no more than `PLAY_AHEAD_SECS` ahead of
     /// the speaker's own clock. Ends the stream on the last block.
+    ///
+    /// Every way out writes one terminal event carrying the play's
+    /// playback-health record (contract v0.33), so the trace alone says whether
+    /// a play ended by a decision (pause, stop, replacement), by the source
+    /// (read error, idle stall), or ran to its end.
     #[allow(clippy::too_many_arguments)]
     async fn pump(
         self: Arc<Self>,
@@ -324,12 +451,15 @@ impl MusicRuntime {
         mut rx: tokio::sync::mpsc::Receiver<PcmBlock>,
         cancel: Arc<std::sync::atomic::AtomicBool>,
         stream_ended: Arc<std::sync::atomic::AtomicBool>,
-        stream_err: Arc<std::sync::atomic::AtomicBool>,
+        stream_stop: Arc<StreamStop>,
     ) {
         use std::sync::atomic::Ordering;
         let chunk_samples = ((rate as f64 * PUSH_CHUNK_SECS) as usize).max(320);
         let started = std::time::Instant::now();
         let mut last_progress = started;
+        let mut health = PlayHealth::default();
+        let mut gap_events = 0u32;
+        let mut push_failed: Option<String> = None;
         let mut backpressure_since: Option<std::time::Instant> = None;
         let idle_timeout =
             Duration::from_millis(self.stream_idle_timeout_ms.load(Ordering::SeqCst));
@@ -358,9 +488,13 @@ impl MusicRuntime {
         loop {
             let cancelled = cancel.load(Ordering::SeqCst);
             if cancelled || !self.hub.play_active(&play_id) {
-                self.note(
-                    "music_play_stopped",
-                    json!({ "device": device, "play_id": play_id, "sent_ms": total_ms(pushed), "cancelled": cancelled }),
+                self.note_play_stopped(
+                    &device,
+                    &play_id,
+                    total_ms(pushed),
+                    cancelled,
+                    &stream_stop,
+                    &health,
                 );
                 if cancelled {
                     if self.hub.play_accepts_output(&play_id) {
@@ -392,33 +526,55 @@ impl MusicRuntime {
             };
             let pcm = match step {
                 Step::Block(PcmBlock { pcm, .. }) => {
+                    // The channel was empty until now, so this is time the
+                    // source/decoder delivered nothing (backpressure waits never
+                    // get here: queued blocks are received without waiting).
+                    let gap_ms = last_progress.elapsed().as_millis() as u64;
                     last_progress = std::time::Instant::now();
+                    if health.gapped(gap_ms) {
+                        // A gap only reaches the listener when the lead is thin;
+                        // `min_lead_ms` on the terminal event says whether it did.
+                        if gap_events < PLAYBACK_GAP_EVENTS_MAX {
+                            gap_events += 1;
+                            self.note(
+                                "music_stream_gap",
+                                json!({ "device": device, "play_id": play_id, "gap_ms": gap_ms,
+                                        "sent_ms": total_ms(pushed), "source_gaps": health.source_gaps }),
+                            );
+                        }
+                    }
                     pcm
                 }
                 Step::Idle => {
-                    if last_progress.elapsed() >= idle_timeout {
-                        self.note(
+                    let idle_ms = last_progress.elapsed().as_millis() as u64;
+                    if idle_ms >= idle_timeout.as_millis() as u64 {
+                        self.fail_stream(
+                            &device,
+                            &play_id,
                             "music_stream_stalled",
-                            json!({ "device": device, "play_id": play_id, "sent_ms": total_ms(pushed) }),
+                            json!({ "kind": "source_idle",
+                                    "detail": format!("no decoded audio for {idle_ms} ms (limit {} ms)",
+                                                      idle_timeout.as_millis()) }),
+                            total_ms(pushed),
+                            &stream_stop,
+                            &health,
                         );
-                        if self.hub.play_accepts_output(&play_id) {
-                            let _ = self.hub.stop(&play_id);
-                        }
-                        self.forget(&device, &play_id);
                         return;
                     }
                     continue;
                 }
                 Step::Done => {
-                    if stream_err.load(Ordering::SeqCst) {
-                        self.note(
+                    if stream_stop.errored() {
+                        self.fail_stream(
+                            &device,
+                            &play_id,
                             "music_stream_error",
-                            json!({ "device": device, "play_id": play_id, "sent_ms": total_ms(pushed) }),
+                            json!({ "kind": "source_read_error",
+                                    "detail": stream_stop.detail() }),
+                            total_ms(pushed),
+                            &stream_stop,
+                            &health,
                         );
-                        if self.hub.play_accepts_output(&play_id) {
-                            let _ = self.hub.stop(&play_id);
-                        }
-                        self.forget(&device, &play_id);
                         return;
                     }
                     if !ended {
@@ -461,17 +617,33 @@ impl MusicRuntime {
                             }
                             let take = pending.len().min(chunk_samples);
                             let chunk: Vec<i16> = pending.drain(..take).collect();
-                            if self.push(&play_id, &mut seq, &chunk).is_err() {
-                                break;
+                            match self.push(&play_id, &mut seq, &chunk) {
+                                Ok(()) => {
+                                    pushed += chunk.len() as u64;
+                                    self.record_progress(&device, &play_id, total_ms(pushed));
+                                    self.observe_lead(
+                                        &device,
+                                        &play_id,
+                                        ahead,
+                                        play_ahead_budget(elapsed_secs),
+                                        &mut health,
+                                    );
+                                }
+                                Err(e) => {
+                                    push_failed = Some(e);
+                                    break;
+                                }
                             }
-                            pushed += chunk.len() as u64;
-                            self.record_progress(&device, &play_id, total_ms(pushed));
                         }
                         let cancelled = cancel.load(Ordering::SeqCst);
                         if cancelled || !self.hub.play_active(&play_id) {
-                            self.note(
-                                "music_play_stopped",
-                                json!({ "device": device, "play_id": play_id, "sent_ms": total_ms(pushed), "cancelled": cancelled }),
+                            self.note_play_stopped(
+                                &device,
+                                &play_id,
+                                total_ms(pushed),
+                                cancelled,
+                                &stream_stop,
+                                &health,
                             );
                             if cancelled && self.hub.play_accepts_output(&play_id) {
                                 let _ = self.hub.stop(&play_id);
@@ -479,11 +651,30 @@ impl MusicRuntime {
                             self.forget(&device, &play_id);
                             return;
                         }
+                        // The play is still live but the device stream refused the
+                        // tail. The play ends as it always did; the record says
+                        // the ending was not the track running out.
+                        if let Some(detail) = push_failed.as_ref() {
+                            self.note(
+                                "music_delivery_failed",
+                                with_health(
+                                    json!({ "device": device, "play_id": play_id, "sent_ms": total_ms(pushed),
+                                            "cause": { "kind": "device_push_failed", "detail": detail } }),
+                                    &stream_stop,
+                                    &health,
+                                ),
+                            );
+                        }
                         if self.hub.play_end(&play_id).is_ok() {
                             stream_ended.store(true, Ordering::SeqCst);
                             self.note(
                                 "music_play_finished",
-                                json!({ "device": device, "play_id": play_id, "sent_ms": total_ms(pushed) }),
+                                with_health(
+                                    json!({ "device": device, "play_id": play_id, "sent_ms": total_ms(pushed),
+                                            "delivery_failed": push_failed }),
+                                    &stream_stop,
+                                    &health,
+                                ),
                             );
                             ended = true;
                         }
@@ -537,21 +728,141 @@ impl MusicRuntime {
                     continue;
                 }
                 let chunk: Vec<i16> = pending.drain(..chunk_samples).collect();
-                if self.push(&play_id, &mut seq, &chunk).is_err() {
-                    self.forget(&device, &play_id);
-                    return;
+                match self.push(&play_id, &mut seq, &chunk) {
+                    Ok(()) => {
+                        pushed += chunk_samples as u64;
+                        self.record_progress(&device, &play_id, total_ms(pushed));
+                        self.observe_lead(
+                            &device,
+                            &play_id,
+                            ahead,
+                            play_ahead_budget(elapsed_secs),
+                            &mut health,
+                        );
+                    }
+                    Err(detail) => {
+                        // This used to drop the session without a word, so a
+                        // play that ended here left no trace of why.
+                        let cancelled = cancel.load(Ordering::SeqCst);
+                        if cancelled || !self.hub.play_active(&play_id) {
+                            self.note_play_stopped(
+                                &device,
+                                &play_id,
+                                total_ms(pushed),
+                                cancelled,
+                                &stream_stop,
+                                &health,
+                            );
+                        } else {
+                            self.note(
+                                "music_delivery_failed",
+                                with_health(
+                                    json!({ "device": device, "play_id": play_id, "sent_ms": total_ms(pushed),
+                                            "cause": { "kind": "device_push_failed", "detail": detail } }),
+                                    &stream_stop,
+                                    &health,
+                                ),
+                            );
+                        }
+                        self.forget(&device, &play_id);
+                        return;
+                    }
                 }
-                pushed += chunk_samples as u64;
-                self.record_progress(&device, &play_id, total_ms(pushed));
             }
         }
     }
 
-    fn push(&self, play_id: &str, seq: &mut u64, chunk: &[i16]) -> Result<(), ()> {
+    fn push(&self, play_id: &str, seq: &mut u64, chunk: &[i16]) -> Result<(), String> {
         let bytes: Vec<u8> = chunk.iter().flat_map(|&s| s.to_le_bytes()).collect();
         let r = self.hub.play_chunk(play_id, *seq, &bytes);
         *seq += 1;
-        r.map_err(|_| ())
+        r
+    }
+
+    /// Contract v0.33: note when a play that had a healthy push lead loses it.
+    /// The lead is audio sent minus wall clock; under a quarter of the budget
+    /// this core is no longer staying ahead of the speaker, so a rebuffer on the
+    /// device follows unless the source recovers.
+    fn observe_lead(
+        &self,
+        device: &str,
+        play_id: &str,
+        ahead_secs: f64,
+        budget_secs: f64,
+        health: &mut PlayHealth,
+    ) {
+        if health.pushed(ahead_secs, budget_secs) {
+            self.note(
+                "music_playback_lead_low",
+                json!({ "device": device, "play_id": play_id,
+                                "lead_ms": (ahead_secs * 1000.0).round() as u64,
+                                "budget_ms": (budget_secs * 1000.0).round() as u64,
+                                "episode": health.lead_low_episodes }),
+            );
+        }
+    }
+
+    /// Who ended a play, read from the session the play belongs to. The cancel
+    /// flag carries no reason, so the session is the fact: a pause keeps the
+    /// session without a play id, a stop removes it, a replacement keeps a
+    /// `Playing` session under a newer play id, and a cancelled turn leaves
+    /// everything in place. Anything else ended on the device or its link.
+    fn play_end_actor(&self, device: &str, play_id: &str, cancelled: bool) -> &'static str {
+        let media = crate::lock_or_recover(&self.media, "music.media");
+        match media.get(device) {
+            None => "stop",
+            Some(s) if s.state == MediaState::Paused => "pause",
+            Some(s) if s.play_id.as_deref() != Some(play_id) => "replaced",
+            Some(_) if cancelled => "turn_cancelled",
+            Some(_) => "device_or_link",
+        }
+    }
+
+    /// `music_play_stopped`: someone ended the play before its stream ran out.
+    fn note_play_stopped(
+        &self,
+        device: &str,
+        play_id: &str,
+        sent_ms: u64,
+        cancelled: bool,
+        stream_stop: &StreamStop,
+        health: &PlayHealth,
+    ) {
+        self.note(
+            "music_play_stopped",
+            with_health(
+                json!({ "device": device, "play_id": play_id, "sent_ms": sent_ms, "cancelled": cancelled,
+                        "cause": { "kind": "ended_by", "detail": self.play_end_actor(device, play_id, cancelled) } }),
+                stream_stop,
+                health,
+            ),
+        );
+    }
+
+    /// The stream failed under a live play: record the cause together with the
+    /// session's health, stop the device, and drop the session.
+    fn fail_stream(
+        &self,
+        device: &str,
+        play_id: &str,
+        kind: &str,
+        cause: Value,
+        sent_ms: u64,
+        stream_stop: &StreamStop,
+        health: &PlayHealth,
+    ) {
+        self.note(
+            kind,
+            with_health(
+                json!({ "device": device, "play_id": play_id, "sent_ms": sent_ms, "cause": cause }),
+                stream_stop,
+                health,
+            ),
+        );
+        if self.hub.play_accepts_output(play_id) {
+            let _ = self.hub.stop(play_id);
+        }
+        self.forget(device, play_id);
     }
 
     /// Natural playback end hook (never called on user stop/cancel/pause):
@@ -605,7 +916,97 @@ impl MusicRuntime {
                 }
             };
             let Some((tracks, next_idx, repeat, expected_epoch, next_cancel)) = next_job else {
-                this.forget(&device, &play_id);
+                // C3 (M-5, 2026-12): a story album ALWAYS advances while a next
+                // episode exists — after a bounded lead-in, with no gap-filling
+                // silence ever pushed. The same epoch guard as the repeat path
+                // refuses the start when a pause/stop/new play happened during
+                // the gap.
+                let story_job = {
+                    let mut controls = crate::lock_or_recover(&this.controls, "music.controls");
+                    let m = crate::lock_or_recover(&this.media, "music.media");
+                    match m.get(&device) {
+                        Some(s)
+                            if s.state == MediaState::Playing
+                                && s.play_id.as_deref() == Some(play_id.as_str()) =>
+                        {
+                            next_story_index(s).map(|next_idx| {
+                                let expected_epoch = this.media_epoch(&device);
+                                let next_cancel =
+                                    Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                let tokens = controls.entry(device.clone()).or_default();
+                                tokens.retain(|t| t.strong_count() != 0);
+                                tokens.push(Arc::downgrade(&next_cancel));
+                                (s.tracks.clone(), next_idx, expected_epoch, next_cancel)
+                            })
+                        }
+                        _ => None,
+                    }
+                };
+                let Some((story_tracks, story_next, story_epoch, story_cancel)) = story_job else {
+                    this.forget(&device, &play_id);
+                    return;
+                };
+                this.retire_playback(&device, &play_id);
+                let story_next_title = story_tracks
+                    .get(story_next)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_default();
+                let story_count = story_tracks.len();
+                let advance_device = device.clone();
+                let advance_prev = play_id.clone();
+                let this = this.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(STORY_ADVANCE_GAP_MS)).await;
+                    if story_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    match this
+                        .play_index_with_repeat_guarded(
+                            advance_device.clone(),
+                            story_tracks,
+                            story_next,
+                            0,
+                            story_cancel,
+                            RepeatMode::Off,
+                            Some((story_epoch, advance_prev.clone())),
+                        )
+                        .await
+                    {
+                        Ok((new_play_id, _, _)) => {
+                            this.note(
+                                "media_story_advance",
+                                json!({
+                                    "device": advance_device,
+                                    "prev_play_id": advance_prev,
+                                    "play_id": new_play_id,
+                                    "index": story_next,
+                                    "tracks": story_count,
+                                    "title": story_next_title,
+                                    "gap_ms": STORY_ADVANCE_GAP_MS,
+                                }),
+                            );
+                        }
+                        Err((code, _)) if code == "CANCELLED" => {
+                            // Interrupted by a concurrent pause/stop/new play
+                            // during the gap: the guarded start refused, so the
+                            // newer session state stands and the record stays
+                            // quiet (the pause/stop wrote its own fact).
+                        }
+                        Err((code, detail)) => {
+                            this.note(
+                                "media_story_advance_failed",
+                                json!({
+                                    "device": advance_device,
+                                    "play_id": advance_prev,
+                                    "index": story_next,
+                                    "code": code,
+                                    "detail": detail,
+                                }),
+                            );
+                            this.forget(&advance_device, &advance_prev);
+                        }
+                    }
+                });
                 return;
             };
             this.retire_playback(&device, &play_id);
@@ -671,13 +1072,220 @@ impl MusicRuntime {
             .map(|s| s.state == MediaState::Playing && s.play_id.as_deref() == Some(play_id))
             .unwrap_or(false)
         {
-            m.remove(device);
+            let removed = m.remove(device);
             self.retire_playback(device, play_id);
             drop(m);
+            // C3: an album that ran to its natural end has nothing left to
+            // resume — the persisted row goes with it. A mid-album exit keeps
+            // the row (the advance task, if it ran, already wrote the next
+            // episode; a failed advance leaves the finished episode, so
+            // 「继续播放」 after a restart replays it from its start instead of
+            // silently dropping the album).
+            if let Some(s) = removed {
+                if s.current().is_some_and(|t| t.source == Source::Story)
+                    && next_story_index(&s).is_none()
+                {
+                    self.story_progress_remove(device);
+                }
+            }
             self.note(
                 "media_session_ended",
                 json!({ "device": device, "play_id": play_id }),
             );
+        }
+    }
+
+    // --- C3: persisted story position (restarts / reconnects) -----------------
+
+    /// The whole persisted map, parsed leniently: a corrupt or foreign row is
+    /// an empty map, never an error the resume path must handle.
+    fn story_progress_all(&self) -> serde_json::Map<String, Value> {
+        self.store
+            .config_get(STORY_PROGRESS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    }
+
+    fn story_progress_remove(&self, device: &str) {
+        // P2-1: the row is one map for all devices — serialize the
+        // read-modify-write so a concurrent `persist_story_session` for a
+        // sibling device cannot clobber this removal (or vice versa).
+        let _guard = crate::lock_or_recover(&self.story_progress_lock, "music.story_progress");
+        let mut map = self.story_progress_all();
+        if map.remove(device).is_some() {
+            let raw = serde_json::to_string(&Value::Object(map)).unwrap_or_default();
+            let _ = self.store.config_set(STORY_PROGRESS_KEY, &raw);
+        }
+    }
+
+    /// Snapshot the CURRENT story session (tracks + episode index + heard
+    /// position) into the store. The tracks carry the album queue, so a resume
+    /// after a restart never re-searches — same rule as an in-memory 「继续」.
+    pub(crate) fn persist_story_session(&self, device: &str) {
+        let entry = {
+            let m = crate::lock_or_recover(&self.media, "music.media");
+            let Some(s) = m.get(device) else {
+                return;
+            };
+            if !s.current().is_some_and(|t| t.source == Source::Story) {
+                return;
+            }
+            json!({
+                "tracks": s.tracks,
+                "index": s.index,
+                "position_ms": s.position_ms,
+                "updated_ms": crate::id::now_ms(),
+            })
+        };
+        // P2-1: the `media` snapshot above is released; serialize the full KV
+        // read-modify-write (`config_get` -> modify -> `config_set`) so a
+        // concurrent remove/persist for another device cannot lose this write
+        // (or be lost by it).
+        let _guard = crate::lock_or_recover(&self.story_progress_lock, "music.story_progress");
+        let mut map = self.story_progress_all();
+        map.insert(device.to_string(), entry);
+        if let Ok(raw) = serde_json::to_string(&Value::Object(map)) {
+            let _ = self.store.config_set(STORY_PROGRESS_KEY, &raw);
+        }
+    }
+
+    /// C3: is there a FRESH persisted story row for `device`? Synchronous and
+    /// cheap (one KV read) so 「继续」 only claims a resume when the row
+    /// actually exists — no bookmark and no row is an honest "nothing to
+    /// resume", never a speculative play that immediately refuses.
+    pub fn story_resume_candidate(&self, device: &str) -> bool {
+        let map = self.story_progress_all();
+        let Some(entry) = map.get(device) else {
+            return false;
+        };
+        let persisted_ms = entry["updated_ms"].as_u64().unwrap_or(0);
+        persisted_ms != 0
+            && crate::id::now_ms().saturating_sub(persisted_ms) <= STORY_PERSIST_TTL_MS
+            && entry["tracks"].as_array().is_some_and(|t| !t.is_empty())
+    }
+
+    /// 「继续播放」 with no live session: resume the persisted story position.
+    /// Bounded by `STORY_PERSIST_TTL_MS` (24 h) and by the binding check the
+    /// stream open already does, so a stale row after a story-svc move fails
+    /// named instead of playing something else. The resume reads from the
+    /// LISTENED position (the row holds the paused heard position, and an
+    /// episode-start row holds 0).
+    pub async fn resume_story_persisted(
+        self: &Arc<Self>,
+        device: &str,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(String, String, String), (String, String)> {
+        let (tracks, index, position_ms, persisted_ms) = {
+            let map = self.story_progress_all();
+            let Some(entry) = map.get(device) else {
+                return Err(("STORY_NO_PERSISTED".into(), "没有还在续播范围的故事".into()));
+            };
+            let tracks: Vec<Track> =
+                match serde_json::from_value::<Vec<Track>>(entry["tracks"].clone()) {
+                    Ok(t) if !t.is_empty() => t,
+                    _ => {
+                        return Err((
+                            "STORY_PERSISTED_CORRUPT".into(),
+                            "故事断点已失效，请重新点播".into(),
+                        ))
+                    }
+                };
+            let index = entry["index"].as_u64().unwrap_or(0) as usize;
+            if index >= tracks.len() {
+                return Err((
+                    "STORY_PERSISTED_CORRUPT".into(),
+                    "故事断点已失效，请重新点播".into(),
+                ));
+            }
+            (
+                tracks,
+                index,
+                entry["position_ms"].as_u64().unwrap_or(0),
+                entry["updated_ms"].as_u64().unwrap_or(0),
+            )
+        };
+        if persisted_ms == 0
+            || crate::id::now_ms().saturating_sub(persisted_ms) > STORY_PERSIST_TTL_MS
+        {
+            return Err(("STORY_PERSISTED_EXPIRED".into(), "故事断点已过期".into()));
+        }
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(("CANCELLED".into(), "播放已撤销".into()));
+        }
+        self.register_control(device, cancel.clone());
+        let track = tracks.get(index).cloned().ok_or((
+            "STORY_PERSISTED_CORRUPT".into(),
+            "故事断点已失效".to_string(),
+        ))?;
+        let title = track.title.clone();
+        self.note(
+            "media_story_resume_persisted_start",
+            json!({ "device": device, "index": index, "position_ms": position_ms,
+                    "title": title, "persisted_age_ms": crate::id::now_ms().saturating_sub(persisted_ms) }),
+        );
+        let (play_id, _evidence, detail) = self
+            .play_index_with_repeat(
+                device.to_string(),
+                tracks,
+                index,
+                position_ms,
+                cancel,
+                RepeatMode::Off,
+            )
+            .await?;
+        Ok((play_id, title, detail))
+    }
+
+    /// C3: auto-resume the media a WAKE paused once the interaction session
+    /// has ended cleanly. One-shot: the takeover marker is consumed under the
+    /// media lock, so a raced second call is a named no-op. An explicit
+    /// 暂停播放 session, a stopped session, and a device that started playing
+    /// again all decline here — the owner rule (explicit stop and retreat
+    /// NEVER resume) is structural: those paths discard the session whole.
+    pub async fn auto_resume_takeover_paused(self: &Arc<Self>, device: &str, why: &str) {
+        // One-shot: the takeover marker is consumed first, so a raced second
+        // call is a named no-op. The session must still be PAUSED — a new play
+        // or a stop already answered for it.
+        let marker =
+            crate::lock_or_recover(&self.takeover_pauses, "music.takeover_pauses").remove(device);
+        let Some(pause_ms) = marker else {
+            return;
+        };
+        let session = {
+            let m = crate::lock_or_recover(&self.media, "music.media");
+            let Some(s) = m.get(device).filter(|s| s.state == MediaState::Paused) else {
+                return;
+            };
+            s.clone()
+        };
+        let title = session
+            .current()
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        match self
+            .control_with_cancel(device, "resume", None, cancel, None)
+            .await
+        {
+            Ok(out) => {
+                self.note(
+                    "media_takeover_auto_resumed",
+                    json!({ "device": device, "why": why, "title": title,
+                            "position_ms": session.position_ms,
+                            "paused_ms": crate::id::now_ms().saturating_sub(pause_ms),
+                            "detail": out.detail }),
+                );
+            }
+            Err(e) => {
+                self.note(
+                    "media_takeover_auto_resume_failed",
+                    json!({ "device": device, "why": why, "title": title,
+                            "error": e.to_string() }),
+                );
+            }
         }
     }
 
@@ -853,6 +1461,21 @@ impl MusicRuntime {
             this.bump_media_epoch(device);
             (title, heard, play_id)
         };
+        // C3: only a WAKE takeover pause may auto-resume when the interaction
+        // session later ends cleanly. An explicit 暂停播放 (why = the person's
+        // word or the tool) clears the marker — the person's hold is never
+        // resumed on its own.
+        let takeover = why == "wake_takeover" || why == "wake_takeover_retry";
+        if takeover {
+            crate::lock_or_recover(&this.takeover_pauses, "music.takeover_pauses")
+                .insert(device.to_string(), crate::id::now_ms());
+        } else {
+            crate::lock_or_recover(&this.takeover_pauses, "music.takeover_pauses").remove(device);
+        }
+        // C3: the pause is the moment the listened position is stable — the
+        // story position row updates here, so a restart resumes from what was
+        // actually heard, not from the buffered-ahead position.
+        this.persist_story_session(device);
         let rx = play_id
             .as_deref()
             .map(|p| this.hub.stop_and_wait(p))
@@ -941,6 +1564,18 @@ impl MusicRuntime {
         let session = media.remove(device)?;
         if let Some(id) = session.play_id.as_deref() {
             self.retire_playback(device, id);
+        }
+        // C3: a DISCARD is terminal (停止播放 / 退下) — the persisted story
+        // row and the takeover marker go with the session, so a later 「继续」
+        // starts fresh instead of un-stopping what the person ended (owner
+        // rule 2026-12).
+        crate::lock_or_recover(&self.takeover_pauses, "music.takeover_pauses").remove(device);
+        let story_source = session.current().is_some_and(|t| t.source == Source::Story);
+        // P2-1: release the `media` lock BEFORE the story-progress KV write —
+        // the store critical section never runs under the session map lock.
+        drop(media);
+        if story_source {
+            self.story_progress_remove(device);
         }
         Some((
             session
@@ -1784,5 +2419,88 @@ mod tests {
             "没有活动播放；仅更新本地会话，没有设备停稳回执"
         );
         assert!(!paused_ghost.detail.contains("停止请求已发出"));
+    }
+
+    fn story_paused_at(updated_ms: u64) -> MediaSession {
+        MediaSession {
+            tracks: vec![Track {
+                source: Source::Story,
+                id: "ep-3".into(),
+                title: "睡前故事".into(),
+                artist: "story-svc".into(),
+                binding: "story".into(),
+            }],
+            index: 0,
+            state: MediaState::Paused,
+            position_ms: 4_000,
+            play_id: None,
+            started_ms: updated_ms,
+            base_ms: 0,
+            updated_ms,
+            repeat: RepeatMode::Off,
+        }
+    }
+
+    /// P2-1 regression: the persisted story row is ONE map for every device.
+    /// Two threads racing its read-modify-write critical sections (a pause
+    /// persisting one device while a stop removes another) must never lose a
+    /// sibling device's update: the final map is a complete outcome — both
+    /// rows, or the surviving device's row after the terminal removal.
+    #[test]
+    fn racing_story_persist_and_remove_never_loses_a_sibling_device_row() {
+        let music = runtime();
+        let now = crate::id::now_ms();
+        for dev in ["dev-a", "dev-b"] {
+            music.seed_media_session_for_test(dev, story_paused_at(now));
+        }
+        let rounds = 40u32;
+
+        // Phase 1 — insert vs insert: racing persists must leave BOTH rows.
+        let m1 = music.clone();
+        let t1 = std::thread::spawn(move || {
+            for i in 0..rounds {
+                m1.seed_media_session_for_test("dev-a", story_paused_at(now + i as u64));
+                m1.persist_story_session("dev-a");
+            }
+        });
+        let m2 = music.clone();
+        let t2 = std::thread::spawn(move || {
+            for i in 0..rounds {
+                m2.seed_media_session_for_test("dev-b", story_paused_at(now + i as u64));
+                m2.persist_story_session("dev-b");
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let map = music.story_progress_all();
+        assert!(
+            map.contains_key("dev-a") && map.contains_key("dev-b"),
+            "lost update: racing persists must leave BOTH rows, got {map:?}"
+        );
+
+        // Phase 2 — remove vs persist: the terminal removal takes effect, but
+        // it must never resurrect a stale map that drops dev-a's row.
+        let m3 = music.clone();
+        let t3 = std::thread::spawn(move || {
+            for i in 0..rounds {
+                m3.seed_media_session_for_test("dev-a", story_paused_at(now + i as u64));
+                m3.persist_story_session("dev-a");
+            }
+        });
+        let m4 = music.clone();
+        let t4 = std::thread::spawn(move || {
+            m4.story_progress_remove("dev-b");
+        });
+        t3.join().unwrap();
+        t4.join().unwrap();
+        let map = music.story_progress_all();
+        assert!(
+            map.contains_key("dev-a"),
+            "lost update: dev-a's persisted row must survive the sibling remove, got {map:?}"
+        );
+        assert!(
+            !map.contains_key("dev-b"),
+            "terminal remove must keep dev-b gone, got {map:?}"
+        );
     }
 }

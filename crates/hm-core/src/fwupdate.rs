@@ -76,7 +76,7 @@ impl SlotLayout {
         // kernel does not implement (AArch64 291 / AArch32 397). Every call
         // costs a full register dump on console=ttyMT0, and a burst of them
         // blows the audio SPI 100 ms transfer timeout — the P0 reset chain
-        // (gateway docs/d/p0-watchdog-resets-20261109.md). This endpoint is
+        // (the gateway P0 watchdog-reset chain measurement). This endpoint is
         // user-triggered (diagnostics page), so it must not be a landmine.
         let mut file = std::fs::File::open(&path).ok()?;
         let size = std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)).ok()?;

@@ -209,6 +209,7 @@ impl OutboundSender {
             | CoreFrame::TimeSet { .. }
             | CoreFrame::Stop { .. }
             | CoreFrame::MuteSet { .. }
+            | CoreFrame::BluetoothSet { .. }
             | CoreFrame::VolumeSet { .. }
             | CoreFrame::ModeSet { .. }
             | CoreFrame::MicSession { .. }
@@ -1464,12 +1465,15 @@ impl DeviceHub {
 
     /// R1j/P1: hand the compiled keyword file to the device gateway, which
     /// owns asset validation/write/restart. The receipt arrives later.
+    /// `intents` is the deployed word→intent map (contract v0.33); pass an
+    /// empty slice to a gateway that did not declare `KWS_INTENTS_CAPABILITY`.
     pub fn kws_deploy(
         &self,
         device: &str,
         keywords: &str,
         retreat_words: &[String],
         intents_hash: &str,
+        intents: &[(String, String)],
         threshold: Option<f32>,
         score: Option<f32>,
     ) -> Result<(), String> {
@@ -1480,6 +1484,7 @@ impl DeviceHub {
                 keywords: keywords.into(),
                 retreat_words: retreat_words.to_vec(),
                 intents_hash: intents_hash.into(),
+                intents: intents.to_vec(),
                 threshold,
                 score,
             },
@@ -1604,6 +1609,24 @@ impl DeviceHub {
             .values()
             .filter(|d| d.online)
             .count()
+    }
+
+    /// Device ids currently online across all live gateway connections.
+    pub fn online_device_ids(&self) -> Vec<String> {
+        self.lock_state()
+            .devices
+            .iter()
+            .filter(|(_, d)| d.online)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Last announced `profile_version` for `device`, if any.
+    pub fn device_profile_version(&self, device: &str) -> Option<String> {
+        self.lock_state()
+            .devices
+            .get(device)
+            .and_then(|d| d.profile_version.clone())
     }
 
     /// True if `profile_version` identifies a portable/mobile gateway that sits
@@ -1944,6 +1967,15 @@ impl DeviceHub {
                         "volume": d.volume,
                         "volume_at_ms": d.volume_at_ms,
                         "volume_seq": d.volume_seq,
+                        "bluetooth": d.bluetooth.as_ref().map(|bt| json!({
+                            "enabled": bt.enabled,
+                            "connected": bt.connected,
+                            "peer_name": bt.peer_name,
+                            "discoverable": bt.discoverable,
+                            "source": bt.source,
+                            "at_ms": bt.at_ms,
+                            "seq": bt.seq,
+                        })),
                         "aec_state": match d.aec_enabled {
                             Some(true) => "enabled",
                             Some(false) => "disabled",

@@ -74,6 +74,7 @@ mod tests {
                     volume: None,
                     volume_at_ms: None,
                     volume_seq: 0,
+                    bluetooth: None,
                     aec_enabled: None,
                     aec_tail_ms: None,
                     aec_tail_samples: None,
@@ -167,6 +168,7 @@ mod tests {
                         volume: None,
                         volume_at_ms: None,
                         volume_seq: 0,
+                        bluetooth: None,
                         aec_enabled: None,
                         aec_tail_ms: None,
                         aec_tail_samples: None,
@@ -545,6 +547,7 @@ mod d0_source_tests {
                 volume: None,
                 volume_at_ms: None,
                 volume_seq: 0,
+                bluetooth: None,
                 aec_enabled: None,
                 aec_tail_ms: None,
                 aec_tail_samples: None,
@@ -590,6 +593,7 @@ mod d0_source_tests {
             keyword: kw.into(),
             fed_ms: Some(800),
             self_heard: false,
+            class: None,
             rms_dbfs: Some(-24.0),
             lag_ms: Some(12),
             origin: InputOrigin::Legacy,
@@ -743,6 +747,7 @@ mod d0_source_tests {
                     volume: None,
                     volume_at_ms: None,
                     volume_seq: 0,
+                    bluetooth: None,
                     aec_enabled: None,
                     aec_tail_ms: None,
                     aec_tail_samples: None,
@@ -849,6 +854,7 @@ mod d0_source_tests {
                     volume: None,
                     volume_at_ms: None,
                     volume_seq: 0,
+                    bluetooth: None,
                     aec_enabled: None,
                     aec_tail_ms: None,
                     aec_tail_samples: None,
@@ -1063,6 +1069,7 @@ mod d0_source_tests {
                     volume: None,
                     volume_at_ms: None,
                     volume_seq: 0,
+                    bluetooth: None,
                     aec_enabled: None,
                     aec_tail_ms: None,
                     aec_tail_samples: None,
@@ -1721,6 +1728,7 @@ mod d0_source_tests {
                     volume: None,
                     volume_seq: 0,
                     volume_at_ms: None,
+                    bluetooth: None,
                     aec_enabled: None,
                     aec_tail_ms: None,
                     aec_tail_samples: None,
@@ -1777,6 +1785,239 @@ mod d0_source_tests {
             events.iter().any(|e| e["kind"] == "display_image")
                 && events.iter().any(|e| e["kind"] == "dismiss_image"),
             "successful display_image/dismiss_image must record audit events: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bluetooth_set_capability_gate_and_correlated_receipt() {
+        let hub = DeviceHub::new();
+        let (tx, mut rx) = outbound::outbound_channel();
+        {
+            let mut st = hub.lock_state();
+            st.connections.insert(
+                1,
+                ConnSlot {
+                    gateway: "android-gw".into(),
+                    gateway_version: Some("2.5.2".into()),
+                    protocol_operating: 2,
+                    outbound: tx,
+                    devices: std::collections::HashSet::from([
+                        "speaker-bt".into(),
+                        "speaker-plain".into(),
+                    ]),
+                    peer_addr: None,
+                    authenticated: true,
+                    retirement: None,
+                },
+            );
+            st.device_to_conn.insert("speaker-bt".into(), 1);
+            st.device_to_conn.insert("speaker-plain".into(), 1);
+            st.devices.insert(
+                "speaker-bt".into(),
+                DeviceSlot {
+                    descriptor: HelloDevice {
+                        stable_id: "speaker-bt".into(),
+                        model: "smart-speaker".into(),
+                        firmware: Some("2.5.2".into()),
+                        capabilities: vec!["audio_out".into(), "bluetooth_sink".into()],
+                        audio_profile: "android-v2".into(),
+                        wifi_ssid: None,
+                    },
+                    online: true,
+                    generation: 1,
+                    last_seq: 0,
+                    volume: None,
+                    volume_seq: 0,
+                    volume_at_ms: None,
+                    bluetooth: None,
+                    aec_enabled: None,
+                    aec_tail_ms: None,
+                    aec_tail_samples: None,
+                    aec_sample_rate: None,
+                    aec_provenance: None,
+                    profile_version: None,
+                    echo_health: None,
+                    echo_degraded_ms: None,
+                    echo_health_reason: None,
+                    gateway_boot_id: None,
+                    capability_fingerprint: None,
+                    state_revision: None,
+                    config_blocks: HashMap::new(),
+                    northbound: None,
+                    active_kws_generation: None,
+                    reserved_loopback: false,
+                    reserved_authenticated: true,
+                    last_unauth_lan: false,
+                },
+            );
+            st.devices.insert(
+                "speaker-plain".into(),
+                DeviceSlot {
+                    descriptor: HelloDevice {
+                        stable_id: "speaker-plain".into(),
+                        model: "basic-speaker".into(),
+                        firmware: Some("1.0.0".into()),
+                        capabilities: vec!["audio_out".into()],
+                        audio_profile: "dot2".into(),
+                        wifi_ssid: None,
+                    },
+                    online: true,
+                    generation: 1,
+                    last_seq: 0,
+                    volume: None,
+                    volume_seq: 0,
+                    volume_at_ms: None,
+                    bluetooth: None,
+                    aec_enabled: None,
+                    aec_tail_ms: None,
+                    aec_tail_samples: None,
+                    aec_sample_rate: None,
+                    aec_provenance: None,
+                    profile_version: None,
+                    echo_health: None,
+                    echo_degraded_ms: None,
+                    echo_health_reason: None,
+                    gateway_boot_id: None,
+                    capability_fingerprint: None,
+                    state_revision: None,
+                    config_blocks: HashMap::new(),
+                    northbound: None,
+                    active_kws_generation: None,
+                    reserved_loopback: false,
+                    reserved_authenticated: true,
+                    last_unauth_lan: false,
+                },
+            );
+        }
+
+        // Device without `bluetooth_sink` capability is refused up front.
+        let err = hub
+            .bluetooth_set("speaker-plain", true)
+            .expect_err("plain speaker must reject bluetooth_set");
+        assert!(err.contains("bluetooth_sink"), "unexpected err: {err}");
+
+        // Device with `bluetooth_sink` emits Control-tier BluetoothSet and resolves on correlated receipt.
+        let hub_clone = hub.clone();
+        let toggle_task = tokio::spawn(async move {
+            hub_clone
+                .set_bluetooth_confirmed("speaker-bt", false, std::time::Duration::from_secs(2))
+                .await
+        });
+
+        let frame = rx.recv().await.expect("expected BluetoothSet frame");
+        let task_id = match frame {
+            CoreFrame::BluetoothSet {
+                task_id,
+                device,
+                enabled,
+            } => {
+                assert_eq!(device, "speaker-bt");
+                assert!(!enabled);
+                task_id
+            }
+            other => panic!("expected BluetoothSet, got {other:?}"),
+        };
+
+        // Uncorrelated boot/hardware frame (task_id=None) updates snapshot but does NOT resolve pending waiter.
+        hub.handle_frame(
+            1,
+            GatewayFrame::BluetoothState {
+                device: "speaker-bt".into(),
+                ts: 100,
+                seq: 1,
+                enabled: true,
+                connected: false,
+                peer_name: String::new(),
+                discoverable: true,
+                source: "device_boot".into(),
+                task_id: None,
+            },
+        );
+        // Correlated receipt settles the waiter.
+        hub.handle_frame(
+            1,
+            GatewayFrame::BluetoothState {
+                device: "speaker-bt".into(),
+                ts: 101,
+                seq: 2,
+                enabled: false,
+                connected: false,
+                peer_name: String::new(),
+                discoverable: false,
+                source: "core_set".into(),
+                task_id: Some(task_id.clone()),
+            },
+        );
+
+        let res = toggle_task
+            .await
+            .unwrap()
+            .expect("expected confirmed result");
+        assert_eq!(res["applied"], json!(true));
+        assert_eq!(res["stage"], json!("device_confirmed"));
+        assert_eq!(res["enabled"], json!(false));
+        assert_eq!(res["source"], json!("core_set"));
+        assert_eq!(res["task_id"], json!(task_id));
+
+        let snap = hub.snapshot();
+        let dev = snap["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["stable_id"] == json!("speaker-bt"))
+            .unwrap();
+        assert_eq!(dev["bluetooth"]["enabled"], json!(false));
+        assert_eq!(dev["bluetooth"]["source"], json!("core_set"));
+
+        // Timeout must clean up the pending waiter so st.pending never leaks.
+        let timed_out = hub
+            .set_bluetooth_confirmed("speaker-bt", true, std::time::Duration::from_millis(20))
+            .await
+            .expect("timeout returns Ok(stage=unknown)");
+        assert_eq!(timed_out["applied"], json!(false));
+        assert_eq!(timed_out["stage"], json!("unknown"));
+        let timed_out_tid = timed_out["task_id"].as_str().unwrap();
+        assert!(
+            !hub.lock_state().pending.contains_key(timed_out_tid),
+            "timed-out bluetooth_set must remove pending waiter {timed_out_tid}"
+        );
+
+        // BluetoothTool edge cases: non-boolean `enabled` -> BAD_ARGS; connected without peer_name -> 已连接.
+        hub.handle_frame(
+            1,
+            GatewayFrame::BluetoothState {
+                device: "speaker-bt".into(),
+                ts: 102,
+                seq: 3,
+                enabled: true,
+                connected: true,
+                peer_name: String::new(),
+                discoverable: false,
+                source: "hardware".into(),
+                task_id: None,
+            },
+        );
+        let store = std::sync::Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let rt = crate::tool::management::ManagementRuntime::new(store.clone(), hub.clone());
+        let tool = crate::tool::management::BluetoothTool::new(rt);
+        let ctx = crate::tool::ToolCtx::new(
+            "task-bt-edge",
+            "call-bt-edge",
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .with_provenance(Some("speaker-bt".into()), None);
+        let bad = crate::tool::Tool::execute(&tool, json!({ "enabled": "on" }), &ctx).await;
+        assert_eq!(bad.status, crate::tool::ToolStatus::Failed);
+        assert_eq!(bad.error.unwrap().code, crate::tool::management::BAD_ARGS);
+        let queried = crate::tool::Tool::execute(&tool, json!({}), &ctx).await;
+        assert_eq!(queried.status, crate::tool::ToolStatus::Completed);
+        let answer = queried.result.unwrap()["rendered_answer"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            answer.contains("已连接") && !answer.contains("等待连接"),
+            "connected Bluetooth with empty peer_name must report connected: {answer}"
         );
     }
 }

@@ -53,6 +53,7 @@ fn config_v2_and_keyword_frames_round_trip() {
         keyword: "你好小智".into(),
         fed_ms: Some(320),
         self_heard: false,
+        class: None,
         rms_dbfs: Some(-28.0),
         lag_ms: Some(12),
         bundle_id: Some("bundle-1".into()),

@@ -28,7 +28,7 @@ mod services;
 mod shared_memory;
 mod weather;
 
-pub use audio::{AudioEqConfig, EqBandCfg, AUDIO_CURVES, AUDIO_EQ_KEY, VOICING_REF};
+pub use audio::{AudioEqConfig, AudioEqSource, EqBandCfg, AUDIO_CURVES, AUDIO_EQ_KEY, VOICING_REF};
 pub use endpoint::{
     valid_home_endpoint, valid_home_endpoint_with, valid_music_endpoint, valid_music_endpoint_with,
     valid_news_endpoint, valid_public_endpoint, valid_weather_endpoint,
@@ -61,7 +61,8 @@ pub use personal::{
     LEARNING_TOKEN_SECRET, RADIO_KEY, RADIO_TOKEN_SECRET, STORY_KEY, STORY_TOKEN_SECRET,
 };
 pub use profile::{
-    DeviceLedConfig, UnitAcousticProfile, DEVICE_LED_CONFIGS_KEY, UNIT_ACOUSTIC_PROFILES_KEY,
+    DeviceLedConfig, UnitAcousticProfile, DEVICE_AUDIO_EQS_KEY, DEVICE_LED_CONFIGS_KEY,
+    UNIT_ACOUSTIC_PROFILES_KEY,
 };
 pub use realtime::{
     RealtimeConfig, RealtimeProviderKind, DEFAULT_REALTIME_IDLE_TIMEOUT_SECS,
@@ -70,8 +71,9 @@ pub use realtime::{
     REALTIME_KEY,
 };
 pub use reflex::{
-    compile_keywords, default_reflex_words, reflex_intent_map, reflex_label_matches, reflex_tokens,
-    reflex_warnings, ReflexConfig, ReflexIntent, ReflexWord, REFLEX_KEY,
+    compile_keywords, default_reflex_words, reflex_intent_map, reflex_intent_pairs,
+    reflex_label_matches, reflex_tokens, reflex_warnings, ReflexConfig, ReflexIntent, ReflexWord,
+    REFLEX_KEY,
 };
 pub use runtime::RuntimeServices;
 pub use search::{
@@ -920,12 +922,26 @@ impl ConfigService {
     }
 
     /// R1j/P1: the device-side reflex vocabulary (one source for the spotter).
-    /// The output tone, or the 2026-11-14 default (EchoMuse voicing plus the
-    /// taste EQ chosen on the device) when nothing has been saved.
+    /// The output tone, or the active hardware profile default (`echomuse` on
+    /// Dot2/default, `"off"` original-sound passthrough on `phicomm-r1`) when
+    /// nothing has been saved.
     pub fn audio_eq(&self) -> Result<AudioEqConfig> {
+        Ok(self
+            .stored_audio_eq()?
+            .unwrap_or_else(|| self.store.runtime_profile().default_audio_eq()))
+    }
+
+    /// The stored HOUSEHOLD row only, when one exists. `audio_eq()` merges
+    /// this with the profile default; the per-device resolver needs the
+    /// distinction to label the source honestly.
+    pub fn stored_audio_eq(&self) -> Result<Option<AudioEqConfig>> {
         match self.store.config_get(AUDIO_EQ_KEY)? {
-            Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or_default()),
-            None => Ok(AudioEqConfig::default()),
+            Some(raw) => {
+                Ok(Some(serde_json::from_str(&raw).unwrap_or_else(|_| {
+                    self.store.runtime_profile().default_audio_eq()
+                })))
+            }
+            None => Ok(None),
         }
     }
 
@@ -1176,6 +1192,39 @@ pub fn append_history(
         )?;
         Ok(())
     })
+}
+
+/// C2 slice 2: which tone applies to ONE device, and where it came from.
+///
+/// Precedence (owner decision 2026-12-04, `console-and-eq.md` §2.7 PR2 +
+/// §2.8): the device's own override wins; an LX06/Android-class device then
+/// falls to its class default (original-sound passthrough — measured
+/// acoustics are not copied across models, so the household row never
+/// reaches such a device unless the unit carries its own entry); a
+/// standard (Dot2-class) device follows the stored household row and then
+/// the hardware-profile default.
+pub fn resolve_device_audio_eq(
+    device_override: Option<AudioEqConfig>,
+    stored_node: Option<AudioEqConfig>,
+    class: crate::voice::DeviceKwsClass,
+    profile_default: &AudioEqConfig,
+) -> (AudioEqConfig, AudioEqSource) {
+    if let Some(cfg) = device_override {
+        return (cfg, AudioEqSource::Device);
+    }
+    match class {
+        crate::voice::DeviceKwsClass::Lx06 | crate::voice::DeviceKwsClass::Android => (
+            AudioEqConfig::class_default(class, profile_default),
+            AudioEqSource::ClassDefault,
+        ),
+        crate::voice::DeviceKwsClass::Standard => match stored_node {
+            Some(cfg) => (cfg, AudioEqSource::Node),
+            None => (
+                AudioEqConfig::class_default(class, profile_default),
+                AudioEqSource::ProfileDefault,
+            ),
+        },
+    }
 }
 
 /// Default DeepSeek base URL. Honors `DEEPSEEK_BASE_URL` when set (the
@@ -1601,5 +1650,148 @@ mod token_tests {
         off_bad_band.curve = "off".into();
         off_bad_band.bands[0].freq = 5.0;
         assert!(off_bad_band.validate().unwrap_err().contains("freq"));
+    }
+
+    #[test]
+    fn phicomm_r1_profile_defaults_config_audio_eq_to_off_and_remains_toggleable() {
+        let store = std::sync::Arc::new(
+            crate::store::Store::open_in_memory_with_profile(
+                &crate::profile::RuntimeProfile::PhicommR1,
+            )
+            .unwrap(),
+        );
+        let cfg = super::ConfigService::new(store);
+        let initial = cfg.audio_eq().unwrap();
+        assert_eq!(initial.curve, "off");
+        assert_eq!(initial.bands.len(), 3);
+
+        // User can explicitly enable EQ later and switch back to passthrough.
+        let enabled = cfg
+            .save_audio_eq(
+                super::AudioEqConfig {
+                    curve: "echomuse".into(),
+                    bands: initial.bands.clone(),
+                },
+                "console",
+            )
+            .unwrap();
+        assert_eq!(enabled.curve, "echomuse");
+        assert_eq!(cfg.audio_eq().unwrap().curve, "echomuse");
+
+        cfg.save_audio_eq(super::AudioEqConfig::passthrough(), "console")
+            .unwrap();
+        assert_eq!(cfg.audio_eq().unwrap().curve, "off");
+    }
+
+    /// C2 slice 2: the per-device tone resolution order — the device's own
+    /// override wins; an LX06/Android-class device falls to passthrough even
+    /// when a household row is stored (measured acoustics are not copied
+    /// across models); a standard (Dot2-class) device follows the household
+    /// row and then the profile default.
+    #[test]
+    fn per_device_audio_eq_resolution_order() {
+        use crate::voice::DeviceKwsClass;
+        let dot2_default = super::AudioEqConfig::default();
+        let household_row = super::AudioEqConfig {
+            curve: "official".into(),
+            bands: vec![],
+        };
+        let override_cfg = super::AudioEqConfig::passthrough();
+
+        // Override wins for ANY class.
+        let (cfg, source) = super::resolve_device_audio_eq(
+            Some(override_cfg.clone()),
+            Some(household_row.clone()),
+            DeviceKwsClass::Lx06,
+            &dot2_default,
+        );
+        assert_eq!(source, super::AudioEqSource::Device);
+        assert_eq!(cfg, override_cfg);
+
+        // LX06: the class default (passthrough) beats the stored household row.
+        let (cfg, source) = super::resolve_device_audio_eq(
+            None,
+            Some(household_row.clone()),
+            DeviceKwsClass::Lx06,
+            &dot2_default,
+        );
+        assert_eq!(source, super::AudioEqSource::ClassDefault);
+        assert_eq!(cfg.curve, "off");
+
+        // Android-class: same passthrough default.
+        let (cfg, source) = super::resolve_device_audio_eq(
+            None,
+            Some(household_row.clone()),
+            DeviceKwsClass::Android,
+            &dot2_default,
+        );
+        assert_eq!(source, super::AudioEqSource::ClassDefault);
+        assert_eq!(cfg.curve, "off");
+
+        // Standard (Dot2-class): the stored household row applies.
+        let (cfg, source) = super::resolve_device_audio_eq(
+            None,
+            Some(household_row.clone()),
+            DeviceKwsClass::Standard,
+            &dot2_default,
+        );
+        assert_eq!(source, super::AudioEqSource::Node);
+        assert_eq!(cfg, household_row);
+
+        // Standard with nothing stored: the hardware profile default.
+        let (cfg, source) =
+            super::resolve_device_audio_eq(None, None, DeviceKwsClass::Standard, &dot2_default);
+        assert_eq!(source, super::AudioEqSource::ProfileDefault);
+        assert_eq!(cfg, dot2_default);
+    }
+
+    /// C2 slice 2: save/clear of a per-device override persists into the
+    /// `device_audio_eqs` map and records `device_audio` history rows.
+    #[test]
+    fn device_audio_eq_save_and_clear_write_history() {
+        // This module predates the audio tests and only imports
+        // `reflex_tokens`, so the service is built locally instead of via the
+        // `tests` module helper.
+        let s = super::ConfigService::new(std::sync::Arc::new(
+            crate::store::Store::open_in_memory().unwrap(),
+        ));
+        let cfg = super::AudioEqConfig {
+            curve: "rui".into(),
+            bands: vec![],
+        };
+        let saved = s
+            .save_device_audio_eq("dot2-d", cfg.clone(), "console")
+            .unwrap();
+        assert_eq!(saved, cfg);
+        assert_eq!(s.device_audio_eq("dot2-d").unwrap(), Some(cfg.clone()));
+        assert_eq!(s.device_audio_eqs().unwrap().len(), 1);
+
+        // Validation is shared with the household layer.
+        let bad = s.save_device_audio_eq(
+            "dot2-d",
+            super::AudioEqConfig {
+                curve: "loud".into(),
+                bands: vec![],
+            },
+            "console",
+        );
+        assert!(bad.is_err(), "an unknown curve must be refused");
+        assert_eq!(s.device_audio_eq("dot2-d").unwrap(), Some(cfg));
+
+        s.clear_device_audio_eq("dot2-d", "console").unwrap();
+        assert_eq!(s.device_audio_eq("dot2-d").unwrap(), None);
+
+        // Clearing a missing entry is a no-op.
+        s.clear_device_audio_eq("dot2-d", "console").unwrap();
+
+        let rows = s
+            .store
+            .with(|c| {
+                let mut stmt = c.prepare("SELECT scope, COUNT(*) FROM config_history WHERE scope='device_audio' GROUP BY scope")?;
+                let n = stmt.query_row([], |r| r.get::<_, i64>(1))?;
+                Ok(n)
+            })
+            .unwrap();
+        assert_eq!(rows, 2, "one save and one clear must be recorded: {rows}");
     }
 }

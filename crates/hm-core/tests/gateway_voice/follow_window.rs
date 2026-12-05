@@ -53,6 +53,7 @@ async fn a_failed_bare_wake_ack_is_not_reported_as_heard() {
         keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -167,6 +168,7 @@ async fn media_takeover_acks_without_waiting_for_asr() {
         keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -720,6 +722,7 @@ async fn asr_wake_fallback_off_still_transcribes_after_a_keyword_wake() {
         keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -909,6 +912,97 @@ async fn the_output_tone_is_pushed_on_connect_and_on_save() {
         .await
         .unwrap();
     assert_eq!(bad.status(), 400);
+}
+
+/// C2 PR1 truthfulness: an ESP32-like legacy descriptor (`audio_in`,
+/// `audio_out`, `play_stream`, `remote_mute`) has no audio-EQ capability of
+/// either name and its firmware ignores the legacy AudioEq frame entirely.
+/// The core must not send the tone on connect, and a save must answer
+/// `saved_not_applied` with the honest reason instead of an "applied" that
+/// changed no speaker.
+#[tokio::test]
+async fn a_device_without_an_eq_capability_is_never_sent_the_tone() {
+    let (base, _state, gw) =
+        spawn_app_with_gateway_hello(FakeLlm::new(vec![]), esp32_like_hello()).await;
+
+    // On connect: no legacy AudioEq frame may reach it.
+    expect_no_audio_eq(&gw, 400).await;
+
+    // A console save persists, but nothing can take it.
+    let put: Value = reqwest::Client::new()
+        .put(format!("{base}/api/v0/config/audio"))
+        .json(&json!({ "curve": "echomuse" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put["state"], "saved_not_applied", "{put}");
+    assert_eq!(put["reason"], "no_eq_capable_device", "{put}");
+    assert_eq!(put["sent"], json!([]), "{put}");
+    assert_eq!(
+        put["curve"], "echomuse",
+        "the save itself must persist: {put}"
+    );
+    // And the push must not have gone out on the wire either.
+    expect_no_audio_eq(&gw, 300).await;
+
+    // The stored value is what GET reports even when nothing can play it.
+    let got: Value = reqwest::get(format!("{base}/api/v0/config/audio"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["curve"], "echomuse");
+}
+
+/// C2 PR1 truthfulness in a mixed household: the EQ-capable Dot2 still gets
+/// the tone on connect and on save, while the ESP32-like device on its own
+/// gateway connection never sees an AudioEq frame.
+#[tokio::test]
+async fn a_mixed_household_delivers_the_tone_only_to_the_eq_capable_device() {
+    let (base, _state, gw) = spawn_app_with_gateway(FakeLlm::new(vec![])).await;
+
+    // The EQ-capable device receives the persisted curve on connect.
+    let f = gw.until(|f| matches!(f, CoreFrame::AudioEq { .. })).await;
+    let CoreFrame::AudioEq { curve, .. } = f else {
+        unreachable!()
+    };
+    assert_eq!(curve, "echomuse");
+
+    // A second household gateway joins: an ESP32-like descriptor without any
+    // audio-EQ capability, on its own connection.
+    let st: Value = reqwest::get(format!("{base}/api/v0/status"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let addr = st["gateway"]["bind_addr"].as_str().unwrap().to_string();
+    let port: u16 = addr.rsplit(':').next().unwrap().parse().unwrap();
+    let esp32 = connect_fake_gateway_hello(port, esp32_like_hello()).await;
+    expect_no_audio_eq(&esp32, 400).await;
+
+    // A console save is delivered to the capable device only.
+    let put: Value = reqwest::Client::new()
+        .put(format!("{base}/api/v0/config/audio"))
+        .json(&json!({ "curve": "echomuse" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put["state"], "applied", "{put}");
+    assert_eq!(put["sent"], json!(["dot2-d"]), "{put}");
+    let f = gw.until(|f| matches!(f, CoreFrame::AudioEq { .. })).await;
+    let CoreFrame::AudioEq { curve, .. } = f else {
+        unreachable!()
+    };
+    assert_eq!(curve, "echomuse");
+    expect_no_audio_eq(&esp32, 300).await;
 }
 
 /// reminder.set speaks the CORE-computed time (the tool's authoritative
@@ -1116,6 +1210,7 @@ async fn a_continue_without_a_bookmark_does_not_claim_a_resume() {
         keyword: "继续播放".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -1316,6 +1411,7 @@ async fn a_retreat_keyword_closes_an_idle_device_and_says_so() {
         keyword: "停止播放".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -1364,6 +1460,7 @@ async fn a_retreat_keyword_closes_an_idle_device_and_says_so() {
         keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -1384,6 +1481,7 @@ async fn a_retreat_keyword_closes_an_idle_device_and_says_so() {
         keyword: "停止播放".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -1616,6 +1714,7 @@ async fn disabled_follow_window_still_admits_keyword_first_question_then_closes(
         keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -1727,6 +1826,7 @@ async fn disabled_follow_window_resumed_answer_closes_after_playback() {
         keyword: "你好小瑞".into(),
         fed_ms: None,
         self_heard: false,
+        class: None,
         rms_dbfs: None,
         lag_ms: None,
         bundle_id: None,
@@ -1780,4 +1880,109 @@ async fn disabled_follow_window_disconnect_during_thinking_closes() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mode = state.voice.mode_snapshot();
     assert_eq!(mode["devices"][0]["participation"], "idle", "{mode}");
+}
+
+/// C2 slice 2: the per-device tone override rides the same legacy frame the
+/// household tone uses. A device with an override no longer follows the
+/// household layer (a household save changes nobody and says so honestly),
+/// and `inherit` restores the household tone. This mock gateway is the
+/// legacy path (EQ capability without `config_apply_v2` — see
+/// `dot2_d_hello`), so the delivery here is the `CoreFrame::AudioEq` frame.
+#[tokio::test]
+async fn a_per_device_override_replaces_the_household_tone_until_inherited() {
+    let llm = FakeLlm::new(vec![]);
+    let (base, _state, gw) = spawn_app_with_gateway(llm).await;
+    let client = reqwest::Client::new();
+
+    // On connect: the household default (EchoMuse, nothing stored yet).
+    let f = gw.until(|f| matches!(f, CoreFrame::AudioEq { .. })).await;
+    let CoreFrame::AudioEq { curve, .. } = f else {
+        unreachable!()
+    };
+    assert_eq!(curve, "echomuse");
+
+    // The per-device override is applied to THIS device only.
+    let put: Value = client
+        .put(format!("{base}/api/v0/devices/dot2-d/audio"))
+        .json(&json!({ "curve": "off", "bands": [] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put["state"], "applied", "{put}");
+    assert_eq!(put["sent"], json!(["dot2-d"]), "{put}");
+    assert_eq!(put["source"], "device", "{put}");
+    let f = gw.until(|f| matches!(f, CoreFrame::AudioEq { .. })).await;
+    let CoreFrame::AudioEq { curve, bands, .. } = f else {
+        unreachable!()
+    };
+    assert_eq!(curve, "off");
+    assert!(bands.is_empty());
+
+    // The GET names the override and keeps the household layer visible.
+    let got: Value = client
+        .get(format!("{base}/api/v0/devices/dot2-d/audio"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["has_override"], true, "{got}");
+    assert_eq!(got["source"], "device");
+    assert_eq!(got["household"]["curve"], "echomuse");
+
+    // A household save must NOT stomp the override: the EQ-capable follower
+    // set is empty, so the honest answer names that instead of "applied".
+    let household_put: Value = client
+        .put(format!("{base}/api/v0/config/audio"))
+        .json(&json!({
+            "curve": "echomuse",
+            "bands": [
+                {"freq": 200.0, "gain_db": -8.0, "q": 0.7},
+                {"freq": 4000.0, "gain_db": 5.0, "q": 1.1}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        household_put["state"], "saved_not_applied",
+        "{household_put}"
+    );
+    assert_eq!(
+        household_put["reason"], "all_eq_devices_overridden",
+        "{household_put}"
+    );
+    assert_eq!(household_put["sent"], json!([]));
+    assert_eq!(household_put["skipped_overrides"], json!(["dot2-d"]));
+    // ... and nothing went out on the wire either.
+    expect_no_audio_eq(&gw, 300).await;
+
+    // `inherit` restores the household tone (the row stored above).
+    let inherit: Value = client
+        .put(format!("{base}/api/v0/devices/dot2-d/audio"))
+        .json(&json!({ "inherit": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inherit["state"], "applied", "{inherit}");
+    assert_eq!(inherit["sent"], json!(["dot2-d"]));
+    assert_eq!(inherit["source"], "node", "{inherit}");
+    assert_eq!(inherit["audio_eq"]["curve"], "echomuse");
+    let f = gw.until(|f| matches!(f, CoreFrame::AudioEq { .. })).await;
+    let CoreFrame::AudioEq { curve, bands, .. } = f else {
+        unreachable!()
+    };
+    assert_eq!(curve, "echomuse");
+    assert_eq!(bands.len(), 2, "the household bands ride the frame");
+    assert!((bands[0].freq - 200.0).abs() < 0.01);
 }

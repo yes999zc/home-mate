@@ -214,6 +214,37 @@ pub struct MediaSession {
     pub repeat: RepeatMode,
 }
 
+/// C3 (M-5): how long a story episode's tail the next one waits before it
+/// starts. A bounded LEAD-IN pause between episodes (no gap-filling silence is
+/// ever pushed): the album advances automatically, but a person still has a
+/// beat to say 停止播放 between episodes.
+pub const STORY_ADVANCE_GAP_MS: u64 = 2_000;
+
+/// C3: how long a persisted story position stays resumable across restarts.
+/// Deliberately much longer than the in-memory `MEDIA_SESSION_TTL_MS`: the
+/// row exists precisely so 「继续播放」 still means "where I left off" after a
+/// core restart or a device reconnect.
+pub const STORY_PERSIST_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// C3: config_kv row holding the per-device persisted story positions
+/// (`{ "<device>": { "tracks": [...], "index": n, "position_ms": ms,
+/// "updated_ms": ms } }`). Written on episode start/pause/advance, removed on
+/// any discard (stop/retreat are terminal) and when an album finishes.
+pub const STORY_PROGRESS_KEY: &str = "media.story_progress";
+
+/// C3 (M-5): pure story-album decision for a natural end of episode. Unlike
+/// `next_repeat_index` (music repeat modes only), a story queue ALWAYS
+/// advances while a next episode exists — an album is a sequence, not a
+/// playlist loop.
+pub(crate) fn next_story_index(session: &MediaSession) -> Option<usize> {
+    let track = session.current()?;
+    if track.source != Source::Story {
+        return None;
+    }
+    let next = session.index.checked_add(1)?;
+    (next < session.tracks.len()).then_some(next)
+}
+
 impl MediaSession {
     pub fn current(&self) -> Option<&Track> {
         self.tracks.get(self.index)
@@ -386,12 +417,28 @@ pub struct MusicRuntime {
     /// M3: device → the media session (queue + position). One per device;
     /// a new play replaces it, a pause keeps it, a stop removes it.
     media: Mutex<HashMap<String, MediaSession>>,
+    /// C3 (2026-12): the devices whose PAUSED session exists because a WAKE
+    /// took the channel over (`wake_takeover`), not because the person said
+    /// 暂停播放. Only a takeover pause may auto-resume when the interaction
+    /// session later ends cleanly; an explicit pause clears the marker and
+    /// keeps the amber "you put this on hold" semantics. A stop discards the
+    /// session whole, so a stopped play can never resume — the owner rule
+    /// (停止播放/退下 are terminal) is structural, not a flag.
+    takeover_pauses: Mutex<HashMap<String, u64>>,
     /// Monotonic per-device epoch bumped on every start/pause/discard so an
     /// in-flight repeat advance can never overwrite a newer pause/stop/play.
     media_epochs: Mutex<HashMap<String, u64>>,
     playback: Mutex<lifecycle::PlaybackState>,
     /// Registration and stop share this lock through the final hub submit.
     controls: Mutex<HashMap<String, Vec<Weak<std::sync::atomic::AtomicBool>>>>,
+    /// P2-1: serializes the `media.story_progress` KV read-modify-write
+    /// critical sections (`persist_story_session` / `story_progress_remove`).
+    /// The row is ONE map for every device; a pause persisting device A while
+    /// a stop removes device B can otherwise each read the same base map and
+    /// the later write clobbers the earlier one (lost position or resurrected
+    /// row). Lock order: `media` (snapshot only) is taken and released BEFORE
+    /// this lock — never held across it in reverse.
+    story_progress_lock: std::sync::Mutex<()>,
     /// Where music facts go (the voice event ring the console/tests read).
     event_sink: Mutex<Option<Arc<dyn Fn(&str, Value) + Send + Sync>>>,
     /// M3: the voice pipeline owns program bookmarks, so the "current
@@ -443,9 +490,11 @@ impl MusicRuntime {
             .unwrap_or_default(),
             candidates: Mutex::new(BoundedCandidateCache::default()),
             media: Mutex::new(HashMap::new()),
+            takeover_pauses: Mutex::new(HashMap::new()),
             media_epochs: Mutex::new(HashMap::new()),
             playback: Mutex::new(lifecycle::PlaybackState::default()),
             controls: Mutex::new(HashMap::new()),
+            story_progress_lock: std::sync::Mutex::new(()),
             event_sink: Mutex::new(None),
             voice: Mutex::new(None),
             stream_idle_timeout_ms: std::sync::atomic::AtomicU64::new(
@@ -469,9 +518,11 @@ impl MusicRuntime {
             client,
             candidates: Mutex::new(BoundedCandidateCache::default()),
             media: Mutex::new(HashMap::new()),
+            takeover_pauses: Mutex::new(HashMap::new()),
             media_epochs: Mutex::new(HashMap::new()),
             playback: Mutex::new(lifecycle::PlaybackState::default()),
             controls: Mutex::new(HashMap::new()),
+            story_progress_lock: std::sync::Mutex::new(()),
             event_sink: Mutex::new(None),
             voice: Mutex::new(None),
             stream_idle_timeout_ms: std::sync::atomic::AtomicU64::new(

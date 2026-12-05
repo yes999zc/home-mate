@@ -14,6 +14,7 @@ use crate::store::Result;
 
 pub const UNIT_ACOUSTIC_PROFILES_KEY: &str = "unit_acoustic_profiles";
 pub const DEVICE_LED_CONFIGS_KEY: &str = "device_led_configs";
+pub const DEVICE_AUDIO_EQS_KEY: &str = super::audio::DEVICE_AUDIO_EQS_KEY;
 
 fn default_volume_cap() -> f64 {
     1.0
@@ -53,6 +54,14 @@ pub struct UnitAcousticProfile {
     /// When absent, runtime falls back to the node's calibrated `vad.start_db`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onset_threshold_dbfs: Option<f32>,
+    /// G2 media-only duck depth in dB. `None` = fully backward compatible:
+    /// the delivery layer omits the key from `ConfigBlock::Acoustics` (the
+    /// gateway keeps its persisted value) unless the slice-default kicks in.
+    /// When present, must be finite with `-60.0 <= db < 0.0` (a 0 dB duck is
+    /// a no-op; above 0 would boost media — mirroring the gateway's
+    /// `validate_acoustics` bounds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_duck_db: Option<f32>,
     /// Per-unit microphone gain calibration offset (dB) applied to `rms_dbfs`
     /// during multi-speaker wake arbitration. Defaults to `0.0`.
     #[serde(default)]
@@ -70,6 +79,7 @@ impl Default for UnitAcousticProfile {
             mix_gain: default_mix_gain(),
             vad_threshold: default_vad_threshold(),
             onset_threshold_dbfs: None,
+            media_duck_db: None,
             mic_gain_offset_db: 0.0,
             mic_calibrated: false,
         }
@@ -100,6 +110,13 @@ impl UnitAcousticProfile {
             if !onset.is_finite() || !(-120.0..=0.0).contains(&onset) {
                 return Err(ConfigError::BadDeviceProfile(format!(
                     "onset_threshold_dbfs must be in -120.0..=0.0, got {onset}"
+                )));
+            }
+        }
+        if let Some(db) = self.media_duck_db {
+            if !db.is_finite() || !(-60.0..0.0).contains(&db) {
+                return Err(ConfigError::BadDeviceProfile(format!(
+                    "media_duck_db must be in -60.0..<0.0, got {db}"
                 )));
             }
         }
@@ -275,5 +292,138 @@ impl ConfigService {
             }),
         )?;
         Ok(cfg)
+    }
+
+    /// C2 slice 2: all per-device tone overrides keyed by `stable_id`.
+    pub fn device_audio_eqs(&self) -> Result<BTreeMap<String, crate::config::AudioEqConfig>> {
+        match self.store.config_get(DEVICE_AUDIO_EQS_KEY)? {
+            Some(raw) => Ok(serde_json::from_str(&raw)?),
+            None => Ok(Default::default()),
+        }
+    }
+
+    /// This device's own tone override, when it has one. `None` means the
+    /// device follows the household layer (the resolver then applies the
+    /// class/profile default).
+    pub fn device_audio_eq(&self, device: &str) -> Result<Option<crate::config::AudioEqConfig>> {
+        let all = self.device_audio_eqs()?;
+        Ok(all.get(device.trim()).cloned())
+    }
+
+    /// Save one device's tone override (history scope `device_audio`). The
+    /// caller pushes it to the device; nothing here talks to the gateway.
+    pub fn save_device_audio_eq(
+        &self,
+        device: &str,
+        cfg: crate::config::AudioEqConfig,
+        actor: &str,
+    ) -> std::result::Result<crate::config::AudioEqConfig, ConfigError> {
+        let device = validate_device_id(device)?;
+        cfg.validate().map_err(ConfigError::BadAudioEq)?;
+        let mut all = self.device_audio_eqs()?;
+        all.insert(device.to_string(), cfg.clone());
+        self.store
+            .config_set(DEVICE_AUDIO_EQS_KEY, &serde_json::to_string(&all)?)?;
+        append_history(
+            &self.store,
+            actor,
+            "device_audio",
+            &format!(
+                "{device}: curve={} bands={}",
+                cfg.curve,
+                cfg.bands
+                    .iter()
+                    .map(|b| format!("{}Hz{:+.1}dB Q{:.2}", b.freq, b.gain_db, b.q))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            &serde_json::json!({
+                "device": device,
+                "audio_eq": cfg,
+            }),
+        )?;
+        Ok(cfg)
+    }
+
+    /// Drop one device's tone override: the device follows the household
+    /// default again (history scope `device_audio`).
+    pub fn clear_device_audio_eq(
+        &self,
+        device: &str,
+        actor: &str,
+    ) -> std::result::Result<(), ConfigError> {
+        let device = validate_device_id(device)?;
+        let mut all = self.device_audio_eqs()?;
+        if all.remove(device.trim()).is_none() {
+            return Ok(());
+        }
+        self.store
+            .config_set(DEVICE_AUDIO_EQS_KEY, &serde_json::to_string(&all)?)?;
+        append_history(
+            &self.store,
+            actor,
+            "device_audio",
+            &format!("{device}: override cleared (follows household default)"),
+            &serde_json::json!({
+                "device": device,
+                "audio_eq": serde_json::Value::Null,
+            }),
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod media_duck_tests {
+    use super::*;
+
+    fn profile_with_media_duck_db(db: Option<f32>) -> UnitAcousticProfile {
+        UnitAcousticProfile {
+            media_duck_db: db,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn media_duck_db_absent_by_default_and_backward_compatible() {
+        let p = UnitAcousticProfile::default();
+        assert_eq!(p.media_duck_db, None);
+        p.validate().expect("default profile must validate");
+
+        // Older persisted rows without the key deserialize to None unchanged.
+        let legacy: UnitAcousticProfile =
+            serde_json::from_str(r#"{"volume_cap":0.8,"mix_gain":1.1,"vad_threshold":0.5}"#)
+                .unwrap();
+        assert_eq!(legacy.media_duck_db, None);
+        legacy.validate().expect("legacy row must validate");
+    }
+
+    #[test]
+    fn media_duck_db_accepts_the_measured_negative_range() {
+        for db in [-60.0f32, -30.0, -12.0, -0.5] {
+            let p = profile_with_media_duck_db(Some(db));
+            p.validate()
+                .unwrap_or_else(|e| panic!("{db} dB must be accepted: {e}"));
+        }
+        // Round-trips through the persisted map JSON.
+        let p = profile_with_media_duck_db(Some(-12.0));
+        let raw = serde_json::to_string(&p).unwrap();
+        assert!(raw.contains("media_duck_db"), "{raw}");
+        let back: UnitAcousticProfile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.media_duck_db, Some(-12.0));
+    }
+
+    #[test]
+    fn media_duck_db_rejects_zero_positive_non_finite_and_deeper_than_minus_sixty() {
+        for bad in [0.0f32, 3.5, -60.5, -120.0, f32::NAN, f32::INFINITY] {
+            let p = profile_with_media_duck_db(Some(bad));
+            let err = p
+                .validate()
+                .expect_err(&format!("{bad} dB must be rejected"));
+            assert!(
+                err.to_string().contains("media_duck_db"),
+                "{bad}: wrong error {err}"
+            );
+        }
     }
 }

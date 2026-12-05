@@ -241,6 +241,9 @@ impl VoicePipeline {
                 st.follow_open_last_tick = false;
                 st.follow_close_pending_at = None;
                 st.window_opener = None;
+                st.wake_unheard_armed = None;
+                st.media_slice_until_ms = None;
+                st.answer_expected_since_ms = None;
                 st.last_wake = None;
                 st.wake_flash_until_ms = 0;
                 closed = true;

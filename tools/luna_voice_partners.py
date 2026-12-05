@@ -111,10 +111,18 @@ class VoiceHandler(PartnerHandler):
                 rate, channels, width, count = reader.getframerate(), reader.getnchannels(), reader.getsampwidth(), reader.getnframes()
                 pcm = reader.readframes(count)
             assert rate == 16000 and channels == 1 and width == 2 and any(pcm)
-            assert parts.get("model") == b"voice-fixture-asr" and parts.get("language") == b"zh"
         except (AssertionError, wave.Error, EOFError) as error:
             partner.record("invalid_asr_pcm", error=str(error))
             return self._reply(400, {"error": "expected real nonzero 16k mono PCM multipart"})
+        model = parts.get("model")
+        language = parts.get("language")
+        if model != b"voice-fixture-asr" or language not in (None, b"zh"):
+            partner.record(
+                "invalid_asr_metadata",
+                model=model.decode("utf-8", "replace") if isinstance(model, bytes) else model,
+                language=language.decode("utf-8", "replace") if isinstance(language, bytes) else language,
+            )
+            return self._reply(400, {"error": "unexpected ASR multipart metadata"})
         with partner.lock:
             script = partner.scripts.popleft() if partner.scripts else None
             row = {"case": script["case"] if script else "unexpected", "wav_sha256": hashlib.sha256(wav).hexdigest(),
