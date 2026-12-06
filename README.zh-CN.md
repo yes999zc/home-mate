@@ -171,21 +171,21 @@ python3 provision_r1.py --ip <R1_IP> --device-id r1-study --core-host <NAS_IP> -
 
 ### 3.4 小米小爱音箱 Pro（LX06）
 
-不触碰原厂只读分区；256 MB 批次本机双唤醒独立运行，128 MB 批次走实验性 --thin 瘦网关对接 NAS Docker Core（直接用预编译 Release 包，无需编译）。
+不触碰原厂只读分区；256 MB 批次一条命令自动拉取 Release 主包与预编译 KWS 直装，128 MB 批次走实验性 --thin 瘦网关对接 NAS Core。
 
 - 仅限黑色圆柱款 LX06（底部标签型号 LX06，非白色 L05C/L09A），且已按 idootop/open-xiaoai 开启 22 端口 Root SSH（通常需拆机接 USB-TTL 串口线解锁，选购前请先了解）。
 - 电脑运行环境：安装脚本为 Shell 脚本，macOS / Linux 直接运行；Windows 用户请在 WSL 或 Git Bash 中执行。
-- 先通过 SSH 查 MemTotal：>= 180,000 kB（256 MB）体验最佳；< 180,000 kB（128 MB）仅建议配合 NAS 尝鲜 --thin（依赖云端 ASR 唤醒，装完必配 ASR）。
+- 先通过 SSH 查 MemTotal：>= 180,000 kB（256 MB）一条命令免编译直装体验最佳；< 180,000 kB（128 MB）仅建议配合 NAS 尝鲜 --thin（依赖云端 ASR 唤醒，装完必配 ASR）。
 
 ```bash
 # 先在 macOS / Linux（Windows 用 WSL 或 Git Bash）确认 LX06 内存大小：
 ssh root@<LX06_IP> 'grep MemTotal /proc/meminfo'
 
-# 方案 1：256 MB 批次（推荐，支持 Release v0.3.1 预编译包或本地打包）
-# 若提供本地 KWS 压缩包，另开终端执行：python3 -m http.server 18089 --directory build/lx06
-./deploy/lx06/install-lx06.sh --device-ip <LX06_IP> --kws-url http://<电脑IP>:18089/hm-kws-lx06.tar.xz
+# 方案 1：256 MB 批次（零编译推荐：自动拉取并校验最新 Release 主包 + KWS 包）
+./deploy/lx06/install-lx06.sh --device-ip <LX06_IP>
+# （国内加速可追加 --mirror-prefix https://ghfast.top/；局域网离线托管可传 --kws-url http://<电脑IP>:18089/hm-kws-lx06.tar.xz）
 
-# 方案 2：128 MB 批次（实验性，免编译直接用 Release v0.3.1 的 hm-lx06-thin.tar.xz 对接 NAS）
+# 方案 2：128 MB 批次（实验性，自动拉取 hm-lx06-thin.tar.xz 对接 NAS）
 ./deploy/lx06/install-lx06.sh --thin --device-ip <LX06_IP> --core-addr <NAS_IP>:8932
 ```
 
@@ -195,10 +195,10 @@ ssh root@<LX06_IP> 'grep MemTotal /proc/meminfo'
 ```text
 请帮我将 Home Mate · 小瑞部署到我的小米小爱音箱 Pro（LX06，设备 IP <LX06_IP>，局域网 NAS IP <NAS_IP>）：
 1. 严禁修改原厂只读 SquashFS 分区，仅使用方案 A（/data/hm 与 /data/init.sh）；若我在 Windows 上请引导我用 WSL 或 Git Bash。
-2. 从 yes999zc/home-mate-gateway-linux Release v0.3.1 下载预编译产物并核验 SHA256SUMS.txt（或克隆源码仓执行 ./tools/pack_lx06_bundle.sh）。
+2. 克隆 yes999zc/home-mate-gateway-linux（或直接下载 deploy/lx06/install-lx06.sh）。
 3. SSH 检查 /proc/meminfo 的 MemTotal 与 /data 剩余空间：
-   - 若 MemTotal >= 180000 kB（256 MB）：将 hm-bundle.tar.xz / unxz / init.sh 放入 build/lx06/；如需本地 KWS 侧车，在本机启动临时静态服务 python3 -m http.server 18089 --directory build/lx06，再执行 ./deploy/lx06/install-lx06.sh --device-ip <LX06_IP> --kws-url http://<电脑IP>:18089/hm-kws-lx06.tar.xz，验证 hm-core / hm-gateway / hm-kws 在线且 http://<LX06_IP>:8930 返回 200。
-   - 若 MemTotal < 180000 kB（128 MB 实验性）：优先在 NAS 运行全量 Docker Core，将 Release v0.3.1 的 hm-lx06-thin.tar.xz 与 unxz 放入 build/lx06/ 后执行 ./deploy/lx06/install-lx06.sh --thin --device-ip <LX06_IP> --core-addr <NAS_IP>:8932（可选 --core-token），确认仅 hm-gateway 在线并注册到 NAS 控制台，且提醒我必须先在控制台配通 ASR 才能唤醒。
+   - 若 MemTotal >= 180000 kB（256 MB）：直接执行 ./deploy/lx06/install-lx06.sh --device-ip <LX06_IP>（自动解析最新 Release 并校验下载 hm-bundle.tar.xz、hm-kws-lx06.tar.xz 与 SHA256SUMS.txt，国内可加 --mirror-prefix https://ghfast.top/，离线/局域网托管可传 --kws-url），验证 hm-core / hm-gateway / hm-kws 在线且 http://<LX06_IP>:8930 返回 200。
+   - 若 MemTotal < 180000 kB（128 MB 实验性）：优先在 NAS 运行全量 Docker Core，再执行 ./deploy/lx06/install-lx06.sh --thin --device-ip <LX06_IP> --core-addr <NAS_IP>:8932（自动下载校验 hm-lx06-thin.tar.xz，可选 --core-token），确认仅 hm-gateway 在线并注册到 NAS 控制台，且提醒我必须先在控制台配通 ASR 才能唤醒。
 ```
 
 </details>
@@ -215,12 +215,11 @@ ssh root@<LX06_IP> 'grep MemTotal /proc/meminfo'
 # 1. 检查 LX06 内存（macOS/Linux，Windows 用 WSL / Git Bash）
 ssh root@<LX06_IP> 'grep MemTotal /proc/meminfo'
 
-# 2. 256 MB 批次：另开终端启动临时 HTTP 服务，再安装
-python3 -m http.server 18089 --directory build/lx06
-./deploy/lx06/install-lx06.sh --device-ip <LX06_IP> --kws-url http://<电脑IP>:18089/hm-kws-lx06.tar.xz
+# 2. 256 MB 批次（零编译推荐：一条命令自动拉取最新 Release 主包与预编译 KWS）
+./deploy/lx06/install-lx06.sh --device-ip <LX06_IP>
+# （可选 --mirror-prefix https://ghfast.top/，或离线传 --kws-url http://<电脑IP>:18089/hm-kws-lx06.tar.xz）
 
-# 3. 128 MB 无 NAS 试验模式（易卡顿，仅尝鲜）
-./tools/pack_lx06_bundle.sh --standalone-asr
+# 3. 128 MB 无 NAS 试验模式（自动拉取主包，易卡顿仅尝鲜）
 ./deploy/lx06/install-lx06.sh --standalone-asr --device-ip <LX06_IP>
 ```
 
@@ -230,10 +229,10 @@ python3 -m http.server 18089 --directory build/lx06
 ```text
 请帮我将 Home Mate · 小瑞部署到我的小米小爱音箱 Pro（LX06，设备 IP <LX06_IP>，家里无常开 NAS）：
 1. 严禁修改原厂只读 SquashFS 分区，仅使用方案 A（/data/hm 与 /data/init.sh）；若我在 Windows 请引导用 WSL 或 Git Bash。
-2. 从 yes999zc/home-mate-gateway-linux Release v0.3.1 下载预编译包（或克隆源码仓）。
+2. 克隆 yes999zc/home-mate-gateway-linux（或直接下载 deploy/lx06/install-lx06.sh）。
 3. SSH 检查 /proc/meminfo 的 MemTotal 与 /data 剩余空间：
-   - 若 MemTotal >= 180000 kB（256 MB）：启动本地临时 HTTP 服务 python3 -m http.server 18089 --directory build/lx06，执行 ./deploy/lx06/install-lx06.sh --device-ip <LX06_IP> --kws-url http://<电脑IP>:18089/hm-kws-lx06.tar.xz，验证 hm-core / hm-gateway / hm-kws 在线且 :8930 返回 200。
-   - 若 MemTotal < 180000 kB（128 MB 实验性）：运行 ./tools/pack_lx06_bundle.sh --standalone-asr 后执行 ./deploy/lx06/install-lx06.sh --standalone-asr --device-ip <LX06_IP>（约 51 MiB 空闲内存，仅尝鲜），提醒我必须先在 :8930 配通 ASR 才能唤醒。
+   - 若 MemTotal >= 180000 kB（256 MB）：直接执行 ./deploy/lx06/install-lx06.sh --device-ip <LX06_IP>（自动解析最新 Release 并校验下载 hm-bundle.tar.xz 与 hm-kws-lx06.tar.xz，国内可加 --mirror-prefix https://ghfast.top/，离线/局域网托管可传 --kws-url），验证 hm-core / hm-gateway / hm-kws 在线且 :8930 返回 200。
+   - 若 MemTotal < 180000 kB（128 MB 实验性）：直接执行 ./deploy/lx06/install-lx06.sh --standalone-asr --device-ip <LX06_IP>（自动下载校验 hm-bundle.tar.xz，约 51 MiB 空闲内存，仅尝鲜），提醒我必须先在 :8930 配通 ASR 才能唤醒。
 4. 引导我打开 http://<LX06_IP>:8930 配置 LLM/ASR/TTS 并实测唤醒，绝不提交真实令牌/IP。
 ```
 
@@ -274,15 +273,17 @@ uvx firebreak@latest
 
 ### 3.7 ESP32-S3 桌面智能屏与无屏终端
 
-一仓三板（CHD 3.5 寸纸墨屏 / CubeBox 1.54 寸 / 无屏板），硬件参考 AEC 全双工 S2S + DisplayImage 投屏，开机自带配网热点，对接局域网 Core。
+一仓三板（CHD 3.5 寸纸墨屏 / CubeBox 1.54 寸 / 无屏板），Chrome/Edge 网页插线一键刷机，硬件参考 AEC 全双工 S2S + DisplayImage 投屏，开机自带配网热点。
 
-- 硬件硬门槛：ESP32-S3 必须为 16 MB Flash + 8 MB OPI PSRAM（常见 4 MB/8 MB Flash 板子会反复重启），配 USB-C 数据线（勿用纯充电线）。
+- 硬件硬门槛：ESP32-S3 必须为 16 MB QIO Flash + 8 MB OPI PSRAM（常见 4 MB/8 MB Flash 板子会反复重启），配 USB-C 数据线（勿用纯充电线）。
+- 零命令行推荐：使用电脑 Chrome 或 Edge 打开 https://harness.fan/flash/ 直接选板型一键刷机（自动保留 0x9000 NVS 与 0x800000 资源分区）；离线命令行可用 pip install esptool。
 - 局域网已运行 Core v0.6.2+（开启 HM_GATEWAY_ALLOW_LAN=1，开放 8932/tcp 与 8933/udp；无 NAS 也可用开启「允许局域网网关」的独立安卓 Core）。
-- 电脑装好 esptool（pip install esptool）；Windows 在设备管理器查 COM 口（如 COM3，无法连接时按住 BOOT 再轻按 RST 进入下载模式）。
 - 首次开机配网与唤醒词：全新板子会自动开启 Wi-Fi 热点 HomeMate-Setup-XXXX，手机连上后打开 http://192.168.4.1/ 填 Wi-Fi 与 Core 地址。ESP32 默认 WakeNet9 唤醒词为「你好小智」（与安卓/Linux 默认「你好小瑞」不同）。
 
 ```bash
-# 1. 安装烧录工具并解压对应板型 Release v0.1.2 压缩包（切勿全片擦除）
+# 方式 A（推荐 · 零命令行）：用 Chrome / Edge 打开 https://harness.fan/flash/ 插线选板型一键刷机
+
+# 方式 B（离线命令行）：安装烧录工具并解压对应板型 Release v0.1.2 压缩包（切勿全片擦除）
 pip install esptool
 
 # Windows（把 COM3 换成设备管理器看到的串口号；卡住时按住 BOOT 再按一下 RST）
@@ -291,18 +292,18 @@ esptool.py --chip esp32s3 -p COM3 write_flash @flash_args
 # macOS / Linux
 esptool.py --chip esp32s3 -p /dev/cu.usbmodem* write_flash @flash_args
 
-# 2. 全新板子开机后手机连 Wi-Fi 热点 HomeMate-Setup-XXXX，浏览器打开 http://192.168.4.1/ 配网
+# 全新板子开机后手机连 Wi-Fi 热点 HomeMate-Setup-XXXX，浏览器打开 http://192.168.4.1/ 配网
 ```
 
 <details>
 <summary><strong>展开：让 AI 编程助手部署（ESP32-S3 桌面智能屏与无屏终端）</strong></summary>
 
 ```text
-请帮我将 ESP32-S3 设备（16MB Flash + 8MB OPI PSRAM，CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏板）刷入 yes999zc/home-mate-gateway-esp32（v0.1.2）并接入局域网 <NAS_IP> 的 Home Mate Core v0.6.2：
+请帮我将 ESP32-S3 设备（16MB QIO Flash + 8MB OPI PSRAM，CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏板）刷入 yes999zc/home-mate-gateway-esp32（v0.1.2）并接入局域网 <NAS_IP> 的 Home Mate Core v0.6.2：
 1. 检查 <NAS_IP>:8930/api/v0/status 确认运行 hm-core v0.6.2+ 且开启 HM_GATEWAY_ALLOW_LAN=1。
-2. 从 Release v0.1.2 下载对应板型预编译压缩包并核验 SHA256SUMS.txt，解压到目录，确认已安装 esptool（pip install esptool）并帮我识别串口（Windows 为 COMx，macOS 为 /dev/cu.usbmodem*）。
-3. 执行 esptool.py --chip esp32s3 -p <串口> write_flash @flash_args 烧录（严禁擦除 0x9000 NVS 或 0x800000 资源分区）。
-4. 如是全新板子未配网，引导我手机连热点 HomeMate-Setup-XXXX 访问 http://192.168.4.1/ 填 Wi-Fi、Core IP 与令牌；核验连上 :8932，并用 ESP32 默认唤醒词「你好小智」测试及测试 DisplayImage 投屏。
+2. 优先引导我在 Chrome/Edge 打开官网同源网页刷机页 https://harness.fan/flash/ 选对应板型一键刷机；如需离线命令行，则从 Release v0.1.2 下载压缩包并校验 SHA256SUMS.txt，用 esptool.py --chip esp32s3 -p <串口> write_flash @flash_args 烧录（严禁擦除 0x9000 NVS 或 0x800000 资源分区）。
+3. 如是全新板子未配网，引导我手机连热点 HomeMate-Setup-XXXX 访问 http://192.168.4.1/ 填 2.4 GHz Wi-Fi、Core IP 与令牌。
+4. 核验连上 :8932，并用 ESP32 默认唤醒词「你好小智」实测对话及 Web 控制台 DisplayImage 投屏。
 ```
 
 </details>

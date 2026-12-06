@@ -484,8 +484,22 @@ async fn d2_pending_close_retries_without_a_new_edge() {
         st.current_task = None;
     }
     p.follow_window_tone_sweep();
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let pending_cleared = p.states.lock().unwrap()["test"]
+            .follow_close_pending_at
+            .is_none();
+        let close_noted = p
+            .recent(100)
+            .iter()
+            .any(|e| e["kind"] == "follow_window_close");
+        if pending_cleared && close_noted {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert!(p.states.lock().unwrap()["test"]
         .follow_close_pending_at

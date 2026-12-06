@@ -171,21 +171,21 @@ Help me turn my spare Android device (Android 5-16, unrooted) into a zero-compil
 
 ### 3.4 Xiaomi AI Speaker Pro (LX06)
 
-Zero bytes touched on stock SquashFS; 256 MB runs standalone dual-wake, 128 MB uses experimental --thin mode with NAS Core (prebuilt Release bundles, no compile needed).
+Zero bytes touched on stock SquashFS; 256 MB auto-downloads prebuilt Release + KWS bundle in one command, 128 MB uses experimental --thin mode with NAS Core.
 
 - Black cylinder LX06 only (check bottom label; not white L05C/L09A), with port-22 Root SSH unlocked via idootop/open-xiaoai (typically requires opening the chassis + USB-TTL UART cable).
 - Host OS: install-lx06.sh is a POSIX shell script — run natively on macOS/Linux, or inside WSL / Git Bash on Windows.
-- Check MemTotal over SSH: >= 180,000 kB (256 MB) is the smooth standalone dual-wake path; < 180,000 kB (128 MB) is experimental (--thin + NAS Core; requires ASR configured to wake).
+- Check MemTotal over SSH: >= 180,000 kB (256 MB) is the smooth zero-compile 1-command path; < 180,000 kB (128 MB) is experimental (--thin + NAS Core; requires ASR configured to wake).
 
 ```bash
 # Check LX06 RAM first (macOS/Linux, or WSL / Git Bash on Windows):
 ssh root@<LX06_IP> 'grep MemTotal /proc/meminfo'
 
-# Option 1: 256 MB batch (prebuilt Release v0.3.1 or local pack_lx06_bundle.sh)
-# If serving KWS locally, run in another terminal: python3 -m http.server 18089 --directory build/lx06
-./deploy/lx06/install-lx06.sh --device-ip <LX06_IP> --kws-url http://<PC_IP>:18089/hm-kws-lx06.tar.xz
+# Option 1: 256 MB batch (zero-compile: auto-downloads & verifies latest Release + KWS bundle)
+./deploy/lx06/install-lx06.sh --device-ip <LX06_IP>
+# (Optional: --mirror-prefix <URL>, or --kws-url http://<PC_IP>:18089/hm-kws-lx06.tar.xz for LAN hosting)
 
-# Option 2: 128 MB batch (experimental, zero-compile Release v0.3.1 hm-lx06-thin.tar.xz -> NAS Core)
+# Option 2: 128 MB batch (experimental, auto-downloads hm-lx06-thin.tar.xz -> NAS Core)
 ./deploy/lx06/install-lx06.sh --thin --device-ip <LX06_IP> --core-addr <NAS_IP>:8932
 ```
 
@@ -195,10 +195,10 @@ ssh root@<LX06_IP> 'grep MemTotal /proc/meminfo'
 ```text
 Help me deploy Home Mate onto my Xiaomi AI Speaker Pro (LX06, IP <LX06_IP>, LAN NAS <NAS_IP>):
 1. NEVER modify stock read-only SquashFS partitions; use Scheme A (/data/hm + /data/init.sh) only. On Windows, guide me through WSL or Git Bash.
-2. Download prebuilt Release v0.3.1 artifacts from yes999zc/home-mate-gateway-linux and verify SHA256SUMS.txt (or build locally via ./tools/pack_lx06_bundle.sh).
+2. Clone yes999zc/home-mate-gateway-linux (or fetch deploy/lx06/install-lx06.sh).
 3. Check MemTotal in /proc/meminfo and /data free space over SSH:
-   - MemTotal >= 180000 kB (256 MB): place hm-bundle.tar.xz / unxz / init.sh in build/lx06/; if serving local KWS sidecar, start python3 -m http.server 18089 --directory build/lx06, then run ./deploy/lx06/install-lx06.sh --device-ip <LX06_IP> --kws-url http://<PC_IP>:18089/hm-kws-lx06.tar.xz; verify hm-core, hm-gateway, hm-kws and :8930 HTTP 200.
-   - MemTotal < 180000 kB (128 MB experimental): run Full Docker Core on NAS, stage hm-lx06-thin.tar.xz + unxz into build/lx06/, run ./deploy/lx06/install-lx06.sh --thin --device-ip <LX06_IP> --core-addr <NAS_IP>:8932, verify registration on NAS Console, and remind me ASR must be configured before wake works.
+   - MemTotal >= 180000 kB (256 MB): run ./deploy/lx06/install-lx06.sh --device-ip <LX06_IP> (auto-downloads & verifies latest Release hm-bundle.tar.xz, hm-kws-lx06.tar.xz & SHA256SUMS.txt; optional --mirror-prefix or --kws-url override); verify hm-core, hm-gateway, hm-kws and :8930 HTTP 200.
+   - MemTotal < 180000 kB (128 MB experimental): run Full Docker Core on NAS, then run ./deploy/lx06/install-lx06.sh --thin --device-ip <LX06_IP> --core-addr <NAS_IP>:8932 (auto-downloads verified hm-lx06-thin.tar.xz), verify registration on NAS Console, and remind me ASR must be configured before wake works.
 ```
 
 </details>
@@ -215,12 +215,11 @@ Help me deploy Home Mate onto my Xiaomi AI Speaker Pro (LX06, IP <LX06_IP>, LAN 
 # 1. Check LX06 RAM (macOS/Linux, or WSL / Git Bash on Windows)
 ssh root@<LX06_IP> 'grep MemTotal /proc/meminfo'
 
-# 2. 256 MB batch: serve KWS in another terminal, then install
-python3 -m http.server 18089 --directory build/lx06
-./deploy/lx06/install-lx06.sh --device-ip <LX06_IP> --kws-url http://<PC_IP>:18089/hm-kws-lx06.tar.xz
+# 2. 256 MB batch (zero-compile 1-command auto-download of Release + KWS)
+./deploy/lx06/install-lx06.sh --device-ip <LX06_IP>
+# (Optional: --mirror-prefix <URL>, or --kws-url http://<PC_IP>:18089/hm-kws-lx06.tar.xz)
 
-# 3. 128 MB no-NAS experimental mode (high load, trial only)
-./tools/pack_lx06_bundle.sh --standalone-asr
+# 3. 128 MB no-NAS experimental mode (auto-downloads main bundle; high load, trial only)
 ./deploy/lx06/install-lx06.sh --standalone-asr --device-ip <LX06_IP>
 ```
 
@@ -230,10 +229,10 @@ python3 -m http.server 18089 --directory build/lx06
 ```text
 Help me deploy Home Mate onto my Xiaomi AI Speaker Pro (LX06, IP <LX06_IP>, no always-on NAS at home):
 1. NEVER modify stock read-only SquashFS partitions; use Scheme A (/data/hm + /data/init.sh) only. On Windows, guide me through WSL or Git Bash.
-2. Download prebuilt Release v0.3.1 artifacts from yes999zc/home-mate-gateway-linux (or clone the repo).
+2. Clone yes999zc/home-mate-gateway-linux (or fetch deploy/lx06/install-lx06.sh).
 3. Check MemTotal in /proc/meminfo and /data free space over SSH:
-   - MemTotal >= 180000 kB (256 MB): serve KWS via python3 -m http.server 18089 --directory build/lx06, then run ./deploy/lx06/install-lx06.sh --device-ip <LX06_IP> --kws-url http://<PC_IP>:18089/hm-kws-lx06.tar.xz; verify hm-core, hm-gateway, hm-kws and :8930 HTTP 200.
-   - MemTotal < 180000 kB (128 MB experimental): pack with ./tools/pack_lx06_bundle.sh --standalone-asr and install via ./deploy/lx06/install-lx06.sh --standalone-asr --device-ip <LX06_IP> (~51 MiB free RAM, trial only; remind me ASR must be configured in :8930 before wake works).
+   - MemTotal >= 180000 kB (256 MB): run ./deploy/lx06/install-lx06.sh --device-ip <LX06_IP> (auto-downloads & verifies latest Release hm-bundle.tar.xz + hm-kws-lx06.tar.xz; optional --mirror-prefix or --kws-url); verify hm-core, hm-gateway, hm-kws and :8930 HTTP 200.
+   - MemTotal < 180000 kB (128 MB experimental): run ./deploy/lx06/install-lx06.sh --standalone-asr --device-ip <LX06_IP> (auto-downloads verified hm-bundle.tar.xz; ~51 MiB free RAM, trial only; remind me ASR must be configured in :8930 before wake works).
 4. Guide me through http://<LX06_IP>:8930 LLM/ASR/TTS setup and live wake verification. Never commit real tokens or IPs.
 ```
 
@@ -274,15 +273,17 @@ Help me deploy Home Mate onto my Amazon Echo Dot 2 (RS03QR / AEOBC, node id dot2
 
 ### 3.7 ESP32-S3 Smart Display & Headless Terminal
 
-3 boards in 1 repo (CHD 3.5" paper-and-ink / CubeBox 1.54" / Headless) with HW-ref AEC Full-Duplex S2S, DisplayImage screen-cast & built-in SoftAP Wi-Fi setup.
+3 boards in 1 repo (CHD 3.5" paper-and-ink / CubeBox 1.54" / Headless) with zero-CLI Chrome/Edge Web Flasher, HW-ref AEC Full-Duplex S2S, DisplayImage & SoftAP setup.
 
 - Hardware minimum: ESP32-S3 with 16 MB QIO Flash + 8 MB OPI (Octal) PSRAM (4 MB/8 MB Flash boards will boot-loop) and a USB-C data cable (not charge-only).
+- Zero-CLI recommended: open https://harness.fan/en/flash/ in Chrome or Edge to flash any of the 3 boards in one click (preserves 0x9000 NVS & 0x800000 assets); offline CLI fallback uses esptool.
 - LAN Core v0.6.2+ running with HM_GATEWAY_ALLOW_LAN=1 (8932/tcp + 8933/udp open; or a standalone Android Core with Allow-LAN enabled).
-- PC with esptool (pip install esptool); on Windows check Device Manager for COMx (hold BOOT + tap RST if sync fails).
 - Built-in SoftAP setup & wake word: a fresh board opens Wi-Fi hotspot HomeMate-Setup-XXXX -> browse http://192.168.4.1/ to enter Wi-Fi & Core IP. Default WakeNet9 wake word on ESP32 is "Ni Hao Xiao Zhi" (different from "Ni Hao Xiao Rui" on Android/Linux).
 
 ```bash
-# 1. Install esptool and extract your board package from Release v0.1.2 (never erase entire flash)
+# Option A (Recommended, Zero CLI): open https://harness.fan/en/flash/ in Chrome / Edge and flash in one click
+
+# Option B (Offline CLI): install esptool and extract your board package from Release v0.1.2 (never erase entire flash)
 pip install esptool
 
 # Windows (replace COM3 with your Device Manager port; hold BOOT + tap RST if needed)
@@ -291,18 +292,18 @@ esptool.py --chip esp32s3 -p COM3 write_flash @flash_args
 # macOS / Linux
 esptool.py --chip esp32s3 -p /dev/cu.usbmodem* write_flash @flash_args
 
-# 2. Fresh board: join Wi-Fi hotspot HomeMate-Setup-XXXX and open http://192.168.4.1/ to configure Wi-Fi & Core IP
+# Fresh board: join Wi-Fi hotspot HomeMate-Setup-XXXX and open http://192.168.4.1/ to configure Wi-Fi & Core IP
 ```
 
 <details>
 <summary><strong>AI Coding Assistant Guide — ESP32-S3 Smart Display & Headless Terminal</strong></summary>
 
 ```text
-Help me flash my ESP32-S3 board (16 MB Flash + 8 MB OPI PSRAM; CHD 3.5" / CubeBox 1.54" / Headless) from yes999zc/home-mate-gateway-esp32 (v0.1.2) and pair with Home Mate Core v0.6.2 at <NAS_IP>:
+Help me flash my ESP32-S3 board (16 MB QIO Flash + 8 MB OPI PSRAM; CHD 3.5" / CubeBox 1.54" / Headless) from yes999zc/home-mate-gateway-esp32 (v0.1.2) and pair with Home Mate Core v0.6.2 at <NAS_IP>:
 1. Verify <NAS_IP>:8930/api/v0/status reports hm-core v0.6.2+ with HM_GATEWAY_ALLOW_LAN=1.
-2. Download the matching board tarball from Release v0.1.2, verify SHA256SUMS.txt, ensure esptool is installed (pip install esptool), and identify my serial port (COMx on Windows, /dev/cu.usbmodem* on macOS).
-3. Flash with esptool.py --chip esp32s3 -p <PORT> write_flash @flash_args (never erase 0x9000 NVS or 0x800000 assets).
-4. For a fresh board, walk me through connecting to hotspot HomeMate-Setup-XXXX -> http://192.168.4.1/ for Wi-Fi/Core setup; verify :8932 connection, test the default WakeNet9 wake word ("Ni Hao Xiao Zhi"), and test DisplayImage.
+2. First guide me to the zero-CLI Chrome/Edge Web Flasher at https://harness.fan/en/flash/ (same-origin manifests, preserves 0x9000 NVS & 0x800000 assets); for offline CLI, download the matching board tarball from Release v0.1.2, verify SHA256SUMS.txt, and run esptool.py --chip esp32s3 -p <PORT> write_flash @flash_args.
+3. For a fresh board, walk me through connecting to hotspot HomeMate-Setup-XXXX -> http://192.168.4.1/ for 2.4 GHz Wi-Fi & Core setup.
+4. Verify :8932 connection, test the default WakeNet9 wake word ("Ni Hao Xiao Zhi"), and test DisplayImage.
 ```
 
 </details>
