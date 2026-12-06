@@ -11,7 +11,6 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use std::io::Write;
 use std::sync::Arc;
 
 use crate::ota::{OtaApplyError, OTA_MAX_ARTIFACT_BYTES};
@@ -137,9 +136,10 @@ pub(super) async fn ota_artifacts_upload(
     State(state): State<Arc<AppState>>,
     mp: axum::extract::Multipart,
 ) -> Result<Json<Value>, ApiError> {
+    use tokio::io::AsyncWriteExt;
     let mut staged_path = state.data_dir.join(crate::ota::OTA_CACHE_DIR);
     staged_path.push(format!(".staging-{}", crate::id::next("up")));
-    let mut file = std::fs::File::create(&staged_path).map_err(|e| {
+    let mut file = tokio::fs::File::create(&staged_path).await.map_err(|e| {
         error_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("stage create: {e}"),
@@ -149,29 +149,40 @@ pub(super) async fn ota_artifacts_upload(
     let (size, _named) = match result {
         Ok(v) => v,
         Err(resp) => {
-            let _ = std::fs::remove_file(&staged_path);
+            drop(file);
+            let _ = tokio::fs::remove_file(&staged_path).await;
             return Err(resp);
         }
     };
-    if let Err(e) = file.flush() {
-        let _ = std::fs::remove_file(&staged_path);
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&staged_path).await;
         return Err(error_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("stage flush: {e}"),
         ));
     }
     drop(file);
-    let sha = match crate::ota::hash_file_streaming(&staged_path, OTA_MAX_ARTIFACT_BYTES) {
-        Ok((sha, _)) => sha,
-        Err(e) => {
+    let staged_for_ingest = staged_path.clone();
+    let ota_service = state.ota.clone();
+    let ingest_res =
+        tokio::task::spawn_blocking(move || -> Result<crate::ota::OtaArtifact, String> {
+            let (sha, _) =
+                crate::ota::hash_file_streaming(&staged_for_ingest, OTA_MAX_ARTIFACT_BYTES)?;
+            ota_service.ingest_upload(&staged_for_ingest, size, sha, None)
+        })
+        .await
+        .map_err(|e| {
             let _ = std::fs::remove_file(&staged_path);
-            return Err(error_resp(StatusCode::BAD_REQUEST, e));
-        }
-    };
-    let artifact = match state.ota.ingest_upload(&staged_path, size, sha, None) {
+            error_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("ingest join: {e}"),
+            )
+        })?;
+    let artifact = match ingest_res {
         Ok(a) => a,
         Err(e) => {
-            let _ = std::fs::remove_file(&staged_path);
+            let _ = tokio::fs::remove_file(&staged_path).await;
             return Err(error_resp(StatusCode::BAD_REQUEST, e));
         }
     };
@@ -188,9 +199,10 @@ pub(super) async fn ota_artifacts_upload(
 /// (bytes written, client-declared filename).
 async fn stream_multipart_to(
     mut mp: axum::extract::Multipart,
-    out: &mut std::fs::File,
+    out: &mut tokio::fs::File,
     max_bytes: u64,
 ) -> Result<(u64, Option<String>), ApiError> {
+    use tokio::io::AsyncWriteExt;
     let mut written: u64 = 0;
     let mut filename: Option<String> = None;
     let mut found = false;
@@ -216,7 +228,7 @@ async fn stream_multipart_to(
                     format!("payload exceeds {max_bytes} byte limit"),
                 ));
             }
-            out.write_all(&chunk).map_err(|e| {
+            out.write_all(&chunk).await.map_err(|e| {
                 error_resp(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("stage write: {e}"),
@@ -288,39 +300,125 @@ pub(super) async fn device_ota_status(
 
 // --- one-time download -----------------------------------------------------------
 
+/// Parse a single RFC 9110 byte range header (`bytes=START-[END]`).
+/// Returns `Ok(Some((start, end_inclusive)))` for a satisfiable range,
+/// `Ok(None)` when no valid byte range is requested (fall back to 200 OK),
+/// or `Err(())` for an unsatisfiable byte range (return 416).
+fn parse_byte_range(header_val: &str, total_size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let trimmed = header_val.trim();
+    let Some(spec) = trimmed.strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    // Multi-range requests fall back to full 200 OK.
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return Ok(None);
+    };
+    if start_str.is_empty() {
+        return Ok(None);
+    }
+    let Ok(start) = start_str.trim().parse::<u64>() else {
+        return Ok(None);
+    };
+    if total_size == 0 || start >= total_size {
+        return Err(());
+    }
+    let end = if end_str.trim().is_empty() {
+        total_size - 1
+    } else {
+        let Ok(parsed_end) = end_str.trim().parse::<u64>() else {
+            return Ok(None);
+        };
+        if parsed_end < start {
+            return Err(());
+        }
+        parsed_end.min(total_size - 1)
+    };
+    Ok(Some((start, end)))
+}
+
 /// The gateway fetches its APK here. The token IS the credential: single use,
 /// 10-minute TTL, bound to the device it was issued for. Unknown/expired
 /// tokens are a bare 404 (no capability disclosure).
+///
+/// Supports HTTP `Range: bytes=START-[END]` -> `206 Partial Content` so
+/// Android `OtaDownloader`'s SHA-256-keyed `.part` resume contract works
+/// natively against `hm-core` (v0.36 续传契约).
 pub(super) async fn ota_file_download(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
     request: axum::extract::Request,
 ) -> Result<Response, ApiError> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
     // Enforce the token's device/peer binding when the server provides peer
     // info (production serves with ConnectInfo; in-process tests may not).
     let requester_ip = request
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0.ip());
+    let range_header = request
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let path = state
         .ota
         .consume_token(&token, requester_ip)
         .map_err(|_| error_resp(StatusCode::NOT_FOUND, "unknown or expired token".into()))?;
-    let file = tokio::fs::File::open(&path)
+    let mut file = tokio::fs::File::open(&path)
         .await
         .map_err(|e| error_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("open: {e}")))?;
     let size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+
+    let parsed_range = match range_header.as_deref() {
+        Some(h) => match parse_byte_range(h, size) {
+            Ok(r) => r,
+            Err(()) => {
+                let mut resp = Response::new(axum::body::Body::empty());
+                *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                if let Ok(v) = header::HeaderValue::from_str(&format!("bytes */{size}")) {
+                    resp.headers_mut().insert(header::CONTENT_RANGE, v);
+                }
+                return Ok(resp);
+            }
+        },
+        None => None,
+    };
+
+    let (status, content_len, content_range, reader): (
+        StatusCode,
+        u64,
+        Option<String>,
+        tokio::io::Take<tokio::fs::File>,
+    ) = if let Some((start, end)) = parsed_range {
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|e| error_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("seek: {e}")))?;
+        let len = end - start + 1;
+        (
+            StatusCode::PARTIAL_CONTENT,
+            len,
+            Some(format!("bytes {start}-{end}/{size}")),
+            file.take(len),
+        )
+    } else {
+        (StatusCode::OK, size, None, file.take(size))
+    };
+
     // Stream in bounded chunks (no full-payload RAM buffering) with the
     // crates already in the tree: futures::stream::unfold over tokio reads.
-    let stream = futures::stream::unfold(file, |mut file| async move {
+    let stream = futures::stream::unfold(reader, |mut reader| async move {
         let mut buf = bytes::BytesMut::zeroed(64 * 1024);
-        match tokio::io::AsyncReadExt::read(&mut file, &mut buf).await {
+        match reader.read(&mut buf).await {
             Ok(0) => None,
-            Ok(n) => Some((Ok::<_, std::io::Error>(buf.split_to(n).freeze()), file)),
-            Err(e) => Some((Err(e), file)),
+            Ok(n) => Some((Ok::<_, std::io::Error>(buf.split_to(n).freeze()), reader)),
+            Err(e) => Some((Err(e), reader)),
         }
     });
     let mut resp = Response::new(axum::body::Body::from_stream(stream));
+    *resp.status_mut() = status;
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/vnd.android.package-archive"),
@@ -329,7 +427,16 @@ pub(super) async fn ota_file_download(
         header::CONTENT_DISPOSITION,
         header::HeaderValue::from_static("attachment; filename=\"home-mate-gateway.apk\""),
     );
-    if let Ok(v) = header::HeaderValue::from_str(&size.to_string()) {
+    resp.headers_mut().insert(
+        header::ACCEPT_RANGES,
+        header::HeaderValue::from_static("bytes"),
+    );
+    if let Some(cr) = content_range {
+        if let Ok(v) = header::HeaderValue::from_str(&cr) {
+            resp.headers_mut().insert(header::CONTENT_RANGE, v);
+        }
+    }
+    if let Ok(v) = header::HeaderValue::from_str(&content_len.to_string()) {
         resp.headers_mut().insert(header::CONTENT_LENGTH, v);
     }
     Ok(resp)
@@ -538,6 +645,88 @@ mod tests {
                 "paired bearer must unlock GET {path}"
             );
         }
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[tokio::test]
+    async fn ota_file_download_supports_http_range_206_resume_and_416() {
+        let (base, state) = spawn_app().await;
+        attach_single_device_gateway(
+            &state.hub,
+            1,
+            "r1-range",
+            &[crate::gateway::OTA_SELF_INSTALL_CAPABILITY],
+            true,
+        );
+        // Build a synthetic valid APK payload (> 4 KiB) and register it.
+        let mut apk = Vec::new();
+        apk.extend_from_slice(b"PK\x03\x04");
+        apk.extend_from_slice(b"AndroidManifest.xml");
+        apk.extend_from_slice(b"homes.mymate.gateway");
+        for i in 0u32..4096 {
+            apk.push((i % 251) as u8);
+        }
+        let staged = state
+            .data_dir
+            .join(crate::ota::OTA_CACHE_DIR)
+            .join(".range-fixture.apk");
+        std::fs::write(&staged, &apk).unwrap();
+        let (sha, size) = crate::ota::hash_file_streaming(&staged, OTA_MAX_ARTIFACT_BYTES).unwrap();
+        let art = state.ota.ingest_upload(&staged, size, sha, None).unwrap();
+
+        let client = reqwest::Client::new();
+
+        // 1. Range: bytes=1024- -> 206 Partial Content with exact remaining slice
+        let r1 = state
+            .ota
+            .apply("r1-range", &art.artifact_id, Some(461))
+            .unwrap();
+        let resp206 = client
+            .get(format!("{base}/ota/file/{}", r1.token))
+            .header("Range", "bytes=1024-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp206.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp206
+                .headers()
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(
+            resp206
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("bytes 1024-{}/{size}", size - 1).as_str())
+        );
+        let slice = resp206.bytes().await.unwrap();
+        assert_eq!(slice.as_ref(), &apk[1024..]);
+
+        // Fail then re-apply to test unsatisfiable Range -> 416
+        state
+            .ota
+            .on_progress("r1-range", "failed", None, Some("reset".into()), Some(461));
+        let r2 = state
+            .ota
+            .apply("r1-range", &art.artifact_id, Some(461))
+            .unwrap();
+        let resp416 = client
+            .get(format!("{base}/ota/file/{}", r2.token))
+            .header("Range", format!("bytes={}-", size + 100))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            resp416
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("bytes */{size}").as_str())
+        );
         let _ = std::fs::remove_dir_all(&state.data_dir);
     }
 }

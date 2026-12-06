@@ -7,6 +7,8 @@ Home Mate (小瑞) incorporates or interoperates with the following open-source 
 | Component | Version | License | Usage & Notes |
 | :--- | :--- | :--- | :--- |
 | `tokio` / `axum` / `tower` / `hyper` | 1.x / 0.8.x / 0.5.x / 1.x | `MIT` | Async runtime and HTTP/WebSocket management plane |
+| `tracing-appender` | `0.2.5` | `MIT` | Non-blocking lossy stdout tracing writer |
+| `crossbeam-channel` / `crossbeam-utils` | `0.5.17` / `0.8.23` | `MIT OR Apache-2.0` | Bounded non-blocking log channel (transitive via `tracing-appender`) |
 | `serde` / `serde_json` | 1.0.x | `MIT OR Apache-2.0` | JSON / LDJSON wire serialization |
 | `rusqlite` / `libsqlite3-sys` (bundled SQLite) | `0.43.0` / `0.40.0` | `MIT` / `Public Domain` | Embedded SQLite state persistence |
 | `symphonia` (`core`, `mp3`, `flac`, `isomp4`, `aac`, `pcm`, `wav`) | 0.5.5 | `MPL-2.0` | Unmodified audio stream decoding library; source code available upstream at https://github.com/pdeljanov/Symphonia (MPL-2.0 §3.2(a) notice) |

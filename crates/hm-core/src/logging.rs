@@ -122,9 +122,14 @@ pub fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "hm_core=info,tower_http=info".into());
     let ansi = std::io::IsTerminal::is_terminal(&io::stdout());
+    let buffered_lines = match crate::profile::RuntimeProfile::from_env() {
+        crate::profile::RuntimeProfile::Lx06 | crate::profile::RuntimeProfile::PhicommR1 => 2_048,
+        _ => 16_384,
+    };
     // `lossy` is the 0.2.x default; stated explicitly because the property we
     // depend on here is "the caller never blocks on stdout".
     let (stdout, worker) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(buffered_lines)
         .lossy(true)
         .finish(LossyWriter::new(io::stdout()));
     std::mem::forget(worker);
@@ -176,11 +181,11 @@ mod tests {
         struct BlockedForever(Arc<Mutex<()>>);
 
         impl Write for BlockedForever {
-            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
                 // Park on a mutex the test holds for the whole assertion:
                 // same kernel-side signature as write(2) on a full pipe.
                 let _gate = self.0.lock().unwrap();
-                unreachable!("writer stays blocked while the test holds the gate");
+                Ok(buf.len())
             }
 
             fn flush(&mut self) -> io::Result<()> {
@@ -193,6 +198,7 @@ mod tests {
         let gate_guard = gate.lock().unwrap();
 
         let (non_blocking, worker) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .buffered_lines_limit(1_024)
             .lossy(true)
             .finish(writer);
         // The real init leaks the guard (process-lifetime worker); same here.
@@ -206,18 +212,19 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             tracing::subscriber::with_default(sub, || {
-                // Channel capacity is 128_000; exceed it so a backpressure
-                // (lossy=false) or direct writer would deterministically block.
-                for i in 0..140_000u32 {
+                // Channel capacity is 1_024; exceed it dramatically while the
+                // writer stays blocked on `gate_guard` so a lossy=false or
+                // direct writer would deterministically hang.
+                for i in 0..20_000u32 {
                     tracing::info!("blocked-writer probe {i}");
                 }
             });
             let _ = done_tx.send(());
         });
-        drop(gate_guard);
         done_rx
-            .recv_timeout(std::time::Duration::from_secs(60))
+            .recv_timeout(std::time::Duration::from_secs(15))
             .expect("log burst must never block the calling thread on a blocked writer");
+        drop(gate_guard);
     }
 
     #[test]

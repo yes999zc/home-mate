@@ -973,6 +973,7 @@ impl DeviceHub {
                 gateway_version: Some("0.1.0".into()),
                 protocol_operating: 2,
                 peer_addr: None,
+                local_addr: None,
                 authenticated: true,
                 devices: [device.to_string()].into_iter().collect(),
                 outbound: tx,

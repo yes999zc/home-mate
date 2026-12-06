@@ -732,6 +732,137 @@ async fn apply_to_a_linux_shaped_device_is_refused() {
     cleanup(&env);
 }
 
+#[tokio::test]
+async fn build_download_url_uses_core_local_ip_never_gateway_peer_ip_and_brackets_ipv6() {
+    // Household mode: gateway at 192.0.2.21 dials Core on 192.0.2.168:8932.
+    let env = env_with("r1-lan", &[OTA_SELF_INSTALL_CAPABILITY], true);
+    crate::gateway::ota::test_support::attach_single_device_gateway_with_addrs(
+        &env.hub,
+        2,
+        "r1-lan",
+        &[OTA_SELF_INSTALL_CAPABILITY],
+        true,
+        Some(std::net::SocketAddr::from(([192, 0, 2, 21], 54321))),
+        Some(std::net::SocketAddr::from(([192, 0, 2, 168], 8932))),
+    );
+    let artifact = put_artifact(&env, b"household-apk");
+    let receipt = env
+        .service
+        .apply("r1-lan", &artifact.artifact_id, Some(461))
+        .expect("household apply must succeed");
+    assert!(
+        receipt.url.starts_with("http://192.0.2.168:"),
+        "download URL must advertise Core's local_addr (192.0.2.168), not gateway peer_addr: {}",
+        receipt.url
+    );
+    assert!(
+        !receipt.url.contains("192.0.2.21"),
+        "download URL must never point at gateway's own IP: {}",
+        receipt.url
+    );
+
+    // IPv6 host brackets: Core at fd00::168 accepted gateway at fd00::21.
+    crate::gateway::ota::test_support::attach_single_device_gateway_with_addrs(
+        &env.hub,
+        3,
+        "r1-v6",
+        &[OTA_SELF_INSTALL_CAPABILITY],
+        true,
+        Some(std::net::SocketAddr::new(
+            "fd00::21".parse().unwrap(),
+            54322,
+        )),
+        Some(std::net::SocketAddr::new(
+            "fd00::168".parse().unwrap(),
+            8932,
+        )),
+    );
+    let receipt_v6 = env
+        .service
+        .apply("r1-v6", &artifact.artifact_id, Some(461))
+        .expect("ipv6 apply must succeed");
+    assert!(
+        receipt_v6.url.starts_with("http://[fd00::168]:"),
+        "IPv6 download URL must bracket host: {}",
+        receipt_v6.url
+    );
+    cleanup(&env);
+}
+
+#[tokio::test]
+async fn on_progress_ignores_late_frames_after_terminal_done_or_failed() {
+    let env = env_with("r1-term", &[OTA_SELF_INSTALL_CAPABILITY], true);
+    let artifact = put_artifact(&env, b"terminal-guard-apk");
+    env.service
+        .apply("r1-term", &artifact.artifact_id, Some(461))
+        .unwrap();
+    env.service.on_progress(
+        "r1-term",
+        "failed",
+        None,
+        Some("sha_mismatch".into()),
+        Some(461),
+    );
+    assert_eq!(env.service.status("r1-term").state, OtaState::Failed);
+    // Late downloading frame must NOT resurrect Failed back to DeviceDownloading.
+    env.service
+        .on_progress("r1-term", "downloading", Some(50), None, Some(461));
+    assert_eq!(env.service.status("r1-term").state, OtaState::Failed);
+
+    // Re-apply and complete to Done, then verify late failed frame cannot clobber Done.
+    env.service
+        .apply("r1-term", &artifact.artifact_id, Some(461))
+        .unwrap();
+    env.service
+        .on_progress("r1-term", "installing", None, None, Some(461));
+    env.service.on_device_left("r1-term");
+    env.service
+        .on_device_joined_with_version_code("r1-term", Some(461));
+    assert_eq!(env.service.status("r1-term").state, OtaState::Done);
+    env.service.on_progress(
+        "r1-term",
+        "failed",
+        None,
+        Some("install_timeout".into()),
+        Some(461),
+    );
+    assert_eq!(env.service.status("r1-term").state, OtaState::Done);
+    cleanup(&env);
+}
+
+#[tokio::test]
+async fn fetch_channel_rejects_non_apk_payload_even_when_sha256_matches() {
+    let env = env_with("r1-a", &[OTA_SELF_INSTALL_CAPABILITY], true);
+    let payload = b"not a zip or apk payload at all".to_vec();
+    let apk_url = serve_once(payload.clone(), "application/octet-stream").await;
+    let claimed = Sha256::digest(&payload);
+    let manifest = ChannelManifest {
+        version: "2.6.1".into(),
+        version_code: 461,
+        url: apk_url,
+        sha256: format!("{claimed:x}"),
+        size: payload.len() as u64,
+    };
+    let channel_url = serve_once(serde_json::to_vec(&manifest).unwrap(), "application/json").await;
+    let err = env
+        .service
+        .fetch_channel(Some(&channel_url))
+        .await
+        .unwrap_err();
+    assert!(err.contains("invalid apk"), "unexpected err: {err}");
+    assert!(env.service.artifacts().is_empty());
+    cleanup(&env);
+}
+
+#[test]
+fn validate_channel_url_blocks_non_http_and_link_local_metadata() {
+    assert!(validate_channel_url("file:///etc/passwd").is_err());
+    assert!(validate_channel_url("http://169.254.169.254/latest/meta-data/").is_err());
+    assert!(validate_channel_url("http://0.0.0.0:8080/version.json").is_err());
+    assert!(validate_channel_url("http://[fe80::1]/version.json").is_err());
+    assert!(validate_channel_url("https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.1/version.json").is_ok());
+}
+
 fn cleanup(env: &TestEnv) {
     let _ = std::fs::remove_dir_all(&env.data_dir);
 }

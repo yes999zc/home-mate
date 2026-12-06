@@ -28,7 +28,7 @@ FROM debian:bookworm-slim
 ARG HM_CORE_BUILD=unknown
 LABEL org.opencontainers.image.title="Home Mate Core" \
       org.opencontainers.image.description="Home Mate self-hosted AI voice assistant core brain & Vue 3 management console (with built-in Silero VAD v4)" \
-      org.opencontainers.image.url="https://mymate.homes" \
+      org.opencontainers.image.url="https://harness.fan" \
       org.opencontainers.image.source="https://github.com/yes999zc/home-mate" \
       org.opencontainers.image.version="${HM_CORE_BUILD}" \
       org.opencontainers.image.licenses="AGPL-3.0-only"

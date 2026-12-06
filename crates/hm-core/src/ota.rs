@@ -454,6 +454,11 @@ impl OtaService {
             // Progress for a device we never dispatched to: record-only.
             return;
         };
+        if !ota.state.is_in_flight() {
+            // Guard terminal states (Done / Failed / Idle) against late or
+            // reordered progress frames arriving after completion/failure.
+            return;
+        }
         ota.percent = percent;
         ota.version_code = version_code.or(ota.version_code);
         ota.updated_at = now;
@@ -803,41 +808,30 @@ impl OtaService {
             .map(str::to_string)
             .or_else(|| self.channel_url())
             .ok_or_else(|| "no channel_url configured".to_string())?;
-        let raw = reqwest::Client::new()
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| format!("channel fetch: {e}"))?
-            .text()
-            .await
-            .map_err(|e| format!("channel read: {e}"))?;
+        validate_channel_url(&url)?;
+        let raw = fetch_text_capped(&url, OTA_MAX_MANIFEST_BYTES).await?;
         let manifest: ChannelManifest =
             serde_json::from_str(raw.trim()).map_err(|e| format!("version.json parse: {e}"))?;
         validate_manifest(&manifest)?;
+        validate_channel_url(&manifest.url)?;
         Ok(manifest)
     }
 
     /// Download the channel APK, stream SHA-256, verify against version.json,
-    /// store in the cache. `channel_url` None = the configured channel.
+    /// validate APK structure, and store in the cache. `channel_url` None = the configured channel.
     pub async fn fetch_channel(&self, channel_url: Option<&str>) -> Result<OtaArtifact, String> {
         let manifest = self.check_channel(channel_url).await?;
         let staged = self
             .cache_dir
             .join(format!(".staging-{}", crate::id::next("ota")));
-        let size = download_and_hash(&manifest.url, &staged, OTA_MAX_ARTIFACT_BYTES).await?;
-        if let Some(expected) = read_file_sha256(&staged) {
-            if expected != manifest.sha256 {
-                let _ = std::fs::remove_file(&staged);
-                return Err(format!(
-                    "sha256 mismatch: version.json says {}, download hashed {}",
-                    manifest.sha256, expected
-                ));
-            }
-        } else {
+        let (size, actual_sha) =
+            download_and_hash(&manifest.url, &staged, OTA_MAX_ARTIFACT_BYTES).await?;
+        if actual_sha != manifest.sha256 {
             let _ = std::fs::remove_file(&staged);
-            return Err("hash read failed".into());
+            return Err(format!(
+                "sha256 mismatch: version.json says {}, download hashed {}",
+                manifest.sha256, actual_sha
+            ));
         }
         if size != manifest.size {
             let _ = std::fs::remove_file(&staged);
@@ -845,6 +839,16 @@ impl OtaService {
                 "size mismatch: version.json says {}, downloaded {}",
                 manifest.size, size
             ));
+        }
+        let staged_for_validate = staged.clone();
+        let valid = tokio::task::spawn_blocking(move || {
+            validate_apk_file(&staged_for_validate, OTA_MAX_ARTIFACT_BYTES)
+        })
+        .await
+        .map_err(|e| format!("apk validate join: {e}"))?;
+        if let Err(e) = valid {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("invalid apk from channel: {e}"));
         }
         let artifact = OtaArtifact {
             artifact_id: manifest.sha256.clone(),
@@ -937,6 +941,17 @@ impl OtaService {
         let token = crate::id::next("otadl");
         let url = build_download_url(&self.hub, device, &token);
         let mut inner = lock(&self.inner);
+        // Atomic TOCTOU re-check inside the same critical section that claims
+        // `OtaState::Preparing` so two concurrent `apply()` calls cannot race.
+        if inner
+            .devices
+            .get(device)
+            .is_some_and(|o| o.state.is_in_flight())
+        {
+            return Err(OtaApplyError::Conflict(format!(
+                "an OTA is already in flight for '{device}'"
+            )));
+        }
         // One outstanding token per device: a fresh apply invalidates the
         // previous URL so an old link can never serve a new dispatch.
         inner.tokens.retain(|_, t| t.device != device);
@@ -982,8 +997,13 @@ impl OtaService {
         }
         let mut inner = lock(&self.inner);
         if let Some(ota) = inner.devices.get_mut(device) {
-            ota.state = OtaState::Pushing;
-            ota.updated_at = crate::id::now_ms();
+            // Only advance `Preparing -> Pushing`; if the gateway already
+            // echoed `downloading`/`verifying`/`failed` before we re-acquired
+            // the lock, never regress it back to `Pushing`.
+            if ota.state == OtaState::Preparing {
+                ota.state = OtaState::Pushing;
+                ota.updated_at = crate::id::now_ms();
+            }
         }
         Ok(TokenReceipt {
             token,
@@ -1071,13 +1091,87 @@ fn validate_manifest(m: &ChannelManifest) -> Result<(), String> {
     Ok(())
 }
 
-/// Build the one-time download URL on the host the gateway actually used to
-/// reach the core: loopback stays loopback (standalone), the peer IP is used
-/// in household mode. Port = `HM_BIND` (or the 8930 default).
+const OTA_MAX_MANIFEST_BYTES: usize = 64 * 1024;
+
+/// Validate an OTA channel/APK URL against basic SSRF hazards:
+/// - only `http://` and `https://` are allowed;
+/// - cloud metadata / link-local (`169.254.0.0/16`, `fe80::/10`) and
+///   unspecified (`0.0.0.0`, `::`) addresses are always rejected;
+/// - loopback (`127.0.0.0/8`, `::1`, `localhost`) is rejected in production
+///   unless `HM_OTA_ALLOW_LOOPBACK_CHANNEL=1` (always allowed in `#[cfg(test)]`).
+pub(crate) fn validate_channel_url(raw: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(raw).map_err(|e| format!("invalid channel url: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("unsupported channel url scheme '{other}'")),
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "channel url missing host".to_string())?;
+    let allow_loopback = cfg!(test)
+        || std::env::var("HM_OTA_ALLOW_LOOPBACK_CHANNEL")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !allow_loopback && host.eq_ignore_ascii_case("localhost") {
+        return Err("channel url must not target loopback host 'localhost'".into());
+    }
+    let ip_str = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+        let forbidden = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_unspecified() || v4.is_link_local() || (!allow_loopback && v4.is_loopback())
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unspecified()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                    || (!allow_loopback && v6.is_loopback())
+            }
+        };
+        if forbidden {
+            return Err(format!("channel url targets disallowed host '{ip}'"));
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_text_capped(url: &str, max_bytes: usize) -> Result<String, String> {
+    use futures::StreamExt;
+    let res = reqwest::Client::new()
+        .get(url)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("channel fetch: {e}"))?;
+    let mut buf = Vec::new();
+    let mut stream = res.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("channel read: {e}"))?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("version.json exceeds {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| format!("version.json utf-8: {e}"))
+}
+
+/// Format an IP address for an HTTP URL host (IPv6 literals require `[...]`).
+fn format_url_host(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+    }
+}
+
+/// Build the one-time download URL on the Core host IP that accepted the
+/// gateway's TCP connection (`local_addr`, never the gateway's own `peer_addr`):
+/// loopback stays `127.0.0.1` in standalone mode, and Core's LAN/Tailscale IP
+/// is advertised in household mode. Port = `HM_BIND` (or the 8930 default).
 fn build_download_url(hub: &DeviceHub, device: &str, token: &str) -> String {
     let host = hub
-        .device_peer_ip(device)
-        .map(|ip| ip.to_string())
+        .device_local_ip(device)
+        .filter(|ip| !ip.is_unspecified())
+        .map(format_url_host)
         .unwrap_or_else(|| "127.0.0.1".into());
     let port = std::env::var("HM_BIND")
         .ok()
@@ -1086,11 +1180,15 @@ fn build_download_url(hub: &DeviceHub, device: &str, token: &str) -> String {
     format!("http://{host}:{port}/ota/file/{token}")
 }
 
-/// Stream a URL to `dest`, hashing as it goes. Enforces the byte cap while
-/// streaming (a lying Content-Length cannot buffer past the limit).
-async fn download_and_hash(url: &str, dest: &Path, max_bytes: u64) -> Result<u64, String> {
+/// Stream a URL to `dest`, hashing SHA-256 in a single pass. Enforces the byte
+/// cap while streaming (a lying Content-Length cannot buffer past the limit).
+async fn download_and_hash(
+    url: &str,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<(u64, String), String> {
     use futures::StreamExt;
-    use std::io::Write;
+    use tokio::io::AsyncWriteExt;
     let res = reqwest::Client::new()
         .get(url)
         .timeout(std::time::Duration::from_secs(300))
@@ -1098,8 +1196,9 @@ async fn download_and_hash(url: &str, dest: &Path, max_bytes: u64) -> Result<u64
         .await
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("apk download: {e}"))?;
-    let file = std::fs::File::create(dest).map_err(|e| format!("staging create: {e}"))?;
-    let mut out = std::io::BufWriter::new(file);
+    let mut out = tokio::fs::File::create(dest)
+        .await
+        .map_err(|e| format!("staging create: {e}"))?;
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     let mut stream = res.bytes_stream();
@@ -1107,27 +1206,22 @@ async fn download_and_hash(url: &str, dest: &Path, max_bytes: u64) -> Result<u64
         let chunk = chunk.map_err(|e| format!("apk read: {e}"))?;
         written = written.saturating_add(chunk.len() as u64);
         if written > max_bytes {
-            let _ = std::fs::remove_file(dest);
+            drop(out);
+            let _ = tokio::fs::remove_file(dest).await;
             return Err(format!("apk exceeds {max_bytes} byte limit"));
         }
         hasher.update(&chunk);
-        out.write_all(&chunk).map_err(|e| {
-            let _ = std::fs::remove_file(dest);
-            format!("staging write: {e}")
-        })?;
+        if let Err(e) = out.write_all(&chunk).await {
+            drop(out);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(format!("staging write: {e}"));
+        }
     }
-    out.flush().map_err(|e| format!("staging flush: {e}"))?;
+    out.flush()
+        .await
+        .map_err(|e| format!("staging flush: {e}"))?;
     drop(out);
-    let _ = res; // response dropped; stream consumed
-    Ok(written)
-}
-
-fn read_file_sha256(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut reader, &mut hasher).ok()?;
-    Some(format!("{:x}", hasher.finalize()))
+    Ok((written, format!("{:x}", hasher.finalize())))
 }
 
 /// Stream a file's sha256 (hex) to `sink`, enforcing `max_bytes`.

@@ -92,15 +92,27 @@ impl DeviceHub {
         st.ota_version_code_by_conn.get(conn_id).copied()
     }
 
-    /// IP the gateway actually used to reach the core. The one-time APK
-    /// download URL is built on this host: loopback stays loopback in
-    /// standalone mode, a LAN IP is used in household mode.
+    /// Remote peer IP of the gateway TCP connection, used for one-time OTA
+    /// download token IP-binding (contract v0.36).
     pub fn device_peer_ip(&self, device: &str) -> Option<std::net::IpAddr> {
         let st = self.lock_state();
         let conn_id = st.device_to_conn.get(device)?;
         st.connections
             .get(conn_id)
             .and_then(|c| c.peer_addr)
+            .map(|a| a.ip())
+    }
+
+    /// Local IP on which `hm-core` accepted the gateway's TCP connection.
+    /// The one-time APK download URL is built on THIS host: loopback stays
+    /// `127.0.0.1` in standalone mode, and the core's LAN/Tailscale IP is
+    /// advertised in household mode (never the gateway's own peer IP).
+    pub fn device_local_ip(&self, device: &str) -> Option<std::net::IpAddr> {
+        let st = self.lock_state();
+        let conn_id = st.device_to_conn.get(device)?;
+        st.connections
+            .get(conn_id)
+            .and_then(|c| c.local_addr)
             .map(|a| a.ip())
     }
 
@@ -238,6 +250,26 @@ pub(crate) mod test_support {
         caps: &[&str],
         online: bool,
     ) {
+        attach_single_device_gateway_with_addrs(
+            hub,
+            generation,
+            device,
+            caps,
+            online,
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 8932))),
+        );
+    }
+
+    pub(crate) fn attach_single_device_gateway_with_addrs(
+        hub: &DeviceHub,
+        generation: u64,
+        device: &str,
+        caps: &[&str],
+        online: bool,
+        peer_addr: Option<std::net::SocketAddr>,
+        local_addr: Option<std::net::SocketAddr>,
+    ) {
         let (tx, rx) = outbound_channel();
         // Keep the receiver alive (leaked, test-only) so command frames can
         // actually be enqueued instead of hitting a closed channel.
@@ -253,7 +285,8 @@ pub(crate) mod test_support {
                     gateway: "home-mate-gateway-android".into(),
                     gateway_version: Some("0.1.0".into()),
                     protocol_operating: 2,
-                    peer_addr: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
+                    peer_addr,
+                    local_addr,
                     authenticated: true,
                     devices: [device.to_string()].into_iter().collect(),
                     outbound: tx,
@@ -488,6 +521,7 @@ mod tests {
                     gateway_version: Some("0.1.0".into()),
                     protocol_operating: 2,
                     peer_addr: None,
+                    local_addr: None,
                     authenticated: true,
                     devices: ["r1-a".to_string()].into_iter().collect(),
                     outbound: outbound_channel().0,
@@ -543,6 +577,7 @@ mod tests {
                     gateway_version: None,
                     protocol_operating: 2,
                     peer_addr: None,
+                    local_addr: None,
                     authenticated: true,
                     devices: ["a".to_string(), "b".to_string()].into_iter().collect(),
                     outbound: outbound_channel().0,

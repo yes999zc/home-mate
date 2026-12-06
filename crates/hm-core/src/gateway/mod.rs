@@ -164,6 +164,7 @@ struct ConnSlot {
     gateway_version: Option<String>,
     protocol_operating: u32,
     peer_addr: Option<std::net::SocketAddr>,
+    local_addr: Option<std::net::SocketAddr>,
     authenticated: bool,
     devices: std::collections::HashSet<String>,
     outbound: outbound::OutboundSender,
@@ -699,6 +700,7 @@ impl DeviceHub {
                 gateway_version: None,
                 protocol_operating: crate::DEVICE_PROTOCOL_VERSION,
                 peer_addr: None,
+                local_addr: None,
                 authenticated: true,
                 devices: std::collections::HashSet::new(),
                 outbound: tx,
@@ -969,6 +971,7 @@ impl DeviceHub {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let _connection_task =
             transport_metrics::LiveTask::enter(&self.transport_tasks.connections);
+        let local_addr = stream.local_addr().ok();
         Self::configure_gateway_socket(&stream, peer_addr);
         let (rd, mut wr) = stream.into_split();
         let mut lines = CappedLineReader::new(BufReader::new(rd));
@@ -1346,6 +1349,7 @@ impl DeviceHub {
                         gateway_version: gateway_version.clone(),
                         protocol_operating: operating,
                         peer_addr,
+                        local_addr,
                         authenticated,
                         devices: owned_devices,
                         outbound: tx.clone(),

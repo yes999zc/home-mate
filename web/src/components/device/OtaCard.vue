@@ -178,7 +178,7 @@ function schedulePoll(): void {
     pollTimer = null
   }
   if (status.value && otaInFlight(status.value.state) && deviceId.value) {
-    pollTimer = setInterval(() => void refreshStatus(), 2000)
+    pollTimer = setInterval(() => void refreshStatus().catch(() => {}), 2000)
   }
 }
 
@@ -380,7 +380,7 @@ onUnmounted(() => {
           v-if="status.state === 'failed' && retryable"
           type="button"
           class="btn"
-          :disabled="busy"
+          :disabled="busy || !online"
           @click="retry"
         >
           {{ t('otaRetry') }}
