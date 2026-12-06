@@ -362,10 +362,7 @@ fn ensure_core_id(store: &Store) -> String {
         }
     }
     let mut bytes = [0u8; 8];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut bytes);
-    }
+    let _ = getrandom::getrandom(&mut bytes);
     if bytes == [0u8; 8] {
         bytes = crate::id::now_ms().to_be_bytes();
     }
@@ -374,16 +371,12 @@ fn ensure_core_id(store: &Store) -> String {
     generated
 }
 
-/// 32 bytes from the kernel CSPRNG, base64url (no padding) after `hm1_`.
+/// 32 bytes from the OS CSPRNG, base64url (no padding) after `hm1_`.
 fn fresh_token() -> String {
     use base64::Engine;
     let mut bytes = [0u8; 32];
-    // Linux/macOS: /dev/urandom always exists; a failure is fatal for the
-    // caller's intent (never fall back to a predictable token).
-    let mut f = std::fs::File::open("/dev/urandom").expect("open /dev/urandom for API token");
-    use std::io::Read;
-    f.read_exact(&mut bytes)
-        .expect("read 32 random bytes for API token");
+    // Never fall back to a predictable token if the OS CSPRNG fails.
+    getrandom::getrandom(&mut bytes).expect("OS CSPRNG for API token");
     format!(
         "{TOKEN_PREFIX}{}",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)

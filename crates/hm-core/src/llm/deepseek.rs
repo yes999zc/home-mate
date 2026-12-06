@@ -37,6 +37,7 @@ fn shared_llm_client() -> reqwest::Client {
     LLM_HTTP
         .get_or_init(|| {
             crate::net::apply_resolver(reqwest::Client::builder())
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(180))
                 .build()

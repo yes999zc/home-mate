@@ -119,7 +119,7 @@ impl VoicePipeline {
             },
         };
         let path = assets_dir.join(asset);
-        let wav = match std::fs::read(&path) {
+        let wav = match tokio::fs::read(&path).await {
             Ok(w) => w,
             Err(e) => return json!({ "ok": false, "error": format!("读取资产失败 {asset}：{e}") }),
         };
@@ -250,15 +250,21 @@ impl VoicePipeline {
         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         probe_guard.disarm();
         let dir = probe_guard.dir().to_string();
-        let read = |name: &str| -> Result<Vec<i16>, String> {
-            let bytes =
-                std::fs::read(format!("{dir}/{name}")).map_err(|e| format!("{dir}/{name}: {e}"))?;
-            Ok(bytes
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                .collect())
+        let read_track = |name: &str| {
+            let path = format!("{dir}/{name}");
+            async move {
+                let bytes = tokio::fs::read(&path)
+                    .await
+                    .map_err(|e| format!("{path}: {e}"))?;
+                Ok::<Vec<i16>, String>(
+                    bytes
+                        .chunks_exact(2)
+                        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                        .collect(),
+                )
+            }
         };
-        let tracks = (read("write.pcm"), read("capture.pcm"));
+        let tracks = tokio::join!(read_track("write.pcm"), read_track("capture.pcm"));
         drop(probe_guard);
         let (write, capture) = match tracks {
             (Ok(w), Ok(c)) => (w, c),
@@ -305,7 +311,7 @@ impl VoicePipeline {
         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         probe_guard.disarm();
         let path = format!("{}/mics.pcm", probe_guard.dir());
-        let read_res = std::fs::read(&path);
+        let read_res = tokio::fs::read(&path).await;
         drop(probe_guard);
         let bytes = match read_res {
             Ok(b) => b,
@@ -1916,8 +1922,11 @@ impl VoicePipeline {
             dev["follow_window_ms"] = json!(eff.follow_window_ms);
             dev["context_window_ms"] = json!(eff.context_window_ms);
             dev["followup_credits"] = json!(eff.followup_credits);
-            let (dev_kws_threshold, dev_kws_score) =
-                settings.effective_kws_for(&name, self.hub.kws_device_class(&name));
+            let (dev_kws_threshold, dev_kws_score) = settings.effective_kws_for_with_defaults(
+                &name,
+                self.hub.kws_device_class(&name),
+                self.hub.hello_kws_defaults(&name),
+            );
             dev["kws_threshold"] = json!(dev_kws_threshold);
             dev["kws_score"] = json!(dev_kws_score);
             dev["asr_wake_fallback"] = json!(eff.proactive_asr_wake);
@@ -2089,7 +2098,11 @@ impl VoicePipeline {
         // Contract v2 #4: the spotter's tunable sensitivity (the CONFIG; the
         // applied numbers per device are in `devices[*].kws`).
         let (top_kws_threshold, top_kws_score) = match resolved_for {
-            Some(dev) => settings.effective_kws_for(dev, self.hub.kws_device_class(dev)),
+            Some(dev) => settings.effective_kws_for_with_defaults(
+                dev,
+                self.hub.kws_device_class(dev),
+                self.hub.hello_kws_defaults(dev),
+            ),
             None => (settings.kws_threshold, settings.kws_score),
         };
         snap["kws_threshold"] = json!(top_kws_threshold);

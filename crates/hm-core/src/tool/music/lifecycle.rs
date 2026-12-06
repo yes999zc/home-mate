@@ -428,6 +428,8 @@ mod tests {
                 capabilities: vec!["audio_in".into(), "audio_out".into()],
                 audio_profile: "android_farfield_v1".into(),
                 wifi_ssid: None,
+                default_kws_threshold: None,
+                default_kws_score: None,
             }],
             aec_tail_ms: Some(160),
             profile_version: Some("android-v2".into()),

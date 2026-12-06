@@ -82,6 +82,8 @@ async fn spawn_mock_v2_gateway(
             capabilities: capabilities.into_iter().map(str::to_string).collect(),
             audio_profile: "lx06".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }],
         aec_tail_ms: None,
         profile_version: None,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Stop submission and hardware evidence are separate facts (wire v0 compatible).
 use super::*;
 use serde::Serialize;

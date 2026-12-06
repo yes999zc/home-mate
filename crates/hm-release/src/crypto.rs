@@ -117,9 +117,7 @@ pub fn keygen(path: &Path) -> Result<(String, String), String> {
         ));
     }
     let mut seed = [0u8; 32];
-    let mut f = std::fs::File::open("/dev/urandom").map_err(|e| format!("urandom: {e}"))?;
-    f.read_exact(&mut seed)
-        .map_err(|e| format!("urandom: {e}"))?;
+    getrandom::getrandom(&mut seed).map_err(|e| format!("csprng: {e}"))?;
     let key = SigningKey::from_bytes(&seed);
     let pub_hex = to_hex(key.verifying_key().as_bytes());
     if let Some(parent) = path.parent() {

@@ -300,6 +300,7 @@ fn shared_client(
     static_client
         .get_or_init(|| {
             crate::net::apply_resolver(reqwest::Client::builder())
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(timeout_secs))
                 .build()
                 .expect("reqwest client")

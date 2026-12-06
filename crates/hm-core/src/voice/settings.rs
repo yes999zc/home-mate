@@ -628,11 +628,18 @@ impl VoiceSettings {
 
     /// Resolve effective `(kws_threshold, kws_score)` for `device`.
     ///
-    /// Explicit per-device overrides always win. When no per-device override is
-    /// set, Android gateways use mobile-calibrated defaults (`0.22 / 3.00`) and
-    /// LX06 speakers use LX06-calibrated defaults (`0.20 / 2.50`) instead of
-    /// copying Dot2's node-global values.
-    pub fn effective_kws_for(&self, device: &str, class: DeviceKwsClass) -> (f64, f64) {
+    /// Precedence (highest first):
+    /// 1. Explicit per-device override in `self.device_overrides[device]`.
+    /// 2. Gateway-declared hardware defaults from `HelloDevice`
+    ///    (`default_kws_threshold` / `default_kws_score`).
+    /// 3. Legacy `DeviceKwsClass` fallback (`Android` `0.22 / 3.00`, `Lx06`
+    ///    `0.20 / 2.50`, `Standard` node-global values).
+    pub fn effective_kws_for_with_defaults(
+        &self,
+        device: &str,
+        class: DeviceKwsClass,
+        hello_defaults: (Option<f64>, Option<f64>),
+    ) -> (f64, f64) {
         let ov = self.device_overrides.get(device);
         let (fallback_threshold, fallback_score) = match class {
             DeviceKwsClass::Android => {
@@ -643,9 +650,17 @@ impl VoiceSettings {
         };
         let threshold = ov
             .and_then(|o| o.kws_threshold)
+            .or(hello_defaults.0)
             .unwrap_or(fallback_threshold);
-        let score = ov.and_then(|o| o.kws_score).unwrap_or(fallback_score);
+        let score = ov
+            .and_then(|o| o.kws_score)
+            .or(hello_defaults.1)
+            .unwrap_or(fallback_score);
         (threshold, score)
+    }
+
+    pub fn effective_kws_for(&self, device: &str, class: DeviceKwsClass) -> (f64, f64) {
+        self.effective_kws_for_with_defaults(device, class, (None, None))
     }
 
     pub(crate) fn continue_command(&self) -> Option<&str> {

@@ -23,7 +23,11 @@ set -eu
 
 TARGET=aarch64-unknown-linux-musl
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-cd "$HERE"
+SRC_LINK="/tmp/hm-core-build-src"
+rm -f "$SRC_LINK"
+ln -s "$HERE" "$SRC_LINK"
+trap 'rm -f "$SRC_LINK"' EXIT
+cd "$SRC_LINK"
 
 SLIM=0
 for arg in "$@"; do
@@ -48,8 +52,27 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
 # keeps the binary compact and well below the core update endpoint's 32 MiB
 # body limit. Stripping is safe here because the assertions below read the
 # .comment strings, not the symbol table.
-RUSTFLAGS="${RUSTFLAGS:-} -C strip=symbols"
-export RUSTFLAGS
+# Remap build/cargo/rustc paths via CARGO_ENCODED_RUSTFLAGS (\037-delimited)
+# and space-free symlink SRC_LINK so release binaries stay zero-leak.
+CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+SEP=$(printf '\037')
+ENCODED_FLAGS="-C${SEP}strip=symbols"
+ENCODED_FLAGS="${ENCODED_FLAGS}${SEP}--remap-path-prefix=${SRC_LINK}=/src"
+ENCODED_FLAGS="${ENCODED_FLAGS}${SEP}--remap-path-prefix=${HERE}=/src"
+ENCODED_FLAGS="${ENCODED_FLAGS}${SEP}--remap-path-prefix=${CARGO_HOME_DIR}/registry/src=/cargo/registry"
+ENCODED_FLAGS="${ENCODED_FLAGS}${SEP}--remap-path-prefix=${CARGO_HOME_DIR}/git/checkouts=/cargo/git"
+ENCODED_FLAGS="${ENCODED_FLAGS}${SEP}--remap-path-prefix=${SYSROOT}/lib/rustlib/src/rust=/rustc"
+if [ -n "${RUSTFLAGS:-}" ]; then
+    for flag in $RUSTFLAGS; do
+        ENCODED_FLAGS="${ENCODED_FLAGS}${SEP}${flag}"
+    done
+fi
+unset RUSTFLAGS
+CARGO_ENCODED_RUSTFLAGS="$ENCODED_FLAGS"
+export CARGO_ENCODED_RUSTFLAGS
+
+CFLAGS_aarch64_unknown_linux_musl="${CFLAGS_aarch64_unknown_linux_musl:-} -ffile-prefix-map=${SRC_LINK}=/src"
+export CFLAGS_aarch64_unknown_linux_musl
 
 if [ "$SLIM" -eq 1 ]; then
     cargo zigbuild --target "$TARGET" --release -p hm-core --no-default-features
@@ -84,5 +107,23 @@ PY
 # up in build logs before it becomes a hard failure); exit 1 = over 32 MiB,
 # do not ship.
 python3 -I "$HERE/tools/size_gate.py" "$BIN"
+python3 -I "$HERE/tools/check_binary_leaks.py" --workspace-root "$SRC_LINK" "$BIN"
+python3 -I - "$BIN" <<'PY'
+import re, subprocess, sys
+bin_path = sys.argv[1]
+s = subprocess.run(["strings", "-a", bin_path], capture_output=True, text=True, errors="replace").stdout
+patterns = [
+    ("local /Users/ path", re.compile(r"/Users/")),
+    ("cargo registry path", re.compile(r"/\.cargo/registry")),
+    ("private LAN IP", re.compile(r"192\.168\.5\.")),
+    ("Tailscale IP", re.compile(r"100\.67\.")),
+    ("private repo slug", re.compile("home-mate" + "-b")),
+]
+for label, pat in patterns:
+    m = pat.search(s)
+    if m:
+        sys.exit(f"FAIL: {bin_path} leaked {label}: {m.group(0)}")
+print("PASS  zero-leak strings check")
+PY
 
 echo "build_core: $BIN"

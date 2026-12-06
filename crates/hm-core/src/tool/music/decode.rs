@@ -103,12 +103,61 @@ impl PcmDecimator {
     }
 }
 
+/// Cooperative, cancel-safe cancellation token for the music HTTP reader and
+/// blocking decoder thread, backed by `tokio::sync::watch` so `.cancelled()`
+/// never misses an edge inside `tokio::select!`.
+#[derive(Clone)]
+pub(crate) struct DecoderCancel {
+    tx: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+pub(crate) struct DecoderCancelGuard {
+    cancel: DecoderCancel,
+}
+
+impl Drop for DecoderCancelGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl DecoderCancel {
+    pub(crate) fn new() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        Self {
+            tx: std::sync::Arc::new(tx),
+            rx,
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    pub(crate) async fn cancelled(&mut self) {
+        let _ = self.rx.wait_for(|&v| v).await;
+    }
+
+    pub(crate) fn drop_guard(&self) -> DecoderCancelGuard {
+        DecoderCancelGuard {
+            cancel: self.clone(),
+        }
+    }
+}
+
 /// A `Read` over the HTTP body: the async side pulls chunks, this side blocks
 /// on them. That single seam keeps a 4-minute song at one block of memory
 /// instead of a 46 MB PCM buffer on a box with 482 MB of RAM, and it gives the
 /// decoder natural backpressure (a stop stops reading the response).
 struct ChannelReader {
     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    cancel: DecoderCancel,
+    out_closed: tokio::sync::mpsc::Sender<PcmBlock>,
     buf: Vec<u8>,
     pos: usize,
 }
@@ -118,9 +167,15 @@ impl std::io::Read for ChannelReader {
         if out.is_empty() {
             return Ok(0);
         }
+        if self.cancel.is_cancelled() || self.out_closed.is_closed() {
+            return Ok(0);
+        }
         while self.pos >= self.buf.len() {
             match self.rx.blocking_recv() {
                 Some(b) => {
+                    if self.cancel.is_cancelled() || self.out_closed.is_closed() {
+                        return Ok(0);
+                    }
                     self.buf = b;
                     self.pos = 0;
                 }
@@ -198,6 +253,7 @@ pub(crate) fn spawn_decoder(
     out: tokio::sync::mpsc::Sender<PcmBlock>,
     is_live: bool,
     stop: std::sync::Arc<StreamStop>,
+    cancel: DecoderCancel,
 ) -> tokio::task::JoinHandle<()> {
     let reader_stop = stop.clone();
     let max_encoded_bytes: u64 = if is_live {
@@ -213,19 +269,46 @@ pub(crate) fn spawn_decoder(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let mut reader_cancel = cancel.clone();
+    let reader_out_closed = out.clone();
     tokio::spawn(async move {
         let mut resp = resp;
         let mut total = 0u64;
         loop {
-            match resp.chunk().await {
+            let next = tokio::select! {
+                biased;
+                _ = reader_cancel.cancelled() => {
+                    reader_stop.ended("cancelled");
+                    break;
+                }
+                _ = reader_out_closed.closed() => {
+                    reader_stop.ended("consumer_closed");
+                    break;
+                }
+                res = resp.chunk() => res,
+            };
+            match next {
                 Ok(Some(b)) => {
                     total += b.len() as u64;
                     if total > max_encoded_bytes {
                         reader_stop.ended("core_limit: encoded_bytes_cap");
                         break;
                     }
-                    if tx.send(b.to_vec()).await.is_err() {
-                        break;
+                    tokio::select! {
+                        biased;
+                        _ = reader_cancel.cancelled() => {
+                            reader_stop.ended("cancelled");
+                            break;
+                        }
+                        _ = reader_out_closed.closed() => {
+                            reader_stop.ended("consumer_closed");
+                            break;
+                        }
+                        res = tx.send(b.to_vec()) => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 Ok(None) => break,
@@ -237,7 +320,9 @@ pub(crate) fn spawn_decoder(
             }
         }
     });
-    tokio::task::spawn_blocking(move || decode_into(rx, content_type, out, max_seconds, stop))
+    tokio::task::spawn_blocking(move || {
+        decode_into(rx, content_type, out, max_seconds, stop, cancel)
+    })
 }
 
 fn resolve_decoded_sample_rate(spec_rate: u32, container_rate: u32) -> u32 {
@@ -254,6 +339,7 @@ fn decode_into(
     out: tokio::sync::mpsc::Sender<PcmBlock>,
     max_seconds: f64,
     stop: std::sync::Arc<StreamStop>,
+    cancel: DecoderCancel,
 ) {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::DecoderOptions;
@@ -264,6 +350,8 @@ fn decode_into(
 
     let reader = ChannelReader {
         rx,
+        cancel,
+        out_closed: out.clone(),
         buf: Vec::new(),
         pos: 0,
     };
@@ -484,7 +572,14 @@ mod tests {
         drop(in_tx);
 
         let stop = std::sync::Arc::new(StreamStop::default());
-        decode_into(in_rx, "audio/mp4".to_string(), out_tx, 60.0, stop.clone());
+        decode_into(
+            in_rx,
+            "audio/mp4".to_string(),
+            out_tx,
+            60.0,
+            stop.clone(),
+            DecoderCancel::new(),
+        );
 
         let mut blocks = Vec::new();
         while let Ok(block) = out_rx.try_recv() {
@@ -539,7 +634,14 @@ mod tests {
             .unwrap();
         drop(in_tx);
         let stop = std::sync::Arc::new(StreamStop::default());
-        decode_into(in_rx, "text/html".to_string(), out_tx, 60.0, stop.clone());
+        decode_into(
+            in_rx,
+            "text/html".to_string(),
+            out_tx,
+            60.0,
+            stop.clone(),
+            DecoderCancel::new(),
+        );
         assert!(out_rx.try_recv().is_err(), "an error page yields no PCM");
         let end = stop.detail().expect("the rejection is recorded");
         assert!(end.starts_with("probe_error:"), "unexpected end: {end}");
@@ -547,5 +649,85 @@ mod tests {
             !stop.errored(),
             "the source answered; the body was not audio"
         );
+    }
+
+    async fn spawn_stalling_http_response() -> (
+        reqwest::Response,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await;
+            let _ = sock.flush().await;
+            // Hold the TCP socket open indefinitely without sending any body chunks.
+            let _ = shutdown_rx.await;
+        });
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/stalled.mp3"))
+            .send()
+            .await
+            .expect("stalling HTTP response headers");
+        (resp, shutdown_tx, server)
+    }
+
+    #[tokio::test]
+    async fn spawn_decoder_exits_promptly_on_cancellation_when_http_body_stalls() {
+        let (resp, _shutdown_tx, server) = spawn_stalling_http_response().await;
+        let (out_tx, _out_rx) = tokio::sync::mpsc::channel::<PcmBlock>(8);
+        let stop = std::sync::Arc::new(StreamStop::default());
+        let cancel = DecoderCancel::new();
+
+        let decoder = spawn_decoder(resp, out_tx, false, stop.clone(), cancel.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        cancel.cancel();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), decoder)
+            .await
+            .expect("spawn_decoder must exit promptly when cancelled despite stalled HTTP stream")
+            .expect("decoder task must not panic");
+        assert!(
+            !stop.errored(),
+            "cancellation must not call reader_stop.fail"
+        );
+        assert_eq!(stop.detail().as_deref(), Some("cancelled"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn spawn_decoder_exits_promptly_when_consumer_rx_is_dropped_while_http_body_stalls() {
+        let (resp, _shutdown_tx, server) = spawn_stalling_http_response().await;
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel::<PcmBlock>(8);
+        let stop = std::sync::Arc::new(StreamStop::default());
+        let cancel = DecoderCancel::new();
+
+        let decoder = spawn_decoder(resp, out_tx, false, stop.clone(), cancel);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        drop(out_rx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), decoder)
+            .await
+            .expect(
+                "spawn_decoder must exit promptly when rx is dropped despite stalled HTTP stream",
+            )
+            .expect("decoder task must not panic");
+        assert!(!stop.errored(), "rx drop must not call reader_stop.fail");
+        assert_eq!(stop.detail().as_deref(), Some("consumer_closed"));
+        server.abort();
     }
 }

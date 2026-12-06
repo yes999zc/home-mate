@@ -278,6 +278,37 @@ pub(super) fn build_gateway_payload(
     current_led: Option<&DeviceLedConfig>,
     current_acoustic: Option<&UnitAcousticProfile>,
 ) -> Result<Vec<(ConfigBlock, Value)>> {
+    build_gateway_payload_with_kws_defaults(
+        block_name,
+        device,
+        kws_class,
+        (None, None),
+        desired,
+        expected,
+        current_voice,
+        current_reflex,
+        current_node,
+        current_led,
+        current_acoustic,
+    )
+}
+
+/// Same as [`build_gateway_payload`] with optional hardware-calibrated KWS
+/// defaults self-declared by the gateway in `HelloDevice` (`P2-4`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_gateway_payload_with_kws_defaults(
+    block_name: &str,
+    device: &str,
+    kws_class: crate::voice::DeviceKwsClass,
+    hello_kws_defaults: (Option<f64>, Option<f64>),
+    desired: &Value,
+    expected: Option<&Value>,
+    current_voice: Option<&crate::voice::VoiceSettings>,
+    current_reflex: Option<&ReflexConfig>,
+    current_node: Option<&Value>,
+    current_led: Option<&DeviceLedConfig>,
+    current_acoustic: Option<&UnitAcousticProfile>,
+) -> Result<Vec<(ConfigBlock, Value)>> {
     let mut out = Vec::new();
     match block_name {
         "audio_eq" => {
@@ -338,19 +369,28 @@ pub(super) fn build_gateway_payload(
             }
             let (kws_t, kws_s) = match current_voice {
                 Some(v) => {
-                    let (t, s) = v.effective_kws_for(device, kws_class);
+                    let (t, s) =
+                        v.effective_kws_for_with_defaults(device, kws_class, hello_kws_defaults);
                     (Some(t), Some(s))
                 }
                 None => match kws_class {
                     crate::voice::DeviceKwsClass::Android => (
-                        Some(crate::voice::default_android_kws_threshold()),
-                        Some(crate::voice::default_android_kws_score()),
+                        hello_kws_defaults
+                            .0
+                            .or_else(|| Some(crate::voice::default_android_kws_threshold())),
+                        hello_kws_defaults
+                            .1
+                            .or_else(|| Some(crate::voice::default_android_kws_score())),
                     ),
                     crate::voice::DeviceKwsClass::Lx06 => (
-                        Some(crate::voice::default_lx06_kws_threshold()),
-                        Some(crate::voice::default_lx06_kws_score()),
+                        hello_kws_defaults
+                            .0
+                            .or_else(|| Some(crate::voice::default_lx06_kws_threshold())),
+                        hello_kws_defaults
+                            .1
+                            .or_else(|| Some(crate::voice::default_lx06_kws_score())),
                     ),
-                    crate::voice::DeviceKwsClass::Standard => (None, None),
+                    crate::voice::DeviceKwsClass::Standard => hello_kws_defaults,
                 },
             };
             let kws = compile_kws_block(&rfx, kws_t, kws_s, "reflex")?;
@@ -403,19 +443,31 @@ pub(super) fn build_gateway_payload(
                     }
                     let (kws_t, kws_s) = match current_voice {
                         Some(v) => {
-                            let (t, s) = v.effective_kws_for(device, kws_class);
+                            let (t, s) = v.effective_kws_for_with_defaults(
+                                device,
+                                kws_class,
+                                hello_kws_defaults,
+                            );
                             (Some(t), Some(s))
                         }
                         None => match kws_class {
                             crate::voice::DeviceKwsClass::Android => (
-                                Some(crate::voice::default_android_kws_threshold()),
-                                Some(crate::voice::default_android_kws_score()),
+                                hello_kws_defaults.0.or_else(|| {
+                                    Some(crate::voice::default_android_kws_threshold())
+                                }),
+                                hello_kws_defaults
+                                    .1
+                                    .or_else(|| Some(crate::voice::default_android_kws_score())),
                             ),
                             crate::voice::DeviceKwsClass::Lx06 => (
-                                Some(crate::voice::default_lx06_kws_threshold()),
-                                Some(crate::voice::default_lx06_kws_score()),
+                                hello_kws_defaults
+                                    .0
+                                    .or_else(|| Some(crate::voice::default_lx06_kws_threshold())),
+                                hello_kws_defaults
+                                    .1
+                                    .or_else(|| Some(crate::voice::default_lx06_kws_score())),
                             ),
-                            crate::voice::DeviceKwsClass::Standard => (None, None),
+                            crate::voice::DeviceKwsClass::Standard => hello_kws_defaults,
                         },
                     };
                     let kws = compile_kws_block(&rfx, kws_t, kws_s, "node.wake.phrases")?;
@@ -507,6 +559,7 @@ pub(super) fn build_gateway_payload(
                 }
                 let threshold = dev_ov
                     .and_then(|o| o.kws_threshold)
+                    .or(hello_kws_defaults.0)
                     .or_else(|| match kws_class {
                         crate::voice::DeviceKwsClass::Android => {
                             Some(crate::voice::default_android_kws_threshold())
@@ -521,6 +574,7 @@ pub(super) fn build_gateway_payload(
                     });
                 let score = dev_ov
                     .and_then(|o| o.kws_score)
+                    .or(hello_kws_defaults.1)
                     .or_else(|| match kws_class {
                         crate::voice::DeviceKwsClass::Android => {
                             Some(crate::voice::default_android_kws_score())
@@ -1221,8 +1275,11 @@ async fn dispatch_reflex_v2_inner(
     let hash = crate::config::fnv1a_hex(compiled.as_bytes());
     let words = compiled.lines().count() as u64;
     let (retreat_words, intents_hash) = reflex_intent_map(&cfg);
-    let (kws_threshold, kws_score) =
-        settings.effective_kws_for(device, hub.kws_device_class(device));
+    let (kws_threshold, kws_score) = settings.effective_kws_for_with_defaults(
+        device,
+        hub.kws_device_class(device),
+        hub.hello_kws_defaults(device),
+    );
     let values = compile_kws_block(&cfg, Some(kws_threshold), Some(kws_score), "reflex")
         .map_err(|e| e.detail)?;
 
@@ -1952,5 +2009,67 @@ mod media_duck_delivery_tests {
         .unwrap();
         let values = acoustics_of(&targets).expect("acoustics block must be built");
         assert_eq!(values["media_duck_db"], json!(-12.0));
+    }
+
+    #[test]
+    fn hello_kws_defaults_shape_gateway_payload_without_new_device_class() {
+        let mut voice = crate::voice::VoiceSettings {
+            kws_threshold: 0.32,
+            kws_score: 2.5,
+            ..Default::default()
+        };
+        voice.device_overrides.insert(
+            "custom-ov".into(),
+            crate::voice::DeviceVoiceOverrides {
+                kws_threshold: Some(0.14),
+                kws_score: Some(2.8),
+                ..Default::default()
+            },
+        );
+        let reflex = serde_json::to_value(ReflexConfig::default()).unwrap();
+
+        let self_declared = build_gateway_payload_with_kws_defaults(
+            "reflex",
+            "custom-esp32",
+            crate::voice::DeviceKwsClass::Standard,
+            (Some(0.19), Some(2.1)),
+            &reflex,
+            None,
+            Some(&voice),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let kws = self_declared
+            .iter()
+            .find(|(b, _)| *b == ConfigBlock::Kws)
+            .map(|(_, v)| v)
+            .unwrap();
+        assert_eq!(kws["threshold"], json!(0.19));
+        assert_eq!(kws["score"], json!(2.1));
+
+        let overridden = build_gateway_payload_with_kws_defaults(
+            "reflex",
+            "custom-ov",
+            crate::voice::DeviceKwsClass::Standard,
+            (Some(0.19), Some(2.1)),
+            &reflex,
+            None,
+            Some(&voice),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let kws_ov = overridden
+            .iter()
+            .find(|(b, _)| *b == ConfigBlock::Kws)
+            .map(|(_, v)| v)
+            .unwrap();
+        assert_eq!(kws_ov["threshold"], json!(0.14));
+        assert_eq!(kws_ov["score"], json!(2.8));
     }
 }

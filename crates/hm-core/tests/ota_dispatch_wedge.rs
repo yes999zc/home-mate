@@ -74,6 +74,8 @@ async fn ota_apply_keeps_api_serving_and_flushes_frame_to_a_silent_gateway() {
             capabilities: vec!["ota_self_install".into(), "play_stream".into()],
             audio_profile: "default".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }],
         aec_tail_ms: None,
         profile_version: None,

@@ -13,7 +13,9 @@ use std::time::Duration;
 use crate::gateway::{PlayTicket, StopOutcome, StopSubmission};
 use crate::tool::{Evidence, ToolCtx};
 
-use super::decode::{select_media_decimation, spawn_decoder, PcmBlock, PcmDecimator, StreamStop};
+use super::decode::{
+    select_media_decimation, spawn_decoder, DecoderCancel, PcmBlock, PcmDecimator, StreamStop,
+};
 use super::remote::open_stream;
 use super::{
     describe, next_story_index, remote_play_ahead_budget_secs, MediaSession, MediaState,
@@ -212,7 +214,15 @@ impl MusicRuntime {
         });
         self.note("music_stream_open", opened);
         let stream_stop = Arc::new(StreamStop::default());
-        let decoder = spawn_decoder(resp, tx, is_live, stream_stop.clone());
+        let decoder_cancel = DecoderCancel::new();
+        let decoder_guard = decoder_cancel.drop_guard();
+        let decoder = spawn_decoder(
+            resp,
+            tx,
+            is_live,
+            stream_stop.clone(),
+            decoder_cancel.clone(),
+        );
         let first = match tokio::time::timeout(Duration::from_secs(12), rx.recv()).await {
             Ok(Some(first)) => first,
             outcome => {
@@ -338,6 +348,7 @@ impl MusicRuntime {
             let play_id = play_id.clone();
             let cancel = ctx.cancel_flag();
             tokio::spawn(async move {
+                let _decoder_guard = decoder_guard;
                 rt.pump(
                     device,
                     play_id,
@@ -352,6 +363,7 @@ impl MusicRuntime {
                     stream_stop,
                 )
                 .await;
+                decoder_cancel.cancel();
                 let _ = decoder.await;
             });
         }

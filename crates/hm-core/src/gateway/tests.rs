@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::*;
 
 #[cfg(test)]
@@ -67,6 +69,8 @@ mod tests {
                         capabilities: vec!["volume".into()],
                         audio_profile: "p".into(),
                         wifi_ssid: None,
+                        default_kws_threshold: None,
+                        default_kws_score: None,
                     },
                     generation: 1,
                     last_seq: 0,
@@ -161,6 +165,8 @@ mod tests {
                             capabilities: vec!["volume".into()],
                             audio_profile: "p".into(),
                             wifi_ssid: None,
+                            default_kws_threshold: None,
+                            default_kws_score: None,
                         },
                         generation: 1,
                         last_seq: 0,
@@ -347,6 +353,8 @@ mod tests {
             capabilities: vec!["audio_in".into()],
             audio_profile: "fireos_builtin_speaker".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         };
         assert!(ensure_unique_device_ids(&[dev("dot2-d"), dev("dot2-e")]).is_ok());
         let err = ensure_unique_device_ids(&[dev("dot2-d"), dev("dot2-d")]).unwrap_err();
@@ -540,6 +548,8 @@ mod d0_source_tests {
                     capabilities: vec![],
                     audio_profile: "dot2".into(),
                     wifi_ssid: None,
+                    default_kws_threshold: None,
+                    default_kws_score: None,
                 },
                 generation: 1,
                 last_seq: 0,
@@ -595,6 +605,7 @@ mod d0_source_tests {
             self_heard: false,
             class: None,
             rms_dbfs: Some(-24.0),
+            snr_db: None,
             lag_ms: Some(12),
             origin: InputOrigin::Legacy,
             bundle_id: Some("b5".into()),
@@ -740,6 +751,8 @@ mod d0_source_tests {
                         capabilities: vec!["audio_out".into(), "play_stream".into()],
                         audio_profile: "dot2".into(),
                         wifi_ssid: None,
+                        default_kws_threshold: None,
+                        default_kws_score: None,
                     },
                     generation: 1,
                     last_seq: 0,
@@ -847,6 +860,8 @@ mod d0_source_tests {
                         capabilities: vec!["audio_out".into(), "play_stream".into()],
                         audio_profile: "dot2".into(),
                         wifi_ssid: None,
+                        default_kws_threshold: None,
+                        default_kws_score: None,
                     },
                     generation: 1,
                     last_seq: 0,
@@ -928,11 +943,20 @@ mod d0_source_tests {
             "outbound_backpressure ring event must be recorded when play queue saturates"
         );
 
-        // Control frame priority under 100% full play queue: Stop is admitted
-        // and dequeued FIRST in O(1) without waiting for 512 play frames.
+        // Control frame priority under 100% full play queue: Stop for a prior
+        // play is admitted and dequeued FIRST in O(1) without waiting for 512
+        // play frames, while queued frames for `play_id` preserve FIFO order.
+        hub.lock_state().active_plays.insert(
+            "prior-play".into(),
+            ActivePlay {
+                device: "dot2-d".into(),
+                channel: "media".into(),
+                generation: 1,
+            },
+        );
         let t0 = std::time::Instant::now();
-        match hub.stop_and_wait(&play_id) {
-            StopSubmission::Accepted { play_id: id, .. } => assert_eq!(id, play_id),
+        match hub.stop_and_wait("prior-play") {
+            StopSubmission::Accepted { play_id: id, .. } => assert_eq!(id, "prior-play"),
             other => panic!(
                 "Stop must succeed on control tier even when play tier is full, got {}",
                 match other {
@@ -945,7 +969,7 @@ mod d0_source_tests {
         let first_dequeued = rx.recv().await.expect("first dequeued frame");
         let ctrl_latency = t0.elapsed();
         assert!(
-            matches!(&first_dequeued, CoreFrame::Stop { task_id, flush: true } if task_id == &play_id),
+            matches!(&first_dequeued, CoreFrame::Stop { task_id, flush: true } if task_id == "prior-play"),
             "biased control tier must dequeue Stop ahead of 512 backed-up play frames, got {first_dequeued:?}"
         );
         assert!(
@@ -964,6 +988,20 @@ mod d0_source_tests {
         assert!(
             matches!(f_c1, CoreFrame::PlayChunk { ref task_id, seq: 1, .. } if task_id == &play_id)
         );
+
+        // Now Stop(&play_id) itself and confirm remaining backed-up chunks are discarded.
+        assert!(matches!(
+            hub.stop_and_wait(&play_id),
+            StopSubmission::Accepted { .. }
+        ));
+        let stop_self = rx.recv().await.expect("Stop for play_id");
+        assert!(
+            matches!(&stop_self, CoreFrame::Stop { task_id, flush: true } if task_id == &play_id)
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[test]
@@ -1062,6 +1100,8 @@ mod d0_source_tests {
                         capabilities: vec!["audio_out".into(), "play_stream".into()],
                         audio_profile: "default".into(),
                         wifi_ssid: None,
+                        default_kws_threshold: None,
+                        default_kws_score: None,
                     },
                     generation: 1,
                     last_seq: 0,
@@ -1113,7 +1153,15 @@ mod d0_source_tests {
             .expect("voice PlayEnd must route to voice tier");
         hub.assistant_state("android-2", "speaking")
             .expect("AssistantState must route to voice tier");
-        hub.stop(&media.play_id)
+        hub.lock_state().active_plays.insert(
+            "prior-play".into(),
+            ActivePlay {
+                device: "android-2".into(),
+                channel: "media".into(),
+                generation: 1,
+            },
+        );
+        hub.stop("prior-play")
             .expect("Stop must route to control tier");
 
         let snap = hub.snapshot();
@@ -1131,7 +1179,7 @@ mod d0_source_tests {
         // 3. Strict drain order: Control (Stop) -> Voice (PlayBegin, PlayChunk,
         //    PlayEnd, AssistantState) -> Media (PlayBegin, PlayChunk...).
         let f0 = rx.recv().await.unwrap();
-        assert!(matches!(f0, CoreFrame::Stop { ref task_id, .. } if task_id == &media.play_id));
+        assert!(matches!(f0, CoreFrame::Stop { ref task_id, .. } if task_id == "prior-play"));
         let f1 = rx.recv().await.unwrap();
         assert!(
             matches!(f1, CoreFrame::PlayBegin { ref task_id, .. } if task_id == &voice.play_id)
@@ -1250,7 +1298,7 @@ mod d0_source_tests {
         tx.send_tier(
             outbound::OutboundTier::Control,
             CoreFrame::Stop {
-                task_id: "media-1".into(),
+                task_id: "prior-play".into(),
                 flush: true,
             },
         )
@@ -1722,6 +1770,8 @@ mod d0_source_tests {
                         capabilities: vec!["display_image".into()],
                         audio_profile: "esp32s3-box-24k".into(),
                         wifi_ssid: None,
+                        default_kws_threshold: None,
+                        default_kws_score: None,
                     },
                     online: true,
                     generation: 1,
@@ -1824,6 +1874,8 @@ mod d0_source_tests {
                         capabilities: vec!["audio_out".into(), "bluetooth_sink".into()],
                         audio_profile: "android-v2".into(),
                         wifi_ssid: None,
+                        default_kws_threshold: None,
+                        default_kws_score: None,
                     },
                     online: true,
                     generation: 1,
@@ -1862,6 +1914,8 @@ mod d0_source_tests {
                         capabilities: vec!["audio_out".into()],
                         audio_profile: "dot2".into(),
                         wifi_ssid: None,
+                        default_kws_threshold: None,
+                        default_kws_score: None,
                     },
                     online: true,
                     generation: 1,

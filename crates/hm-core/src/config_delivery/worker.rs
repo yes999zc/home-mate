@@ -719,10 +719,11 @@ async fn run_gateway_jobs(
                 .as_ref()
                 .and_then(|v| v.get(target_dev).cloned())
                 .and_then(|v| serde_json::from_value::<crate::config::UnitAcousticProfile>(v).ok());
-            match super::gateway_dispatch::build_gateway_payload(
+            match super::gateway_dispatch::build_gateway_payload_with_kws_defaults(
                 &job.block,
                 target_dev,
                 hub.kws_device_class(target_dev),
+                hub.hello_kws_defaults(target_dev),
                 desired,
                 expected,
                 current_voice.as_ref(),
@@ -978,10 +979,11 @@ async fn rollback_applied_gateway_blocks(
             .and_then(|v| v.get(target_dev).cloned())
             .and_then(|v| serde_json::from_value::<crate::config::UnitAcousticProfile>(v).ok());
         let mut rollback_targets = if let Some(exp) = expected {
-            super::gateway_dispatch::build_gateway_payload(
+            super::gateway_dispatch::build_gateway_payload_with_kws_defaults(
                 &job.block,
                 target_dev,
                 hub.kws_device_class(target_dev),
+                hub.hello_kws_defaults(target_dev),
                 exp,
                 None,
                 current_voice,

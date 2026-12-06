@@ -157,6 +157,7 @@ async fn retreat_and_window_close_play_distinct_phrases_and_wavs() {
         self_heard: false,
         class: None,
         rms_dbfs: None,
+        snr_db: None,
         lag_ms: None,
         bundle_id: None,
         kws_generation: None,

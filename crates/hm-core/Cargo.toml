@@ -13,7 +13,7 @@ default = ["silero-vad"]
 silero-vad = ["dep:tract-onnx"]
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs"] }
 axum = { version = "0.8", features = ["multipart"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -51,11 +51,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # full stdout pipe (companion-spawned child, undrained pipe). MIT licensed;
 # registered in docs/commercial-licensing.md.
 tracing-appender = "0.2"
-# M12a-1 (2026-11-15): AEAD at rest for the secrets table. No `getrandom`
-# feature: nonces come from /dev/urandom through vault.rs like every other
-# 32-byte secret on this device, and the crate's OS-RNG glue is dead weight in
-# a 32 MiB update body. Apache-2.0 OR MIT (docs/commercial-licensing.md).
+# M12a-1 (2026-11-15): AEAD at rest for the secrets table. Nonces and random
+# tokens come from the OS CSPRNG via `getrandom` (cross-platform; already in
+# the workspace lock through `ring`/`rand_core`, MIT OR Apache-2.0, registered
+# in docs/commercial-licensing.md).
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+getrandom = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }

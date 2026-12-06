@@ -1081,15 +1081,12 @@ async fn require_bearer(
             log_denied(peer, &path, "loopback bearer token did not verify", 0);
             return unauthorized("pair this client again (invalid or rotated token)");
         }
-        if is_legacy_loopback_release_route(req.method(), &path) {
+        if legacy_loopback_release_enabled(&state.data_dir)
+            && is_legacy_loopback_release_route(req.method(), &path)
+        {
             return next.run(req).await;
         }
-        log_denied(
-            peer,
-            &path,
-            "no bearer token on non-release loopback route",
-            0,
-        );
+        log_denied(peer, &path, "no bearer token on loopback route", 0);
         return unauthorized("pair this client again (invalid or rotated token)");
     }
     if let Some(ip) = peer.map(|p| p.ip()) {
@@ -1170,11 +1167,32 @@ fn is_unpaired_lan_blocked_route(method: &axum::http::Method, path: &str) -> boo
     )
 }
 
+/// Whether transitional unauthenticated loopback access to release/installer
+/// routes is enabled (`P3-5`).
+///
+/// Active only when a local `hm-release` binary is installed on this host
+/// (`crate::release::tool_path(data_dir).is_file()`), or when explicitly
+/// toggled via `HM_LEGACY_LOOPBACK_RELEASE` (`1`/`true`/`yes` vs `0`/`false`/`no`).
+/// Hosts without local `hm-release` (e.g. Android R1 companion or NAS Docker)
+/// therefore require a valid Bearer or `<data_dir>/local-release.token` on
+/// every loopback `/api/*` route once paired.
+fn legacy_loopback_release_enabled(data_dir: &std::path::Path) -> bool {
+    if let Ok(raw) = std::env::var("HM_LEGACY_LOOPBACK_RELEASE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => return true,
+            "0" | "false" | "no" => return false,
+            _ => {}
+        }
+    }
+    crate::release::tool_path(data_dir).is_file()
+}
+
 /// Transitional compatibility for pre-Phase-5 on-device `hm-release` binaries
 /// before their one-shot USB flash (#231): only the exact management routes the
 /// installer calls may proceed unauthenticated over loopback when no token is
-/// presented; all other `/api/*` endpoints require a valid Bearer or local
-/// release token even from `127.0.0.1` / `::1`.
+/// presented AND [`legacy_loopback_release_enabled`] is true; all other `/api/*`
+/// endpoints require a valid Bearer or local release token even from
+/// `127.0.0.1` / `::1`.
 fn is_legacy_loopback_release_route(method: &axum::http::Method, path: &str) -> bool {
     matches!(
         (method.as_str(), path),

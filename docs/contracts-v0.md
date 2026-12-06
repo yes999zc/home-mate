@@ -365,7 +365,7 @@ The same Core gateway management snapshot exposes counts from its existing colle
 > **状态警告**：本补篇的帧与字段已在两仓实现、单测全绿并随 fw 0.0.17 / core_b 上机，
 > 但 **T5 真机验收失败**（自激循环，用户真人「一直卡」）。用户 2026-11-09 夜指示
 > 「本回合不处理」。**不得把本补篇当作功能验收记录**；失败详录＝网关仓
-> `internal note t5-semantic-bargein-20261109.md`。`hello.protocol` 仍为 0（加帧不加版，
+> `docs/d/t5-semantic-bargein-20261109.md`。`hello.protocol` 仍为 0（加帧不加版，
 > 新帧只在 gateway→core 方向，部署顺序＝固件先；两仓镜像枚举，无共享代码）。
 
 新增 gateway→core 帧（设备只报**事实**，停不停由核心规则决定）：

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Device-gateway side of protocol v0 (core ↔ external gateway).
 //!
 //! The core LISTENS (default 127.0.0.1:8932, `HM_GATEWAY_BIND`); gateways
@@ -2433,6 +2434,7 @@ impl DeviceHub {
                 fed_ms,
                 self_heard,
                 rms_dbfs,
+                snr_db,
                 lag_ms,
                 origin,
                 bundle_id,
@@ -2486,11 +2488,11 @@ impl DeviceHub {
                 st.record(
                     "keyword",
                     json!({ "device": device, "keyword": keyword, "seq": seq, "fed_ms": fed_ms,
-                            "self_heard": self_heard, "rms_dbfs": rms_dbfs, "lag_ms": lag_ms,
-                            "bundle_id": bundle_id, "kws_generation": kws_generation,
-                            "kws_tier": kws_tier, "wake_dur_ms": wake_dur_ms,
-                            "max_gap_ms": max_gap_ms, "l2_passed": l2_passed, "class": class,
-                            "provenance": provenance }),
+                            "self_heard": self_heard, "rms_dbfs": rms_dbfs, "snr_db": snr_db,
+                            "lag_ms": lag_ms, "bundle_id": bundle_id,
+                            "kws_generation": kws_generation, "kws_tier": kws_tier,
+                            "wake_dur_ms": wake_dur_ms, "max_gap_ms": max_gap_ms,
+                            "l2_passed": l2_passed, "class": class, "provenance": provenance }),
                 );
                 self.emit_control(DeviceEvent::Keyword {
                     device,
@@ -2499,6 +2501,7 @@ impl DeviceHub {
                     fed_ms,
                     self_heard,
                     rms_dbfs,
+                    snr_db,
                     lag_ms,
                     kws_tier,
                     wake_dur_ms,

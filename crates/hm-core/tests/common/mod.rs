@@ -395,6 +395,8 @@ pub async fn spawn_fake_device_custom(
             ],
             audio_profile: "fireos_builtin_speaker".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }],
         aec_tail_ms: None,
         profile_version: None,

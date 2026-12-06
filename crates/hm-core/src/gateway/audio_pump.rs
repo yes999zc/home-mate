@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Per-device bounded audio pump queues (`MG-P1-03`).
 //!
 //! Each device receives its own bounded FIFO `mpsc` channel (capacity 256) and

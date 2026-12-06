@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Contract v0.36: gateway-side glue for the console-driven silent upgrade
 //! loop (`ota_self_install` capability). The hub only routes: the command
 //! frame goes out on the device's owning connection, the progress facts come
@@ -238,6 +240,8 @@ pub(crate) mod test_support {
             capabilities: caps.iter().map(|c| c.to_string()).collect(),
             audio_profile: "default".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }
     }
 
@@ -339,6 +343,8 @@ mod tests {
             capabilities: caps.iter().map(|c| c.to_string()).collect(),
             audio_profile: "default".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }
     }
 

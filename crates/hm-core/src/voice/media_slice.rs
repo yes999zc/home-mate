@@ -113,7 +113,8 @@ pub(super) fn on_follow_windows_closed(
             let d = device.clone();
             tokio::spawn(async move {
                 if pipe
-                    .play_local_ack(&d, &phrase, "wake_unheard_cue")
+                    .play_local_ack_async(&d, &phrase, "wake_unheard_cue")
+                    .await
                     .is_none()
                 {
                     pipe.note(

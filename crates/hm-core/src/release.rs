@@ -33,9 +33,7 @@ pub fn ensure_local_token(data_dir: &Path) -> Result<String, String> {
     }
     std::fs::create_dir_all(data_dir).map_err(|e| format!("mkdir {}: {e}", data_dir.display()))?;
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|e| format!("urandom: {e}"))?;
+    getrandom::getrandom(&mut bytes).map_err(|e| format!("csprng: {e}"))?;
     let mut hex = String::with_capacity(68);
     hex.push_str("hmr_");
     for b in bytes {

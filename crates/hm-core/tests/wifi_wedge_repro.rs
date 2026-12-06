@@ -79,6 +79,8 @@ async fn wifi_change_with_client_drop_keeps_core_serving() {
                 capabilities: vec!["audio_out".into(), "wifi".into()],
                 audio_profile: "fireos_builtin_speaker".into(),
                 wifi_ssid: Some("TestNet".into()),
+                default_kws_threshold: None,
+                default_kws_score: None,
             }],
             aec_tail_ms: None,
             profile_version: None,

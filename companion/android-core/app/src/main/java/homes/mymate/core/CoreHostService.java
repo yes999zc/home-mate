@@ -13,10 +13,14 @@ import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -128,9 +132,31 @@ public final class CoreHostService extends Service {
 
     @Override
     public void onDestroy() {
+        Process proc;
+        synchronized (lifecycleLock) {
+            supervisorGeneration++;
+            supervisorRunning = false;
+            childAlive = false;
+            proc = childProcess;
+        }
+        if (proc != null) {
+            try {
+                proc.destroy();
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            controlExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    stopCoreProcess();
+                    releaseWakeLock();
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            releaseWakeLock();
+        }
         controlExecutor.shutdown();
-        stopCoreProcess();
-        releaseWakeLock();
         super.onDestroy();
     }
 
@@ -206,13 +232,21 @@ public final class CoreHostService extends Service {
                 Thread.currentThread().interrupt();
             }
         }
+        try {
+            File pidFile = new File(new File(getFilesDir(), "data"), "hm-core.pid");
+            if (pidFile.exists()) {
+                pidFile.delete();
+            }
+        } catch (Throwable ignored) {
+        }
         updateNotification("Stopped");
         notifyStatus();
     }
 
     private static void waitForProcessExitBounded(Process proc, long timeoutMs) {
-        long deadline = System.currentTimeMillis() + Math.max(100L, timeoutMs);
-        while (System.currentTimeMillis() < deadline) {
+        long timeoutNs = Math.max(100L, timeoutMs) * 1_000_000L;
+        long startNs = System.nanoTime();
+        while ((System.nanoTime() - startNs) < timeoutNs) {
             try {
                 proc.exitValue();
                 return;
@@ -227,6 +261,114 @@ public final class CoreHostService extends Service {
                 return;
             }
         }
+    }
+
+    private void cleanupOrphanCoreProcess(File pidFile) {
+        if (!pidFile.exists()) {
+            return;
+        }
+        String raw = readSmallFile(pidFile);
+        int pid;
+        try {
+            pid = Integer.parseInt(raw.trim());
+        } catch (NumberFormatException ignored) {
+            pidFile.delete();
+            return;
+        }
+        int myPid = android.os.Process.myPid();
+        int myUid = android.os.Process.myUid();
+        if (pid <= 1 || pid == myPid || !isOurCoreProcessAlive(pid, myUid)) {
+            pidFile.delete();
+            return;
+        }
+        appendLog("ORPHAN: terminating stale libhmcore.so pid=" + pid);
+        try {
+            Os.kill(pid, OsConstants.SIGTERM);
+        } catch (ErrnoException ignored) {
+            pidFile.delete();
+            return;
+        } catch (Throwable ignored) {
+        }
+        long waitNs = 2_500_000_000L;
+        long startNs = System.nanoTime();
+        while ((System.nanoTime() - startNs) < waitNs && isOurCoreProcessAlive(pid, myUid)) {
+            try {
+                Thread.sleep(50L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        if (isOurCoreProcessAlive(pid, myUid)) {
+            appendLog("ORPHAN: escalating SIGKILL for pid=" + pid);
+            try {
+                Os.kill(pid, OsConstants.SIGKILL);
+            } catch (Throwable ignored) {
+                try {
+                    android.os.Process.killProcess(pid);
+                } catch (Throwable ignored2) {
+                }
+            }
+            long killStartNs = System.nanoTime();
+            while ((System.nanoTime() - killStartNs) < 500_000_000L && isOurCoreProcessAlive(pid, myUid)) {
+                try {
+                    Thread.sleep(25L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        pidFile.delete();
+    }
+
+    private static boolean isOurCoreProcessAlive(int pid, int expectedUid) {
+        File procDir = new File("/proc/" + pid);
+        if (!procDir.exists()) {
+            return false;
+        }
+        String cmdline = readProcBytesAsString(new File(procDir, "cmdline"), 512);
+        if (!cmdline.contains("libhmcore.so")) {
+            return false;
+        }
+        Integer uid = readProcRealUid(new File(procDir, "status"));
+        return uid != null && uid.intValue() == expectedUid;
+    }
+
+    private static String readProcBytesAsString(File f, int maxBytes) {
+        try (FileInputStream fis = new FileInputStream(f)) {
+            byte[] buf = new byte[maxBytes];
+            int n = fis.read(buf);
+            if (n <= 0) {
+                return "";
+            }
+            for (int i = 0; i < n; i++) {
+                if (buf[i] == 0) {
+                    buf[i] = ' ';
+                }
+            }
+            return new String(buf, 0, n, StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static Integer readProcRealUid(File statusFile) {
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(new FileInputStream(statusFile), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.startsWith("Uid:")) {
+                    String[] parts = line.substring(4).trim().split("\\s+");
+                    if (parts.length >= 1) {
+                        return Integer.valueOf(parts[0]);
+                    }
+                    return null;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private boolean isCurrentGeneration(long gen) {
@@ -302,11 +444,13 @@ public final class CoreHostService extends Service {
 
         long[] backoffMs = new long[]{1000L, 2000L, 5000L, 10000L, 20000L};
         int attempt = 0;
+        File pidFile = new File(dataDir, "hm-core.pid");
 
         while (isCurrentGeneration(myGen) && !Thread.currentThread().isInterrupted()) {
-            long startedMs = System.currentTimeMillis();
+            long startedNs = System.nanoTime();
             Process proc = null;
             try {
+                cleanupOrphanCoreProcess(pidFile);
                 int webPort = config.getWebPort();
                 int gwPort = config.getGatewayPort();
                 boolean allowLanGw = config.isAllowLanGateway();
@@ -332,6 +476,8 @@ public final class CoreHostService extends Service {
                 env.put("HM_GATEWAY_LOCK_LOOPBACK", allowLanGw ? "0" : "1");
                 env.put("HM_PROFILE", profileName);
                 env.put("HM_NODE_ID", config.getNodeId());
+                env.put("HM_PARENT_DEATH_SIG", "1");
+                env.put("HM_PID_FILE", pidFile.getAbsolutePath());
                 if (!env.containsKey("RUST_LOG")) {
                     env.put("RUST_LOG", "info");
                 }
@@ -380,6 +526,9 @@ public final class CoreHostService extends Service {
                     appendLog("ERR: launch/supervise failed: " + t.getMessage());
                 }
             } finally {
+                if (pidFile.exists()) {
+                    pidFile.delete();
+                }
                 boolean notify = false;
                 synchronized (lifecycleLock) {
                     if (supervisorGeneration == myGen) {
@@ -399,7 +548,7 @@ public final class CoreHostService extends Service {
             if (!isCurrentGeneration(myGen)) {
                 break;
             }
-            if (System.currentTimeMillis() - startedMs > 60_000L) {
+            if ((System.nanoTime() - startedNs) > 60_000_000_000L) {
                 attempt = 0;
             }
             long delay = backoffMs[Math.min(attempt, backoffMs.length - 1)];

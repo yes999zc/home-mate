@@ -122,7 +122,11 @@ impl VoicePipeline {
             return None;
         }
         let effective_lag = lag_ms.unwrap_or(0).min(MAX_CLAIM_LAG_MS);
-        let heard = ts.saturating_sub(effective_lag) as i64;
+        // Gateways that haven't completed clock sync yet (e.g. ESP32 before
+        // `time_set`, P2-8) emit `ts == 0` rather than a bogus 1970 uptime
+        // epoch; substitute Core's wall clock so `heard_ms` stays comparable.
+        let effective_ts = if ts == 0 { id::now_ms() } else { ts };
+        let heard = effective_ts.saturating_sub(effective_lag) as i64;
         Some(self.build_claim(device, heard, rms_dbfs, keyword))
     }
 
@@ -1708,8 +1712,12 @@ impl VoicePipeline {
     /// hardware-family classification from `DeviceHub` plus per-device overrides.
     pub fn effective_kws_for(&self, device: &str) -> (f64, f64) {
         let kws_class = self.hub.kws_device_class(device);
-        crate::lock_or_recover(&self.settings, "voice.settings")
-            .effective_kws_for(device, kws_class)
+        let hello_defaults = self.hub.hello_kws_defaults(device);
+        crate::lock_or_recover(&self.settings, "voice.settings").effective_kws_for_with_defaults(
+            device,
+            kws_class,
+            hello_defaults,
+        )
     }
 
     /// Contract v2 §2.5 (#5, 2026-11-16): the same frame also carries the
@@ -1737,8 +1745,11 @@ impl VoicePipeline {
             .device_supports(device, crate::gateway::KWS_INTENTS_CAPABILITY);
         // Contract v2 #4 (2026-11-16): the spotter's sensitivity rides every
         // deploy, so "save the slider" and "the device uses it" are one path.
-        let (kws_threshold, kws_score) =
-            settings_snap.effective_kws_for(device, self.hub.kws_device_class(device));
+        let (kws_threshold, kws_score) = settings_snap.effective_kws_for_with_defaults(
+            device,
+            self.hub.kws_device_class(device),
+            self.hub.hello_kws_defaults(device),
+        );
         let sent_ms = id::now_ms();
         if let Some(st) = crate::lock_or_recover(&self.states, "voice.states").get_mut(device) {
             st.reflex_deploy = Some(ReflexDeploy {

@@ -77,7 +77,7 @@ EXPOSE 8930 8932 8933/udp
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8930/api/v0/status >/dev/null \
+    CMD curl -fsS http://127.0.0.1:8930/api/v0/auth >/dev/null \
      && curl -fsS http://127.0.0.1:8930/ | grep -qi "<!doctype html" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/hm-core"]

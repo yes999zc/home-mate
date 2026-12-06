@@ -656,3 +656,35 @@ async fn luna_dot2d_family_v1_complete_profile_apply_and_rollback() {
         .unwrap();
     }
 }
+
+#[tokio::test]
+async fn deprecated_dot2d_profile_routes_emit_deprecation_headers() {
+    let core = Core::start("dot2-d", "http://127.0.0.1:1/v1", true).await;
+    for path in [
+        "/api/v1/config/profiles/dot2-d-persona",
+        "/api/v1/config/profiles/dot2-d-family",
+    ] {
+        let resp = core.post(path, json!({})).await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "{path} should still succeed for legacy clients"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("deprecation")
+                .and_then(|v| v.to_str().ok()),
+            Some("true"),
+            "{path} must emit Deprecation: true"
+        );
+        let note = resp
+            .headers()
+            .get("x-hm-deprecated")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            note.contains("/api/v1/config/exports"),
+            "{path} must advertise generic replacement in X-HM-Deprecated, got: {note}"
+        );
+    }
+}

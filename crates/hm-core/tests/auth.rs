@@ -124,31 +124,36 @@ async fn unpaired_api_is_open_and_says_so() {
     assert_eq!(body["configured"], false);
 }
 
-/// The release chain: `hm-release` speaks to 127.0.0.1 and carries no token.
+/// The release chain (`P3-5`): loopback unauthenticated release routes are
+/// disabled when no local `hm-release` binary is present (requiring Bearer or
+/// `<data_dir>/local-release.token`), and permitted only for the narrow
+/// legacy release allowlist when a local `hm-release` binary exists.
 #[tokio::test]
 async fn loopback_stays_trusted_after_pairing() {
     let app = spawn(None, false).await;
     let (status, body) = post(&app.base, "/api/v0/auth/provision", None).await;
     assert_eq!(status, 200);
-    assert!(body["token"].as_str().unwrap().starts_with("hm1_"));
-    let (status, _, body) = get(&app.base, "/api/v0/status", None).await;
-    assert_eq!(status, 200);
-    assert_eq!(body["auth"]["configured"], true);
-    // The exact endpoints hm-release calls (restart is omitted on purpose: its
-    // handler exits the process after 400 ms).
-    let (status, _) = post(&app.base, "/api/v0/release/snapshot", None).await;
-    assert_ne!(status, 401, "snapshot must not be gated on loopback");
+    let bearer = body["token"].as_str().unwrap().to_string();
+    assert!(bearer.starts_with("hm1_"));
+
+    // Without local `hm-release`, even loopback release routes require auth.
     for path in ["/api/v0/status", "/api/v0/mode", "/api/v0/release"] {
         let (status, _, _) = get(&app.base, path, None).await;
-        assert_eq!(status, 200, "{path} must stay readable for the installer");
+        assert_eq!(
+            status, 401,
+            "{path} on loopback must reject unauthenticated requests without hm-release"
+        );
     }
-    // Non-release management endpoints on loopback require either the household
-    // Bearer token or `<data_dir>/local-release.token` (#231).
-    let (status, _, _) = get(&app.base, "/api/v0/config/services/llm", None).await;
+    let (status, _) = post(&app.base, "/api/v0/release/snapshot", None).await;
     assert_eq!(
         status, 401,
-        "non-release routes on loopback must reject unauthenticated requests once paired"
+        "snapshot on loopback must reject unauthenticated requests without hm-release"
     );
+
+    // Bearer and `<data_dir>/local-release.token` both authenticate loopback.
+    let (status, _, body) = get(&app.base, "/api/v0/status", Some(&bearer)).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["auth"]["configured"], true);
     let local_tok =
         std::fs::read_to_string(hm_core::release::local_token_path(&app.state.data_dir))
             .expect("local-release.token created on startup");
@@ -158,6 +163,34 @@ async fn loopback_stays_trusted_after_pairing() {
         status, 200,
         "local-release.token must authenticate loopback release routes"
     );
+
+    // When a local `hm-release` binary is installed on the host, the narrow
+    // transitional loopback release allowlist is enabled while non-release
+    // management routes remain strictly authenticated.
+    let tool = hm_core::release::tool_path(&app.state.data_dir);
+    std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    std::fs::write(&tool, b"#!/bin/sh\nexit 0\n").unwrap();
+
+    let (status, _, body) = get(&app.base, "/api/v0/status", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["auth"]["configured"], true);
+    // The exact endpoints hm-release calls (restart is omitted on purpose: its
+    // handler exits the process after 400 ms).
+    let (status, _) = post(&app.base, "/api/v0/release/snapshot", None).await;
+    assert_ne!(
+        status, 401,
+        "snapshot must not be gated when hm-release exists"
+    );
+    for path in ["/api/v0/status", "/api/v0/mode", "/api/v0/release"] {
+        let (status, _, _) = get(&app.base, path, None).await;
+        assert_eq!(status, 200, "{path} must stay readable for the installer");
+    }
+    let (status, _, _) = get(&app.base, "/api/v0/config/services/llm", None).await;
+    assert_eq!(
+        status, 401,
+        "non-release routes on loopback must reject unauthenticated requests even when hm-release exists"
+    );
+    let _ = std::fs::remove_file(&tool);
 }
 
 #[tokio::test]
@@ -348,11 +381,17 @@ async fn repeated_invalid_bearer_tokens_trigger_429_without_affecting_loopback()
 
     // Loopback is never rate-limited, even after repeated unauthenticated/invalid attempts.
     let loopback_app = spawn(None, false).await;
-    let _ = post(&loopback_app.base, "/api/v0/auth/provision", None).await;
+    let (_, lb_prov) = post(&loopback_app.base, "/api/v0/auth/provision", None).await;
+    let lb_token = lb_prov["token"].as_str().unwrap().to_string();
     for _ in 0..(hm_core::auth::AUTH_FAIL_THRESHOLD + 5) {
         let (status, _, _) = get(&loopback_app.base, "/api/v0/status", None).await;
-        assert_eq!(status, 200, "loopback must never be rate-limited");
+        assert_eq!(
+            status, 401,
+            "loopback without hm-release returns 401, never 429"
+        );
     }
+    let (status, _, _) = get(&loopback_app.base, "/api/v0/status", Some(&lb_token)).await;
+    assert_eq!(status, 200, "loopback must never be rate-limited");
 }
 
 async fn spawn_with_peer(peer: &'static str) -> App {

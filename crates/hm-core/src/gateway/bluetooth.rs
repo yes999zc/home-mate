@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Capability-gated Bluetooth sink control & correlated receipt tracking (`bluetooth_sink`).
 
 use super::frames::{CoreFrame, DeviceEvent, GatewayFrame};

@@ -1,3 +1,10 @@
+//! Deprecated personal-node helper profile for `dot2-d` (`P2-4`).
+//!
+//! Kept temporarily for backward compatibility with existing Web Console and
+//! integration tests; responses carry `Deprecation: true` and `X-HM-Deprecated`
+//! headers. New deployments should use generic `/api/v1/config/exports` and
+//! `/api/v1/config/applications` instead.
+//!
 //! A useful, deliberately partial dot2-d profile. No hardware configuration,
 //! credentials, source persona, or personal data is copied into the artifact.
 use super::*;

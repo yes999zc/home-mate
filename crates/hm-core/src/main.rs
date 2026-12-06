@@ -90,6 +90,28 @@ fn main() {
         return;
     }
 
+    if let Some(pid_file) = std::env::var_os("HM_PID_FILE").filter(|v| !v.is_empty()) {
+        let pid_path = PathBuf::from(pid_file);
+        if let Some(parent) = pid_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&pid_path, format!("{}\n", std::process::id()));
+    }
+
+    #[cfg(target_os = "linux")]
+    if std::env::var("HM_PARENT_DEATH_SIG").ok().is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+    }) {
+        let ppid = unsafe { libc::getppid() };
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+        }
+        if unsafe { libc::getppid() } != ppid {
+            std::process::exit(0);
+        }
+    }
+
     let data_dir = PathBuf::from(std::env::var("HM_DATA_DIR").unwrap_or_else(|_| "./data".into()));
     load_env_file(&data_dir.join("env.local"));
     let profile = hm_core::profile::RuntimeProfile::from_env();
@@ -136,6 +158,10 @@ async fn async_main(data_dir: PathBuf, profile: hm_core::profile::RuntimeProfile
     if let Some(secs) = hm_core::net::time_bootstrap_if_needed().await {
         tracing::info!("system clock bootstrapped to {secs}");
     }
+    // Keep embedded speakers aligned within <25 ms across multi-day uptimes
+    // (resolving NTP peers via DoH when HM_RESOLVER=doh). Strict no-op unless
+    // HM_NTP_SYNC=1 or HM_TIME_BOOTSTRAP=1.
+    hm_core::net::spawn_ntp_sync_if_enabled();
 
     // M8a boot guard: a deliberate rollback or a power cut during an
     // activation may have left a newer-schema DB for this (older) core. The

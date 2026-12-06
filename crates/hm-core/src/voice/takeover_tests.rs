@@ -47,6 +47,8 @@ async fn pipeline_with_connected_gateway(
             ],
             audio_profile: String::new(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }],
         aec_tail_ms: None,
         profile_version: None,
@@ -458,11 +460,15 @@ async fn paused_media_with_inflight_hub_play_unblocks_cues_sweeps_mode_and_start
     };
     music.seed_media_session_for_test(dev, radio_session(MediaState::Playing, id::now_ms(), None));
     assert!(
-        !pipe.play_filler(dev, "thinking", "稍等", &None, Some(req)),
+        !pipe
+            .play_filler(dev, "thinking", "稍等", &None, Some(req))
+            .await,
         "actively playing media must still skip interrupt-mode filler"
     );
     music.seed_media_session_for_test(dev, radio_session(MediaState::Paused, id::now_ms(), None));
-    let played = pipe.play_filler(dev, "thinking", "稍等", &None, Some(req));
+    let played = pipe
+        .play_filler(dev, "thinking", "稍等", &None, Some(req))
+        .await;
     assert!(
         played,
         "play_filler must not be blocked by paused media whose StopReceipt is still in flight"

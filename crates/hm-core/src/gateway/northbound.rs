@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Optional last-reported transport facts. These grant no execution authority.
 
 use serde::{Deserialize, Serialize};

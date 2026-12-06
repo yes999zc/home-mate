@@ -118,14 +118,19 @@ where
 /// never awaited), so a slow/full stdout pipe costs log lines, never API
 /// availability. The worker guard is leaked: the writer thread must live as
 /// long as the process.
+fn buffered_lines_for_profile(profile: &crate::profile::RuntimeProfile) -> usize {
+    if profile.is_low_ram() {
+        2_048
+    } else {
+        16_384
+    }
+}
+
 pub fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "hm_core=info,tower_http=info".into());
     let ansi = std::io::IsTerminal::is_terminal(&io::stdout());
-    let buffered_lines = match crate::profile::RuntimeProfile::from_env() {
-        crate::profile::RuntimeProfile::Lx06 | crate::profile::RuntimeProfile::PhicommR1 => 2_048,
-        _ => 16_384,
-    };
+    let buffered_lines = buffered_lines_for_profile(&crate::profile::RuntimeProfile::from_env());
     // `lossy` is the 0.2.x default; stated explicitly because the property we
     // depend on here is "the caller never blocks on stdout".
     let (stdout, worker) = tracing_appender::non_blocking::NonBlockingBuilder::default()
@@ -303,5 +308,25 @@ mod tests {
         let mut w = LossyWriter::new(ZeroWriter);
         w.write_all(b"payload")
             .expect("write_all must not fail on Ok(0)");
+    }
+
+    #[test]
+    fn low_ram_profiles_including_lx06_shared_dmix_use_2048_line_buffer() {
+        for name in ["lx06", "lx06_shared_dmix", "LX06_Custom", "phicomm-r1"] {
+            let profile = crate::profile::RuntimeProfile::parse(Some(name));
+            assert_eq!(
+                buffered_lines_for_profile(&profile),
+                2_048,
+                "profile {name} should use compact 2048-line tracing buffer"
+            );
+        }
+        for name in ["default", "generic-android", "desktop-x86"] {
+            let profile = crate::profile::RuntimeProfile::parse(Some(name));
+            assert_eq!(
+                buffered_lines_for_profile(&profile),
+                16_384,
+                "profile {name} should use 16384-line tracing buffer"
+            );
+        }
     }
 }

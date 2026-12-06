@@ -12,7 +12,14 @@ Installing this companion APK turns a **Phicomm R1 speaker, spare Android phone,
 - **Adaptive Device Profiles (`HM_PROFILE`)**: Bundles `companion/android-core/profiles/{phicomm-r1,generic-android}.env` into APK `assets/profiles/` and auto-detects Phicomm R1 (`phicomm-r1`) vs generic Android (`generic-android`). `hm-core` consumes `HM_PROFILE` at startup — exposing `"profile"` in `/api/v0/status` and applying real low-RAM tuning on `phicomm-r1` (`PRAGMA cache_size=-1024`, `PRAGMA mmap_size=0`, `PRAGMA temp_store=FILE`, 2 Tokio worker threads).
 - **Loopback-Locked Gateway Security Default (`HM_GATEWAY_LOCK_LOOPBACK`)**: Defaults to `HM_GATEWAY_BIND=127.0.0.1:8932` with `HM_GATEWAY_ALLOW_LAN=0` and `HM_GATEWAY_LOCK_LOOPBACK=1` so the gateway stays strictly bound to `127.0.0.1:8932` even after household token pairing. Enabling the **Allow LAN gateways (:8932)** toggle switches to `HM_GATEWAY_BIND=0.0.0.0:8932`, `HM_GATEWAY_ALLOW_LAN=1`, `HM_GATEWAY_LOCK_LOOPBACK=0` and restarts Core off the UI thread.
 
-## Building Locally
+## Prebuilt Signed APKs (Recommended — Zero Compile)
+
+Starting from **`v0.6.2`**, official production-signed companion APKs and `SHA256SUMS.txt` are attached directly to [GitHub Releases](https://github.com/yes999zc/home-mate/releases/latest) — **no local Rust/NDK build needed**:
+
+- **Phicomm R1 (32-bit ARMv7)**: `HomeMate-Core-v0.6.2-android-armeabi-v7a.apk` (~6.9 MB; auto-downloaded and verified by `HomeMate-R1-Installer-v2.6.2.zip`).
+- **Spare Android Phone / Tablet / 86 Wall Panel**: `HomeMate-Core-v0.6.2-android-universal.apk` (`arm64-v8a + armeabi-v7a`, install directly alongside `HomeMate-Gateway-v2.6.2-*.apk`).
+
+## Building Locally (Developers Only)
 
 Prerequisites: Rust targets `armv7-linux-androideabi` / `aarch64-linux-android`, Android SDK (`android-35`, `build-tools 35.0.0`), and Android NDK.
 

@@ -84,6 +84,8 @@ async fn connect_mock_gateway(
             ],
             audio_profile: "p".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }],
         aec_tail_ms: None,
         profile_version: None,

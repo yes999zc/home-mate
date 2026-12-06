@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR Apache-2.0
+
 use super::frames::HelloDevice;
 
 // --- protocol v1 handshake mechanism (#8/#11, 2026-11-16) --------------------

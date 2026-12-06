@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Frame-shape regression tests extracted from gateway/mod.rs (R1 blocker #2
 //! line-budget recovery, 2026-12-05; content unchanged).
 

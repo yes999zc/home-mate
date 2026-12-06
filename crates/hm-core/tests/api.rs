@@ -142,6 +142,14 @@ async fn chat_sse_then_trace_and_status() {
     assert_eq!(status["product"], "Home Mate");
     assert_eq!(status["assistant_name"], "Home Mate");
     assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        status.as_object().unwrap().contains_key("clock_sync"),
+        "status must expose clock_sync field: {status}"
+    );
+    assert!(
+        status["clock_sync"].is_null(),
+        "clock_sync is null when periodic SNTP is disabled"
+    );
     assert_eq!(
         status["profile"],
         hm_core::profile::RuntimeProfile::from_env().as_str()

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Unit and loopback-TCP tests for wire-2 negotiation, config_apply_v2
 //! frames, capability gating, PlayRejected, and waiter retirement on link drop.
 
@@ -55,6 +57,7 @@ fn config_v2_and_keyword_frames_round_trip() {
         self_heard: false,
         class: None,
         rms_dbfs: Some(-28.0),
+        snr_db: Some(14.5),
         lag_ms: Some(12),
         bundle_id: Some("bundle-1".into()),
         kws_generation: Some(4),
@@ -64,8 +67,23 @@ fn config_v2_and_keyword_frames_round_trip() {
         l2_passed: None,
     };
     let s = serde_json::to_string(&kw).unwrap();
+    assert!(s.contains("\"snr_db\":14.5"), "{s}");
     let decoded: GatewayFrame = serde_json::from_str(&s).unwrap();
     assert_eq!(decoded, kw);
+
+    // Legacy wire compatibility: Keyword without `snr_db` decodes to `None`.
+    let legacy_kw: GatewayFrame = serde_json::from_str(
+        r#"{"type":"keyword","device":"esp32-1","ts":0,"seq":2,"keyword":"你好小智","rms_dbfs":-22.5}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        legacy_kw,
+        GatewayFrame::Keyword {
+            snr_db: None,
+            ts: 0,
+            ..
+        }
+    ));
 
     let rej = GatewayFrame::PlayRejected {
         task_id: "P1".into(),
@@ -131,6 +149,8 @@ async fn wire2_handshake_config_waiters_and_link_drop_retirement() {
             ],
             audio_profile: "p".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }],
         aec_tail_ms: None,
         profile_version: None,
@@ -344,6 +364,8 @@ async fn legacy_wire0_hello_receives_hello_ack_with_protocol_zero() {
             capabilities: vec!["audio_out".into()],
             audio_profile: "p".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }],
         aec_tail_ms: None,
         profile_version: None,

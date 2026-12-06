@@ -37,3 +37,5 @@ ed25519-dalek = { version = "2.2", features = ["std"] }
 # MIT/Apache-2.0; deterministic writer + path-traversal-safe reader.
 tar = "0.4"
 libc = "0.2"
+# MIT OR Apache-2.0; cross-platform OS CSPRNG for Ed25519 keygen (registered in docs/commercial-licensing.md).
+getrandom = "0.2"

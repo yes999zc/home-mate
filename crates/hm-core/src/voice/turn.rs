@@ -1384,7 +1384,7 @@ impl VoicePipeline {
             );
             None
         } else {
-            self.pick_filler(&device, &text)
+            self.pick_filler(&device, &text).await
         };
         let filler_delay = crate::lock_or_recover(&self.settings, "voice.settings")
             .filler
@@ -1594,7 +1594,8 @@ impl VoicePipeline {
                     }
                     filler_armed = false;
                     if let Some((scene, phrase)) = filler.as_ref() {
-                        self.play_filler(&device, scene, phrase, &own_task, request);
+                        self.play_filler(&device, scene, phrase, &own_task, request)
+                            .await;
                     }
                     continue;
                 }

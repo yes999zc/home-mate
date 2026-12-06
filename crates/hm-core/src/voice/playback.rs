@@ -99,6 +99,15 @@ impl VoicePipeline {
             .unwrap_or_default()
     }
 
+    pub(super) async fn load_ack_manifest_async(&self) -> AckManifest {
+        let p = self.wake_ack_dir().join("manifest.json");
+        tokio::fs::read_to_string(&p)
+            .await
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
     /// A phrase is ready when its WAV exists and was synthesized under the
     /// currently configured TTS voice (config read is a cheap local KV).
     pub(super) fn ack_ready(&self, phrase: &str, manifest: &AckManifest) -> bool {
@@ -109,6 +118,20 @@ impl VoicePipeline {
             return false;
         }
         // Voice-consistency: keep acks and answers in the same voice.
+        let current = self.current_tts_identity();
+        !manifest.voice.is_empty() && manifest.voice == current
+    }
+
+    pub(super) async fn ack_ready_async(&self, phrase: &str, manifest: &AckManifest) -> bool {
+        let Some(file) = manifest.files.get(phrase) else {
+            return false;
+        };
+        let is_file = tokio::fs::metadata(self.wake_ack_dir().join(file))
+            .await
+            .is_ok_and(|m| m.is_file());
+        if !is_file {
+            return false;
+        }
         let current = self.current_tts_identity();
         !manifest.voice.is_empty() && manifest.voice == current
     }
@@ -186,20 +209,7 @@ impl VoicePipeline {
         format!("{}|{}", cfg.tts.voice, cfg.tts.model)
     }
 
-    /// Pick a random ready phrase (xorshift on the clock — no rand dep).
-    pub(super) fn pick_ack_phrase_for(&self, device: &str) -> Option<String> {
-        let wake_ack = crate::lock_or_recover(&self.settings, "voice.settings")
-            .effective_for(device)
-            .wake_ack;
-        if !wake_ack.enabled || wake_ack.phrases.is_empty() {
-            return None;
-        }
-        let phrases = wake_ack.phrases;
-        let manifest = self.load_ack_manifest();
-        let ready: Vec<String> = phrases
-            .into_iter()
-            .filter(|p| self.ack_ready(p, &manifest))
-            .collect();
+    fn select_random_ready_phrase(ready: Vec<String>) -> Option<String> {
         if ready.is_empty() {
             return None;
         }
@@ -210,16 +220,35 @@ impl VoicePipeline {
         Some(ready[(x as usize) % ready.len()].clone())
     }
 
+    pub(super) async fn pick_ack_phrase_for_async(&self, device: &str) -> Option<String> {
+        let wake_ack = crate::lock_or_recover(&self.settings, "voice.settings")
+            .effective_for(device)
+            .wake_ack;
+        if !wake_ack.enabled || wake_ack.phrases.is_empty() {
+            return None;
+        }
+        let phrases = wake_ack.phrases;
+        let manifest = self.load_ack_manifest_async().await;
+        let mut ready = Vec::new();
+        for p in phrases {
+            if self.ack_ready_async(&p, &manifest).await {
+                ready.push(p);
+            }
+        }
+        Self::select_random_ready_phrase(ready)
+    }
+
     /// Play one pre-synthesized ack WAV (wake ack or retreat ack). Local
     /// disk read + loopback submit only — no cloud anywhere on this path.
-    pub(super) fn play_local_ack(
+    pub(super) async fn play_local_ack_async(
         &self,
         device: &str,
         phrase: &str,
         kind: &str,
     ) -> Option<crate::gateway::PlayTicket> {
         let permit = self.output_permit(device, None)?;
-        self.play_local_ack_at(device, phrase, kind, permit)
+        self.play_local_ack_at_async(device, phrase, kind, permit)
+            .await
     }
 
     pub(super) fn play_local_ack_at(
@@ -257,6 +286,55 @@ impl VoicePipeline {
                 return None;
             }
         };
+        self.submit_local_ack_wav(device, phrase, kind, permit, wav)
+    }
+
+    pub(super) async fn play_local_ack_at_async(
+        &self,
+        device: &str,
+        phrase: &str,
+        kind: &str,
+        permit: OutputPermit,
+    ) -> Option<crate::gateway::PlayTicket> {
+        if !crate::lock_or_recover(&self.states, "voice.states")
+            .get(device)
+            .is_some_and(|st| permit.valid(st))
+        {
+            self.note(
+                "stale_session_event_rejected",
+                json!({"device":device,"via":kind,"generation":permit.generation}),
+            );
+            return None;
+        }
+        let manifest = self.load_ack_manifest_async().await;
+        let Some(file) = manifest.files.get(phrase) else {
+            self.note(
+                kind,
+                json!({ "device": device, "skipped": "no manifest entry" }),
+            );
+            return None;
+        };
+        let wav = match tokio::fs::read(self.wake_ack_dir().join(file)).await {
+            Ok(w) => w,
+            Err(e) => {
+                self.note(
+                    kind,
+                    json!({ "device": device, "skipped": format!("read: {e}") }),
+                );
+                return None;
+            }
+        };
+        self.submit_local_ack_wav(device, phrase, kind, permit, wav)
+    }
+
+    fn submit_local_ack_wav(
+        &self,
+        device: &str,
+        phrase: &str,
+        kind: &str,
+        permit: OutputPermit,
+        wav: Vec<u8>,
+    ) -> Option<crate::gateway::PlayTicket> {
         let req = PlayRequest {
             device: device.to_string(),
             content_ref: format!("ack:{phrase}"),
@@ -341,10 +419,13 @@ impl VoicePipeline {
         {
             return AckOutcome::NotPlayed;
         }
-        let Some(phrase) = self.pick_ack_phrase_for(device) else {
+        let Some(phrase) = self.pick_ack_phrase_for_async(device).await else {
             return AckOutcome::NotPlayed;
         };
-        let Some(ticket) = self.play_local_ack_at(device, &phrase, "wake_ack", permit) else {
+        let Some(ticket) = self
+            .play_local_ack_at_async(device, &phrase, "wake_ack", permit)
+            .await
+        else {
             return AckOutcome::NotPlayed;
         };
         let outcome = match tokio::time::timeout(
@@ -1263,14 +1344,15 @@ impl VoicePipeline {
             return;
         }
         let cached = {
-            let manifest = self.load_ack_manifest();
-            self.ack_ready(&phrase, &manifest)
+            let manifest = self.load_ack_manifest_async().await;
+            self.ack_ready_async(&phrase, &manifest)
+                .await
                 .then(|| manifest.files.get(&phrase).cloned())
                 .flatten()
         };
         let source = match cached {
             Some(file) => {
-                match std::fs::read(self.wake_ack_dir().join(&file)) {
+                match tokio::fs::read(self.wake_ack_dir().join(&file)).await {
                     Ok(wav) => {
                         let req = PlayRequest {
                             device: device.to_string(),
@@ -1586,7 +1668,7 @@ impl VoicePipeline {
     /// from the transcript, BEFORE the model runs — the same input A uses.
     /// Not ready (no WAV yet / voice changed) = no cue this turn, and a
     /// background self-heal so a later slow turn has one.
-    pub(super) fn pick_filler(
+    pub(super) async fn pick_filler(
         self: &Arc<Self>,
         device: &str,
         text: &str,
@@ -1617,8 +1699,8 @@ impl VoicePipeline {
         };
         let (scene, phrase) = filler.pick(text, seq)?;
         let delay_ms = filler.delay_ms;
-        let manifest = self.load_ack_manifest();
-        if !self.ack_ready(&phrase, &manifest) {
+        let manifest = self.load_ack_manifest_async().await;
+        if !self.ack_ready_async(&phrase, &manifest).await {
             // The cue cache is per-voice; missing here means "not synthesized
             // yet". Build it off the interaction path (never awaited).
             let pipe = self.clone();
@@ -1654,7 +1736,7 @@ impl VoicePipeline {
     /// so the answer's first audio can replace it; deliberately does NOT arm
     /// the answer-protection period (a cached WAV has no TTS onset
     /// transient, and the cue must stay interruptible).
-    pub(super) fn play_filler(
+    pub(super) async fn play_filler(
         &self,
         device: &str,
         scene: &str,
@@ -1662,13 +1744,36 @@ impl VoicePipeline {
         task: &Option<String>,
         request: Option<RequestTicket>,
     ) -> bool {
+        let Some(permit) = self.prepare_filler_permit(device, scene, phrase, request) else {
+            return false;
+        };
+        let manifest = self.load_ack_manifest_async().await;
+        let Some(file) = manifest.files.get(phrase) else {
+            self.note("filler_skipped", json!({ "device": device, "scene": scene, "phrase": phrase, "skipped": "no manifest entry" }));
+            return false;
+        };
+        let wav = match tokio::fs::read(self.wake_ack_dir().join(file)).await {
+            Ok(w) => w,
+            Err(e) => {
+                self.note("filler_skipped", json!({ "device": device, "scene": scene, "phrase": phrase, "skipped": format!("read: {e}") }));
+                return false;
+            }
+        };
+        self.submit_filler_wav(device, scene, phrase, task, permit, wav)
+    }
+
+    fn prepare_filler_permit(
+        &self,
+        device: &str,
+        scene: &str,
+        phrase: &str,
+        request: Option<RequestTicket>,
+    ) -> Option<OutputPermit> {
         // R1g/P4: in `interrupt` mode the cue only ever covers SILENCE, so it
         // must not start on top of a live play (a song that started while the
         // model was thinking). In `radio` mode it may: that is the DJ talking
         // over the music.
-        let Some(permit) = self.output_permit(device, request) else {
-            return false;
-        };
+        let permit = self.output_permit(device, request)?;
         let mode = crate::lock_or_recover(&self.settings, "voice.settings")
             .filler
             .mode;
@@ -1680,20 +1785,20 @@ impl VoicePipeline {
                         "skipped": "other_play_live", "mode": mode,
                         "content": { "voice": content.voice, "media": content.media } }),
             );
-            return false;
+            return None;
         }
-        let manifest = self.load_ack_manifest();
-        let Some(file) = manifest.files.get(phrase) else {
-            self.note("filler_skipped", json!({ "device": device, "scene": scene, "phrase": phrase, "skipped": "no manifest entry" }));
-            return false;
-        };
-        let wav = match std::fs::read(self.wake_ack_dir().join(file)) {
-            Ok(w) => w,
-            Err(e) => {
-                self.note("filler_skipped", json!({ "device": device, "scene": scene, "phrase": phrase, "skipped": format!("read: {e}") }));
-                return false;
-            }
-        };
+        Some(permit)
+    }
+
+    fn submit_filler_wav(
+        &self,
+        device: &str,
+        scene: &str,
+        phrase: &str,
+        task: &Option<String>,
+        permit: OutputPermit,
+        wav: Vec<u8>,
+    ) -> bool {
         let req = PlayRequest {
             device: device.to_string(),
             content_ref: format!("filler:{phrase}"),
@@ -1957,8 +2062,8 @@ impl VoicePipeline {
         };
         let identity = self.current_tts_identity();
         let dir = self.wake_ack_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let mut manifest = self.load_ack_manifest();
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let mut manifest = self.load_ack_manifest_async().await;
         let stale = manifest.voice != identity;
         if stale || manifest.files.is_empty() {
             manifest = AckManifest {
@@ -1986,17 +2091,19 @@ impl VoicePipeline {
         let mut done = 0usize;
         let mut failed = 0usize;
         for phrase in phrases {
-            let have = manifest
-                .files
-                .get(&phrase)
-                .is_some_and(|f| dir.join(f).is_file());
+            let have = match manifest.files.get(&phrase) {
+                Some(f) => tokio::fs::metadata(dir.join(f))
+                    .await
+                    .is_ok_and(|m| m.is_file()),
+                None => false,
+            };
             if have && !force && !stale {
                 continue;
             }
             match tts.synthesize(&phrase).await {
                 Ok(audio) => {
                     let name = format!("{}.wav", crate::fwupdate::sha256_prefix(phrase.as_bytes()));
-                    if std::fs::write(dir.join(&name), &audio.wav).is_ok() {
+                    if tokio::fs::write(dir.join(&name), &audio.wav).await.is_ok() {
                         manifest.files.insert(phrase, name);
                         done += 1;
                     } else {
@@ -2018,7 +2125,7 @@ impl VoicePipeline {
             // the other's entries and silently un-ready phrases whose WAVs
             // exist — merge instead, and only with a manifest of THIS voice
             // (another voice's files are stale by definition).
-            let on_disk = self.load_ack_manifest();
+            let on_disk = self.load_ack_manifest_async().await;
             if on_disk.voice == identity {
                 for (phrase, file) in on_disk.files {
                     manifest.files.entry(phrase).or_insert(file);
@@ -2026,7 +2133,7 @@ impl VoicePipeline {
             }
             manifest.voice = identity.clone();
             if let Ok(raw) = serde_json::to_string_pretty(&manifest) {
-                let _ = std::fs::write(dir.join("manifest.json"), raw);
+                let _ = tokio::fs::write(dir.join("manifest.json"), raw).await;
             }
         }
         *crate::lock_or_recover(&self.last_cue_synth, "voice.last_cue_synth") = Some(json!({

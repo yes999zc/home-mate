@@ -11,7 +11,7 @@
  * - anything else: the card renders nothing (parent mounts it unconditionally;
  *   gating lives here, next to the capability it reads).
  */
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   applyDeviceOta,
   checkOtaChannel,
@@ -165,22 +165,34 @@ function uploadFile(file: File) {
 const status = ref<OtaStatus | null>(null)
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
-async function refreshStatus(): Promise<void> {
-  const id = deviceId.value
-  if (!id) return
-  status.value = await getDeviceOtaStatus(id)
-  schedulePoll()
-}
-
-function schedulePoll(): void {
+function clearPoll(): void {
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
   }
+}
+
+async function refreshStatus(): Promise<void> {
+  const id = deviceId.value
+  if (!id) return
+  const next = await getDeviceOtaStatus(id)
+  if (deviceId.value !== id) return
+  status.value = next
+  schedulePoll()
+}
+
+function schedulePoll(): void {
+  clearPoll()
   if (status.value && otaInFlight(status.value.state) && deviceId.value) {
     pollTimer = setInterval(() => void refreshStatus().catch(() => {}), 2000)
   }
 }
+
+watch(deviceId, () => {
+  clearPoll()
+  status.value = null
+  void refreshStatus().catch(() => {})
+})
 
 function stateLabel(state: OtaStatus['state']): string {
   const map: Record<string, string> = {
@@ -248,7 +260,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (pollTimer) clearInterval(pollTimer)
+  clearPoll()
 })
 </script>
 

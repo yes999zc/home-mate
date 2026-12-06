@@ -243,6 +243,8 @@ async fn device_status_introduces_and_toggles_device() {
             ],
             audio_profile: "fireos_builtin_speaker".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }),
     })
     .await;

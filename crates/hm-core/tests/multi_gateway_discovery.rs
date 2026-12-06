@@ -137,6 +137,8 @@ fn mk_hello(gateway: &str, device_id: &str, auth_token: Option<String>) -> Gatew
             ],
             audio_profile: "default".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }],
         aec_tail_ms: None,
         profile_version: None,
@@ -682,6 +684,8 @@ async fn sibling_isolation_blocks_mid_play_leak_unknown_device_leak_and_spoofed_
             capabilities: vec![],
             audio_profile: "spoof".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }),
         northbound: None,
     })
@@ -906,6 +910,8 @@ async fn phase3_loopback_hijack_blocked_and_primary_device_priority_preserved() 
             ],
             audio_profile: "test".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }],
     };
     local_gw.send(&dot2_hello).await;
@@ -961,6 +967,8 @@ async fn phase3_loopback_hijack_blocked_and_primary_device_priority_preserved() 
                 capabilities: vec!["audio_out".into()],
                 audio_profile: "spoof".into(),
                 wifi_ssid: None,
+                default_kws_threshold: None,
+                default_kws_score: None,
             }),
             northbound: None,
         })

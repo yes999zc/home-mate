@@ -1,7 +1,7 @@
 // OTA card cases (contract v0.36). Run via: node tests/ota.mjs (from web/).
 // Renders the real SFC with Vue's renderer; HTTP intercepted at fetch.
 import assert from 'node:assert/strict'
-import { createRenderer, nextTick } from 'vue'
+import { createRenderer, defineComponent, h, nextTick, ref } from 'vue'
 import OtaCard from '../src/components/device/OtaCard.vue'
 import { t, locale } from '../src/i18n'
 import type { GatewayDevice, ModeDevice } from '../src/api'
@@ -255,4 +255,62 @@ const statusIdle = {
   locale.value = 'en'
 }
 
-console.log('OTA-01..05: capability gating, channel check/fetch/apply, upload version_code rule, live stages, retry-same-artifact, fallback/hidden gating and bilingual parity passed')
+// OTA-6: switching device prop dynamically clears stale status, refetches
+// immediately for the new device, and discards out-of-order stale responses.
+{
+  calls = []
+  let resolveStaleA!: (v: any) => void
+  const staleAPromise = new Promise((resolve) => { resolveStaleA = resolve })
+  handler = (path, method) => {
+    const clean = path.split('?')[0]
+    if (clean === '/api/v0/ota/channel' && method === 'GET') return oneArtifact
+    if (clean === '/api/v0/devices/r1-a/ota/status') return staleAPromise
+    if (clean === '/api/v0/devices/r1-b/ota/status') {
+      return {
+        state: 'device_downloading', stage: 'downloading', percent: 77, error: null,
+        version_code: null, updated_at: 2, target_sha256: sha, target_version_code: 42,
+        capable: true, connected: true,
+      }
+    }
+    return { status: 404, body: { error: 'not found' } }
+  }
+  const currentDevice = ref<ModeDevice>({ device: 'r1-a', online: true } as ModeDevice)
+  const currentGw = ref<GatewayDevice>(capableGateway())
+  const Host = defineComponent({
+    setup() {
+      return () => h(OtaCard, { device: currentDevice.value, gatewayDevice: currentGw.value })
+    },
+  })
+  const { root, app } = mount(Host, {})
+  await flush()
+  assert.ok(
+    calls.some(c => c.path === '/api/v0/devices/r1-a/ota/status'),
+    'initial mount must request status for r1-a',
+  )
+
+  // Switch device prop while r1-a response is still in flight.
+  currentDevice.value = { device: 'r1-b', online: true } as ModeDevice
+  currentGw.value = { ...capableGateway(), stable_id: 'r1-b' }
+  await flush()
+  assert.ok(
+    calls.some(c => c.path === '/api/v0/devices/r1-b/ota/status'),
+    'switching device prop must immediately refetch status for r1-b',
+  )
+  assert.ok(text(root).includes('77%'), 'r1-b live progress must render')
+
+  // Now resolve the delayed r1-a status with an error; it must be discarded.
+  resolveStaleA({
+    state: 'failed', stage: 'downloading', percent: null, error: 'stale_r1_a_error',
+    version_code: null, updated_at: 1, target_sha256: sha, target_version_code: 42,
+    capable: true, connected: true,
+  })
+  await flush()
+  assert.ok(
+    !text(root).includes('stale_r1_a_error'),
+    'out-of-order response for previous device must be discarded',
+  )
+  assert.ok(text(root).includes('77%'), 'current device status must remain intact')
+  app.unmount()
+}
+
+console.log('OTA-01..06: capability gating, channel check/fetch/apply, upload version_code rule, live stages, retry-same-artifact, fallback/hidden gating, bilingual parity and device-switch stale-response guard passed')

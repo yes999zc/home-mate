@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Gateway v2 configuration protocol (`config_apply_v2`) waiters, capability
 //! gating, fencing state, and frame dispatch on `DeviceHub`.
 

@@ -203,11 +203,8 @@ pub fn digest(value: &Value) -> Result<String> {
     ))
 }
 pub fn uuid() -> Result<String> {
-    use std::io::Read;
     let mut bytes = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(DeliveryError::internal)?;
+    getrandom::getrandom(&mut bytes).map_err(DeliveryError::internal)?;
     bytes[6] = (bytes[6] & 15) | 64;
     bytes[8] = (bytes[8] & 63) | 128;
     let s: String = bytes.iter().map(|b| format!("{b:02x}")).collect();

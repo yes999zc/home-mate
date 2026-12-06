@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::transport_metrics::{
     OutboundMetrics, OUTBOUND_CONTROL_CAP, OUTBOUND_PLAY_CAP, OUTBOUND_VOICE_CAP,
 };
@@ -79,12 +81,17 @@ pub(super) struct OutboundSender {
 pub(super) const VOICE_STREAM_MEDIA_YIELD_MAX: std::time::Duration =
     std::time::Duration::from_millis(1_500);
 
+/// Maximum number of recently stopped `task_id`s retained by [`OutboundReceiver`]
+/// to discard stale queued playback frames overtaken by a `Control` `Stop`.
+const STOPPED_TASK_HISTORY_CAP: usize = 32;
+
 pub(super) struct OutboundReceiver {
     control_rx: mpsc::Receiver<CoreFrame>,
     voice_rx: mpsc::Receiver<CoreFrame>,
     media_rx: mpsc::Receiver<CoreFrame>,
     active_voice_play: Option<String>,
     voice_media_yield_until: Option<tokio::time::Instant>,
+    stopped_tasks: VecDeque<String>,
 }
 
 #[cfg(test)]
@@ -112,6 +119,7 @@ pub(super) fn outbound_channel_with_metrics(
             media_rx,
             active_voice_play: None,
             voice_media_yield_until: None,
+            stopped_tasks: VecDeque::with_capacity(STOPPED_TASK_HISTORY_CAP),
         },
     )
 }
@@ -310,6 +318,26 @@ impl OutboundSender {
 }
 
 impl OutboundReceiver {
+    fn record_stopped_task(&mut self, task_id: &str) {
+        if let Some(pos) = self.stopped_tasks.iter().position(|id| id == task_id) {
+            self.stopped_tasks.remove(pos);
+        } else if self.stopped_tasks.len() >= STOPPED_TASK_HISTORY_CAP {
+            self.stopped_tasks.pop_front();
+        }
+        self.stopped_tasks.push_back(task_id.to_string());
+    }
+
+    fn is_stopped_playback(&self, frame: &CoreFrame) -> bool {
+        let task_id = match frame {
+            CoreFrame::Play { task_id, .. }
+            | CoreFrame::PlayBegin { task_id, .. }
+            | CoreFrame::PlayChunk { task_id, .. }
+            | CoreFrame::PlayEnd { task_id } => task_id.as_str(),
+            _ => return false,
+        };
+        self.stopped_tasks.iter().any(|id| id == task_id)
+    }
+
     fn observe_emitted(&mut self, frame: &CoreFrame) {
         match frame {
             CoreFrame::PlayBegin {
@@ -319,11 +347,18 @@ impl OutboundReceiver {
                 self.voice_media_yield_until =
                     Some(tokio::time::Instant::now() + VOICE_STREAM_MEDIA_YIELD_MAX);
             }
-            CoreFrame::PlayEnd { task_id } | CoreFrame::Stop { task_id, .. }
-                if self.active_voice_play.as_deref() == Some(task_id.as_str()) =>
-            {
-                self.active_voice_play = None;
-                self.voice_media_yield_until = None;
+            CoreFrame::PlayEnd { task_id } => {
+                if self.active_voice_play.as_deref() == Some(task_id.as_str()) {
+                    self.active_voice_play = None;
+                    self.voice_media_yield_until = None;
+                }
+            }
+            CoreFrame::Stop { task_id, .. } => {
+                self.record_stopped_task(task_id);
+                if self.active_voice_play.as_deref() == Some(task_id.as_str()) {
+                    self.active_voice_play = None;
+                    self.voice_media_yield_until = None;
+                }
             }
             _ => {}
         }
@@ -345,14 +380,23 @@ impl OutboundReceiver {
             self.observe_emitted(&f);
             return Some(f);
         }
-        if let Ok(f) = self.voice_rx.try_recv() {
+        while let Ok(f) = self.voice_rx.try_recv() {
+            if self.is_stopped_playback(&f) {
+                continue;
+            }
             self.observe_emitted(&f);
             return Some(f);
         }
-        if self.media_yield_deadline().is_none() {
-            if let Ok(f) = self.media_rx.try_recv() {
-                self.observe_emitted(&f);
-                return Some(f);
+        while self.media_yield_deadline().is_none() {
+            match self.media_rx.try_recv() {
+                Ok(f) => {
+                    if self.is_stopped_playback(&f) {
+                        continue;
+                    }
+                    self.observe_emitted(&f);
+                    return Some(f);
+                }
+                Err(_) => break,
             }
         }
         let mut ctrl_open = true;
@@ -387,6 +431,7 @@ impl OutboundReceiver {
                     None => ctrl_open = false,
                 },
                 res = self.voice_rx.recv(), if voice_open => match res {
+                    Some(f) if self.is_stopped_playback(&f) => continue,
                     Some(f) => {
                         self.observe_emitted(&f);
                         return Some(f);
@@ -394,6 +439,7 @@ impl OutboundReceiver {
                     None => voice_open = false,
                 },
                 res = self.media_rx.recv(), if poll_media => match res {
+                    Some(f) if self.is_stopped_playback(&f) => continue,
                     Some(f) => {
                         self.observe_emitted(&f);
                         return Some(f);
@@ -423,16 +469,22 @@ impl OutboundReceiver {
             }
             Err(mpsc::error::TryRecvError::Disconnected) => {}
         }
-        match self.voice_rx.try_recv() {
-            Ok(f) => {
-                self.observe_emitted(&f);
-                return Ok(f);
+        loop {
+            match self.voice_rx.try_recv() {
+                Ok(f) => {
+                    if self.is_stopped_playback(&f) {
+                        continue;
+                    }
+                    self.observe_emitted(&f);
+                    return Ok(f);
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    saw_empty = true;
+                    higher_open = true;
+                    break;
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
             }
-            Err(mpsc::error::TryRecvError::Empty) => {
-                saw_empty = true;
-                higher_open = true;
-            }
-            Err(mpsc::error::TryRecvError::Disconnected) => {}
         }
         if !higher_open {
             self.active_voice_play = None;
@@ -441,13 +493,21 @@ impl OutboundReceiver {
         if self.media_yield_deadline().is_some() {
             return Err(mpsc::error::TryRecvError::Empty);
         }
-        match self.media_rx.try_recv() {
-            Ok(f) => {
-                self.observe_emitted(&f);
-                return Ok(f);
+        loop {
+            match self.media_rx.try_recv() {
+                Ok(f) => {
+                    if self.is_stopped_playback(&f) {
+                        continue;
+                    }
+                    self.observe_emitted(&f);
+                    return Ok(f);
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    saw_empty = true;
+                    break;
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
             }
-            Err(mpsc::error::TryRecvError::Empty) => saw_empty = true,
-            Err(mpsc::error::TryRecvError::Disconnected) => {}
         }
         if saw_empty {
             Err(mpsc::error::TryRecvError::Empty)
@@ -1318,7 +1378,10 @@ impl DeviceHub {
         lower == "lx06" || lower.starts_with("lx06-") || lower.starts_with("lx06_")
     }
 
-    /// Classify `device` into its hardware KWS sensitivity family.
+    /// Classify `device` into its legacy hardware KWS sensitivity family.
+    /// New gateway families should self-declare `default_kws_threshold` /
+    /// `default_kws_score` on [`HelloDevice`] (see [`Self::hello_kws_defaults`])
+    /// rather than adding enum variants here.
     pub fn kws_device_class(&self, device: &str) -> crate::voice::DeviceKwsClass {
         if self.is_android_device(device) {
             crate::voice::DeviceKwsClass::Android
@@ -1327,6 +1390,24 @@ impl DeviceHub {
         } else {
             crate::voice::DeviceKwsClass::Standard
         }
+    }
+
+    /// Optional hardware-calibrated KWS defaults announced by `device` in its
+    /// `HelloDevice` descriptor (finite and within contract bounds).
+    pub fn hello_kws_defaults(&self, device: &str) -> (Option<f64>, Option<f64>) {
+        let st = self.lock_state();
+        let Some(slot) = st.devices.get(device) else {
+            return (None, None);
+        };
+        let threshold = slot
+            .descriptor
+            .default_kws_threshold
+            .filter(|v| v.is_finite() && (0.01..=1.0).contains(v));
+        let score = slot
+            .descriptor
+            .default_kws_score
+            .filter(|v| v.is_finite() && (0.1..=20.0).contains(v));
+        (threshold, score)
     }
 
     pub fn stop(&self, play_id: &str) -> Result<(), String> {
@@ -1852,7 +1933,9 @@ impl DeviceHub {
                     .and_then(|d| st.connections.get(&d.generation))
             });
         let is_loopback = match conn {
-            Some(c) => c.peer_addr.is_none_or(|p| p.ip().is_loopback()),
+            Some(c) => c
+                .peer_addr
+                .is_none_or(|p| crate::net::is_loopback_ip(p.ip())),
             None => st
                 .devices
                 .get(device)
@@ -2088,5 +2171,290 @@ impl DeviceHub {
     pub fn recent(&self, limit: usize) -> Vec<serde_json::Value> {
         let st = self.lock_state();
         st.ring.iter().rev().take(limit).cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_audio_meta() -> AudioMeta {
+        AudioMeta {
+            format: "pcm_s16le".into(),
+            sample_rate: 16_000,
+            channels: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_overtaking_queued_playback_discards_stale_frames_and_passes_new_task() {
+        let (tx, mut rx) = outbound_channel();
+
+        // Queue stale t1 playback across Voice and Media tiers before Control Stop(t1).
+        tx.send_tier(
+            OutboundTier::Voice,
+            CoreFrame::PlayBegin {
+                task_id: "t1".into(),
+                device: "dot2-d".into(),
+                content_ref: "tts:1".into(),
+                audio: test_audio_meta(),
+                channel: Some("voice".into()),
+                text: None,
+                barge_in: None,
+            },
+        )
+        .unwrap();
+        tx.send_tier(
+            OutboundTier::Voice,
+            CoreFrame::PlayChunk {
+                task_id: "t1".into(),
+                seq: 0,
+                audio_b64: "AAAA".into(),
+            },
+        )
+        .unwrap();
+        tx.send_tier(
+            OutboundTier::Voice,
+            CoreFrame::PlayEnd {
+                task_id: "t1".into(),
+            },
+        )
+        .unwrap();
+        tx.send_tier(
+            OutboundTier::Media,
+            CoreFrame::Play {
+                task_id: "t1".into(),
+                device: "dot2-d".into(),
+                content_ref: "media:1".into(),
+                audio: test_audio_meta(),
+                audio_b64: Some("BBBB".into()),
+                channel: Some("media".into()),
+                text: None,
+                simulated_ms: None,
+                barge_in: None,
+            },
+        )
+        .unwrap();
+
+        // Queue a new task t2 behind t1 on both Voice and Media tiers.
+        tx.send_tier(
+            OutboundTier::Voice,
+            CoreFrame::PlayBegin {
+                task_id: "t2".into(),
+                device: "dot2-d".into(),
+                content_ref: "tts:2".into(),
+                audio: test_audio_meta(),
+                channel: Some("voice".into()),
+                text: None,
+                barge_in: None,
+            },
+        )
+        .unwrap();
+        tx.send_tier(
+            OutboundTier::Voice,
+            CoreFrame::PlayChunk {
+                task_id: "t2".into(),
+                seq: 0,
+                audio_b64: "CCCC".into(),
+            },
+        )
+        .unwrap();
+        tx.send_tier(
+            OutboundTier::Voice,
+            CoreFrame::PlayEnd {
+                task_id: "t2".into(),
+            },
+        )
+        .unwrap();
+
+        // Control Stop(t1) overtakes queued playback frames.
+        tx.send_tier(
+            OutboundTier::Control,
+            CoreFrame::Stop {
+                task_id: "t1".into(),
+                flush: true,
+            },
+        )
+        .unwrap();
+
+        // First emitted frame must be Stop(t1).
+        let first = rx.recv().await.unwrap();
+        assert!(matches!(first, CoreFrame::Stop { ref task_id, .. } if task_id == "t1"));
+
+        // Subsequent recv() and try_recv() must skip all t1 playback frames and emit t2.
+        let second = rx.recv().await.unwrap();
+        assert!(
+            matches!(second, CoreFrame::PlayBegin { ref task_id, .. } if task_id == "t2"),
+            "expected PlayBegin(t2), got {second:?}"
+        );
+        let third = rx.try_recv().unwrap();
+        assert!(
+            matches!(third, CoreFrame::PlayChunk { ref task_id, seq: 0, .. } if task_id == "t2"),
+            "expected PlayChunk(t2), got {third:?}"
+        );
+        let fourth = rx.try_recv().unwrap();
+        assert!(
+            matches!(fourth, CoreFrame::PlayEnd { ref task_id } if task_id == "t2"),
+            "expected PlayEnd(t2), got {fourth:?}"
+        );
+        // No stale Media Play(t1) remains.
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_filtering_works_in_select_path_and_caps_history_at_32() {
+        let (tx, mut rx) = outbound_channel();
+
+        // Emit 33 stops; stop-0 should rotate out while stop-1..=stop-32 stay filtered.
+        for idx in 0..33 {
+            let tid = format!("stop-{idx}");
+            tx.send_tier(
+                OutboundTier::Control,
+                CoreFrame::Stop {
+                    task_id: tid.clone(),
+                    flush: true,
+                },
+            )
+            .unwrap();
+            let got = rx.recv().await.unwrap();
+            assert!(matches!(got, CoreFrame::Stop { ref task_id, .. } if task_id == &tid));
+        }
+
+        // Duplicate stop-32 should not evict stop-1.
+        tx.send_tier(
+            OutboundTier::Control,
+            CoreFrame::Stop {
+                task_id: "stop-32".into(),
+                flush: true,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            CoreFrame::Stop { ref task_id, .. } if task_id == "stop-32"
+        ));
+
+        // Spawn a delayed valid voice frame while stale stop-1 sits in voice_rx,
+        // and queue a valid frame via async recv() select! path.
+        tx.send_tier(
+            OutboundTier::Voice,
+            CoreFrame::PlayChunk {
+                task_id: "stop-1".into(),
+                seq: 1,
+                audio_b64: "STALE".into(),
+            },
+        )
+        .unwrap();
+        // Verify try_recv returns Empty (not stale stop-1) when nothing valid is queued.
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // Now send stale stop-32 on Media and valid stop-0 (evicted) on Voice, and read via recv().
+        let tx_bg = tx.clone();
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            tx_bg
+                .send_tier(
+                    OutboundTier::Media,
+                    CoreFrame::PlayChunk {
+                        task_id: "stop-32".into(),
+                        seq: 2,
+                        audio_b64: "STALE".into(),
+                    },
+                )
+                .unwrap();
+            tx_bg
+                .send_tier(
+                    OutboundTier::Media,
+                    CoreFrame::PlayChunk {
+                        task_id: "stop-0".into(),
+                        seq: 3,
+                        audio_b64: "VALID".into(),
+                    },
+                )
+                .unwrap();
+        });
+
+        let got = rx.recv().await.unwrap();
+        assert!(
+            matches!(got, CoreFrame::PlayChunk { ref task_id, seq: 3, .. } if task_id == "stop-0"),
+            "expected stop-0 (rotated out of 32-entry history) after skipping stop-32, got {got:?}"
+        );
+    }
+
+    #[test]
+    fn slot_in_household_acoustic_domain_treats_ipv4_mapped_loopback_as_loopback() {
+        let hub = DeviceHub::new();
+        let (tx, _rx) = outbound_channel();
+        {
+            let mut st = hub.lock_state();
+            st.generation = 1;
+            let mut devices = std::collections::HashSet::new();
+            devices.insert("phone-loopback".into());
+            st.connections.insert(
+                1,
+                ConnSlot {
+                    gateway: "android-gw".into(),
+                    gateway_version: None,
+                    protocol_operating: crate::DEVICE_PROTOCOL_VERSION,
+                    peer_addr: Some("[::ffff:127.0.0.1]:43210".parse().unwrap()),
+                    local_addr: None,
+                    authenticated: true,
+                    devices,
+                    outbound: tx,
+                    retirement: None,
+                },
+            );
+            st.device_to_conn.insert("phone-loopback".into(), 1);
+            st.devices.insert(
+                "phone-loopback".into(),
+                DeviceSlot {
+                    descriptor: HelloDevice {
+                        stable_id: "phone-loopback".into(),
+                        model: "android".into(),
+                        firmware: None,
+                        capabilities: vec!["audio_out".into()],
+                        audio_profile: "p".into(),
+                        wifi_ssid: None,
+                        default_kws_threshold: None,
+                        default_kws_score: None,
+                    },
+                    generation: 1,
+                    last_seq: 0,
+                    online: true,
+                    volume: None,
+                    volume_at_ms: None,
+                    volume_seq: 0,
+                    bluetooth: None,
+                    aec_enabled: None,
+                    aec_tail_ms: None,
+                    aec_tail_samples: None,
+                    aec_sample_rate: None,
+                    aec_provenance: None,
+                    profile_version: Some("android-v2".into()),
+                    echo_health: None,
+                    echo_degraded_ms: None,
+                    echo_health_reason: None,
+                    northbound: None,
+                    gateway_boot_id: None,
+                    state_revision: None,
+                    capability_fingerprint: None,
+                    config_blocks: HashMap::new(),
+                    active_kws_generation: None,
+                    reserved_loopback: false,
+                    reserved_authenticated: false,
+                    last_unauth_lan: false,
+                },
+            );
+        }
+        assert!(
+            hub.device_in_household_acoustic_domain("phone-loopback"),
+            "::ffff:127.0.0.1 even with android-v2 profile must be treated as loopback"
+        );
     }
 }

@@ -196,6 +196,7 @@ pub(super) async fn status(
         "core_id": state.auth.core_id(),
         "assistant_name": state.effective_assistant_name(),
         "now_ms": crate::id::now_ms(),
+        "clock_sync": crate::net::clock_sync_snapshot(),
         "version": env!("CARGO_PKG_VERSION"),
         "profile": state.store.runtime_profile().as_str(),
         "audio_eq": {

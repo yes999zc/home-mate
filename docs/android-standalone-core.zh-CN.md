@@ -12,7 +12,14 @@
 - **设备自适应配置（`HM_PROFILE`）**：APK 内置打包 `companion/android-core/profiles/{phicomm-r1,generic-android}.env`（`assets/profiles/`），启动时自动识别斐讯 R1（`phicomm-r1`）与通用安卓设备（`generic-android`）。`hm-core` 实际读取 `HM_PROFILE`，在 `/api/v0/status` 中回显 `"profile"` 字段，并对 `phicomm-r1` 启用低内存调优（SQLite `PRAGMA cache_size=-1024`、`PRAGMA mmap_size=0`、`PRAGMA temp_store=FILE` 以及 2 线程 Tokio 运行时）。
 - **默认回环锁定安全边界（`HM_GATEWAY_LOCK_LOOPBACK`）**：默认注入 `HM_GATEWAY_BIND=127.0.0.1:8932`、`HM_GATEWAY_ALLOW_LAN=0` 与 `HM_GATEWAY_LOCK_LOOPBACK=1`，即使完成配对鉴权后也严格锁定在本机回环；仅当用户在界面主动勾选「允许局域网其他网关接入 (:8932)」时，才切换为 `0.0.0.0:8932`（`HM_GATEWAY_ALLOW_LAN=1`、`HM_GATEWAY_LOCK_LOOPBACK=0`）并在后台线程平滑重启核心。
 
-## 本地构建
+## 直接下载预编译签名 APK（推荐，免编译）
+
+自 **`v0.6.2`** 起，每次 Release 均直接附带官方正式签名的预编译伴侣包与 `SHA256SUMS.txt`（[前往 Releases 下载](https://github.com/yes999zc/home-mate/releases/latest)），小白用户**无需本地编译**：
+
+- **斐讯 R1（32 位 ARMv7）**：`HomeMate-Core-v0.6.2-android-armeabi-v7a.apk`（约 6.9 MB；使用 R1 一键安装包 `HomeMate-R1-Installer-v2.6.2.zip` 时向导会自动下载并校验）。
+- **闲置安卓手机 / 平板 / 86 墙面屏**：`HomeMate-Core-v0.6.2-android-universal.apk`（同时含 `arm64-v8a + armeabi-v7a`，直接安装到设备，再配对安装 `HomeMate-Gateway-v2.6.2-*.apk` 即可）。
+
+## 本地构建（仅开发者自定义需要）
 
 前置依赖：已安装 Rust `armv7-linux-androideabi` / `aarch64-linux-android` 目标、Android SDK (`android-35`, `build-tools 35.0.0`) 与 Android NDK。
 

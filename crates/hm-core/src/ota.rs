@@ -38,6 +38,9 @@ pub const OTA_MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CACHE_CAP_BYTES: u64 = 256 * 1024 * 1024;
 /// One-time download token lifetime.
 pub const DOWNLOAD_TOKEN_TTL_MS: u64 = 10 * 60 * 1000;
+/// Bounded download attempts allowed per issued token (handles transient Range
+/// resume retries without permitting unbounded reuse).
+pub const DOWNLOAD_TOKEN_MAX_USES: u8 = 4;
 /// Production silence timeout for stages that stream progress facts
 /// (`downloading`, `verifying`) and core-side dispatch stages (`preparing`,
 /// `pushing`).
@@ -110,6 +113,7 @@ struct DeviceOta {
     target_sha256: String,
     target_version_code: u32,
     updated_at: u64,
+    updated_instant: std::time::Instant,
     /// True ONLY when `sweep()` closed a `DeviceInstalling` or
     /// `AwaitingReboot` record due to silence timeout. Allows a late
     /// post-reboot hello readback (`vc >= target`) to promote the record to
@@ -190,7 +194,8 @@ pub struct ChannelManifest {
 struct DownloadToken {
     device: String,
     sha256: String,
-    expires_ms: u64,
+    expires_at: std::time::Instant,
+    remaining_uses: u8,
     /// The peer IP the device's gateway connection dialed from at issue time
     /// (None when the hub had no connection info). The HTTP download
     /// enforces the binding when it can see the requester's IP.
@@ -408,6 +413,7 @@ impl OtaService {
     /// `timed_out` so a same-version reconnect cannot falsely complete.
     pub fn sweep(&self) {
         let now = crate::id::now_ms();
+        let now_instant = std::time::Instant::now();
         let mut inner = lock(&self.inner);
         let stage_timeout = inner.stage_timeout_ms;
         let install_timeout = inner.install_stage_timeout_ms;
@@ -424,7 +430,9 @@ impl OtaService {
             } else {
                 stage_timeout
             };
-            if now.saturating_sub(ota.updated_at) > timeout {
+            if now_instant.saturating_duration_since(ota.updated_instant)
+                > std::time::Duration::from_millis(timeout)
+            {
                 tracing::warn!(device, state = ?ota.state, "ota timeout");
                 ota.state = OtaState::Failed;
                 ota.timed_out = in_install_phase;
@@ -434,6 +442,7 @@ impl OtaService {
                     ota.stage.as_deref().unwrap_or("idle")
                 ));
                 ota.updated_at = now;
+                ota.updated_instant = now_instant;
             }
         }
     }
@@ -449,6 +458,7 @@ impl OtaService {
         version_code: Option<u32>,
     ) {
         let now = crate::id::now_ms();
+        let now_instant = std::time::Instant::now();
         let mut inner = lock(&self.inner);
         let Some(ota) = inner.devices.get_mut(device) else {
             // Progress for a device we never dispatched to: record-only.
@@ -462,6 +472,8 @@ impl OtaService {
         ota.percent = percent;
         ota.version_code = version_code.or(ota.version_code);
         ota.updated_at = now;
+        ota.updated_instant = now_instant;
+        let mut purge_tokens = false;
         match stage {
             "downloading" => {
                 ota.state = OtaState::DeviceDownloading;
@@ -477,17 +489,22 @@ impl OtaService {
                 ota.state = OtaState::DeviceInstalling;
                 ota.stage = Some(stage.to_string());
                 ota.error = None;
+                purge_tokens = true;
             }
             "failed" => {
                 ota.state = OtaState::Failed;
                 ota.timed_out = false;
                 ota.error = Some(error.unwrap_or_else(|| "gateway reported failure".into()));
+                purge_tokens = true;
             }
             other => {
                 // The stage set is fixed by contract; an unknown stage must
                 // not fail the OTA — refresh freshness, keep the state.
                 ota.stage = Some(other.to_string());
             }
+        }
+        if purge_tokens {
+            inner.tokens.retain(|_, t| t.device != device);
         }
         // DELIBERATELY no `done` derivation here: the real producer echoes
         // the COMMAND's target version_code on every progress frame (first
@@ -500,6 +517,7 @@ impl OtaService {
 
     pub fn on_device_left(&self, device: &str) {
         let now = crate::id::now_ms();
+        let now_instant = std::time::Instant::now();
         let mut inner = lock(&self.inner);
         let Some(ota) = inner.devices.get_mut(device) else {
             return;
@@ -509,6 +527,7 @@ impl OtaService {
             // the process — this IS the expected reboot.
             ota.state = OtaState::AwaitingReboot;
             ota.updated_at = now;
+            ota.updated_instant = now_instant;
         }
     }
 
@@ -519,27 +538,29 @@ impl OtaService {
 
     pub fn on_device_joined_with_version_code(&self, device: &str, version_code: Option<u32>) {
         let now = crate::id::now_ms();
-        let (state, target, sweep_timed_out) = {
-            let inner = lock(&self.inner);
-            match inner.devices.get(device) {
-                Some(o) if o.state.is_in_flight() => (o.state, o.target_version_code, false),
-                // Late completion: an install/awaiting-reboot record closed
-                // solely by the silence sweep can still be promoted to Done
-                // when the post-reboot hello readback proves `vc >= target`.
-                Some(o) if o.state == OtaState::Failed && o.timed_out => {
-                    (o.state, o.target_version_code, true)
-                }
-                _ => return,
+        let now_instant = std::time::Instant::now();
+        let mut inner = lock(&self.inner);
+        let (state, target, sweep_timed_out) = match inner.devices.get(device) {
+            Some(o) if o.state.is_in_flight() => (o.state, o.target_version_code, false),
+            // Late completion: an install/awaiting-reboot record closed
+            // solely by the silence sweep can still be promoted to Done
+            // when the post-reboot hello readback proves `vc >= target`.
+            Some(o) if o.state == OtaState::Failed && o.timed_out => {
+                (o.state, o.target_version_code, true)
             }
+            _ => return,
         };
-        // During download/verify the gateway's background OTA thread has not
-        // started `pm install` yet. A transient northbound TCP reconnect here
-        // must neither fail the upgrade (old version_code < target) nor
-        // falsely complete a same-version reinstall (version_code == target).
+        // During prepare/push/download/verify the gateway's background OTA
+        // thread has not started `pm install` yet. A transient northbound TCP
+        // reconnect here must neither fail the upgrade (old version_code < target)
+        // nor falsely complete a same-version reinstall (version_code == target).
         if !sweep_timed_out
             && matches!(
                 state,
-                OtaState::DeviceDownloading | OtaState::DeviceVerifying
+                OtaState::Preparing
+                    | OtaState::Pushing
+                    | OtaState::DeviceDownloading
+                    | OtaState::DeviceVerifying
             )
         {
             tracing::info!(
@@ -547,59 +568,62 @@ impl OtaService {
                 ?state,
                 version_code,
                 target,
-                "ignoring transient reconnect while gateway is downloading/verifying"
+                "ignoring transient reconnect while gateway is preparing/pushing/downloading/verifying"
             );
             return;
         }
-        match version_code {
-            Some(vc) => {
-                let mut inner = lock(&self.inner);
-                let Some(ota) = inner.devices.get_mut(device) else {
-                    return;
-                };
-                ota.version_code = Some(vc);
-                ota.updated_at = now;
-                if vc >= target {
-                    ota.state = OtaState::Done;
-                    ota.stage = None;
-                    ota.percent = None;
-                    ota.error = None;
-                    ota.timed_out = false;
-                    tracing::info!(
-                        device,
-                        vc,
-                        target,
-                        sweep_timed_out,
-                        "ota done (hello readback >= target)"
-                    );
-                } else if sweep_timed_out {
-                    // Late readback confirms the package was never replaced.
-                    tracing::info!(
-                        device,
-                        vc,
-                        target,
-                        "late ota readback below target; stays failed"
-                    );
-                } else {
-                    ota.state = OtaState::Failed;
-                    ota.timed_out = false;
-                    ota.error = Some(format!(
-                        "reconnected with version_code {vc}, expected >= {target}"
-                    ));
-                }
+        let Some(vc) = version_code else {
+            if sweep_timed_out {
+                return;
             }
-            None => {
-                if sweep_timed_out {
-                    return;
-                }
-                // Older gateway without the readback: keep waiting; the
-                // silence timeout closes the loop with an explicit reason.
+            // Older gateway without the readback: keep waiting; the
+            // silence timeout closes the loop with an explicit reason.
+            tracing::info!(
+                device,
+                ?state,
+                "ota reconnect without version_code readback"
+            );
+            return;
+        };
+        let mut reached_terminal = false;
+        if let Some(ota) = inner.devices.get_mut(device) {
+            ota.version_code = Some(vc);
+            ota.updated_at = now;
+            ota.updated_instant = now_instant;
+            if vc >= target {
+                ota.state = OtaState::Done;
+                ota.stage = None;
+                ota.percent = None;
+                ota.error = None;
+                ota.timed_out = false;
+                reached_terminal = true;
                 tracing::info!(
                     device,
-                    ?state,
-                    "ota reconnect without version_code readback"
+                    vc,
+                    target,
+                    sweep_timed_out,
+                    "ota done (hello readback >= target)"
                 );
+            } else if sweep_timed_out {
+                // Late readback confirms the package was never replaced.
+                reached_terminal = true;
+                tracing::info!(
+                    device,
+                    vc,
+                    target,
+                    "late ota readback below target; stays failed"
+                );
+            } else {
+                ota.state = OtaState::Failed;
+                ota.timed_out = false;
+                ota.error = Some(format!(
+                    "reconnected with version_code {vc}, expected >= {target}"
+                ));
+                reached_terminal = true;
             }
+        }
+        if reached_terminal {
+            inner.tokens.retain(|_, t| t.device != device);
         }
     }
 
@@ -783,9 +807,7 @@ impl OtaService {
     pub fn set_channel_url(&self, url: Option<&str>) -> Result<(), String> {
         match url.map(str::trim).filter(|s| !s.is_empty()) {
             Some(u) => {
-                if !u.starts_with("http://") && !u.starts_with("https://") {
-                    return Err("channel_url must be an http(s) URL".into());
-                }
+                validate_channel_url(u)?;
                 self.store
                     .config_set(CHANNEL_URL_CONFIG_KEY, u)
                     .map_err(|e| format!("store: {e}"))
@@ -819,7 +841,10 @@ impl OtaService {
 
     /// Download the channel APK, stream SHA-256, verify against version.json,
     /// validate APK structure, and store in the cache. `channel_url` None = the configured channel.
-    pub async fn fetch_channel(&self, channel_url: Option<&str>) -> Result<OtaArtifact, String> {
+    pub async fn fetch_channel(
+        self: &Arc<Self>,
+        channel_url: Option<&str>,
+    ) -> Result<OtaArtifact, String> {
         let manifest = self.check_channel(channel_url).await?;
         let staged = self
             .cache_dir
@@ -827,14 +852,14 @@ impl OtaService {
         let (size, actual_sha) =
             download_and_hash(&manifest.url, &staged, OTA_MAX_ARTIFACT_BYTES).await?;
         if actual_sha != manifest.sha256 {
-            let _ = std::fs::remove_file(&staged);
+            let _ = tokio::fs::remove_file(&staged).await;
             return Err(format!(
                 "sha256 mismatch: version.json says {}, download hashed {}",
                 manifest.sha256, actual_sha
             ));
         }
         if size != manifest.size {
-            let _ = std::fs::remove_file(&staged);
+            let _ = tokio::fs::remove_file(&staged).await;
             return Err(format!(
                 "size mismatch: version.json says {}, downloaded {}",
                 manifest.size, size
@@ -847,7 +872,7 @@ impl OtaService {
         .await
         .map_err(|e| format!("apk validate join: {e}"))?;
         if let Err(e) = valid {
-            let _ = std::fs::remove_file(&staged);
+            let _ = tokio::fs::remove_file(&staged).await;
             return Err(format!("invalid apk from channel: {e}"));
         }
         let artifact = OtaArtifact {
@@ -860,12 +885,20 @@ impl OtaService {
             added_ms: crate::id::now_ms(),
         };
         let dest = self.cache_apk_path(&manifest.sha256);
-        if dest.exists() {
-            let _ = std::fs::remove_file(&dest);
+        if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
+            let _ = tokio::fs::remove_file(&dest).await;
         }
-        std::fs::rename(&staged, &dest).map_err(|e| format!("cache write: {e}"))?;
-        self.register_artifact(&artifact);
-        self.enforce_cache_cap();
+        tokio::fs::rename(&staged, &dest)
+            .await
+            .map_err(|e| format!("cache write: {e}"))?;
+        let this = Arc::clone(self);
+        let artifact_for_reg = artifact.clone();
+        tokio::task::spawn_blocking(move || {
+            this.register_artifact(&artifact_for_reg);
+            this.enforce_cache_cap();
+        })
+        .await
+        .map_err(|e| format!("ota cache finalize join: {e}"))?;
         Ok(artifact)
     }
 
@@ -955,17 +988,20 @@ impl OtaService {
         // One outstanding token per device: a fresh apply invalidates the
         // previous URL so an old link can never serve a new dispatch.
         inner.tokens.retain(|_, t| t.device != device);
-        let expires_ms = crate::id::now_ms() + inner.token_ttl_ms;
+        let now = crate::id::now_ms();
+        let now_instant = std::time::Instant::now();
+        let expires_ms = now + inner.token_ttl_ms;
+        let expires_at = now_instant + std::time::Duration::from_millis(inner.token_ttl_ms);
         inner.tokens.insert(
             token.clone(),
             DownloadToken {
                 device: device.to_string(),
                 sha256: artifact.sha256.clone(),
-                expires_ms,
-                peer_ip: token_peer_ip,
+                expires_at,
+                remaining_uses: DOWNLOAD_TOKEN_MAX_USES,
+                peer_ip: token_peer_ip.map(|ip| ip.to_canonical()),
             },
         );
-        let now = crate::id::now_ms();
         inner.devices.insert(
             device.to_string(),
             DeviceOta {
@@ -977,6 +1013,7 @@ impl OtaService {
                 target_sha256: artifact.sha256.clone(),
                 target_version_code: version_code,
                 updated_at: now,
+                updated_instant: now_instant,
                 timed_out: false,
             },
         );
@@ -986,10 +1023,12 @@ impl OtaService {
             .ota_upgrade(device, &url, &artifact.sha256, version_code)
         {
             let mut inner = lock(&self.inner);
+            inner.tokens.retain(|_, t| t.device != device);
             if let Some(ota) = inner.devices.get_mut(device) {
                 ota.state = OtaState::Failed;
                 ota.error = Some(e.clone());
                 ota.updated_at = crate::id::now_ms();
+                ota.updated_instant = std::time::Instant::now();
             }
             // The frame never went out (queue full / connection gone):
             // honest 409, not a phantom dispatch.
@@ -1003,6 +1042,7 @@ impl OtaService {
             if ota.state == OtaState::Preparing {
                 ota.state = OtaState::Pushing;
                 ota.updated_at = crate::id::now_ms();
+                ota.updated_instant = std::time::Instant::now();
             }
         }
         Ok(TokenReceipt {
@@ -1013,7 +1053,41 @@ impl OtaService {
         })
     }
 
-    /// Consume a one-time download token. Errors name the reason:
+    /// Validate a download token without decrementing `remaining_uses`.
+    /// Used by the HTTP handler so range validation (`416 Range Not Satisfiable`)
+    /// does not burn download retries.
+    pub fn validate_token(
+        &self,
+        token: &str,
+        requesting_ip: Option<std::net::IpAddr>,
+    ) -> Result<PathBuf, String> {
+        let now_instant = std::time::Instant::now();
+        let mut inner = lock(&self.inner);
+        inner
+            .tokens
+            .retain(|_, t| t.expires_at > now_instant && t.remaining_uses > 0);
+        let record = inner
+            .tokens
+            .get(token)
+            .ok_or_else(|| "unknown or expired token".to_string())?;
+        if let (Some(issued), Some(peer)) = (record.peer_ip, requesting_ip) {
+            let issued = issued.to_canonical();
+            let peer = peer.to_canonical();
+            if issued != peer {
+                return Err(format!(
+                    "token is bound to device '{}' (dialed from {})",
+                    record.device, issued
+                ));
+            }
+        }
+        let path = self.cache_apk_path(&record.sha256);
+        if !path.exists() {
+            return Err("artifact file missing".into());
+        }
+        Ok(path)
+    }
+
+    /// Consume one bounded use of a download token. Errors name the reason:
     /// unknown (never issued), used, expired, or a binding mismatch.
     ///
     /// The binding is BOTH the issuing device AND the peer IP that device's
@@ -1027,29 +1101,40 @@ impl OtaService {
         token: &str,
         requesting_ip: Option<std::net::IpAddr>,
     ) -> Result<PathBuf, String> {
-        let now = crate::id::now_ms();
+        let now_instant = std::time::Instant::now();
         let mut inner = lock(&self.inner);
-        // TTL first: an expired token is removed even before use checks.
-        inner.tokens.retain(|_, t| t.expires_ms > now);
-        let record = inner
+        // TTL and remaining uses first: an expired or exhausted token is
+        // removed even before lookup.
+        inner
             .tokens
-            .get(token)
-            .ok_or_else(|| "unknown or expired token".to_string())?;
-        if let (Some(issued), Some(peer)) = (record.peer_ip, requesting_ip) {
-            if issued != peer {
-                return Err(format!(
-                    "token is bound to device '{}' (dialed from {})",
-                    record.device, issued
-                ));
+            .retain(|_, t| t.expires_at > now_instant && t.remaining_uses > 0);
+        let (sha, remove_after) = {
+            let record = inner
+                .tokens
+                .get_mut(token)
+                .ok_or_else(|| "unknown or expired token".to_string())?;
+            if let (Some(issued), Some(peer)) = (record.peer_ip, requesting_ip) {
+                let issued = issued.to_canonical();
+                let peer = peer.to_canonical();
+                if issued != peer {
+                    return Err(format!(
+                        "token is bound to device '{}' (dialed from {})",
+                        record.device, issued
+                    ));
+                }
             }
+            let sha = record.sha256.clone();
+            let path = self.cache_apk_path(&sha);
+            if !path.exists() {
+                return Err("artifact file missing".into());
+            }
+            record.remaining_uses = record.remaining_uses.saturating_sub(1);
+            (sha, record.remaining_uses == 0)
+        };
+        if remove_after {
+            inner.tokens.remove(token);
         }
-        let sha = record.sha256.clone();
-        inner.tokens.remove(token); // single use
-        let path = self.cache_apk_path(&sha);
-        if !path.exists() {
-            return Err("artifact file missing".into());
-        }
-        Ok(path)
+        Ok(self.cache_apk_path(&sha))
     }
 
     /// Live tokens left (diagnostics/tests).
@@ -1093,52 +1178,72 @@ fn validate_manifest(m: &ChannelManifest) -> Result<(), String> {
 
 const OTA_MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
-/// Validate an OTA channel/APK URL against basic SSRF hazards:
-/// - only `http://` and `https://` are allowed;
-/// - cloud metadata / link-local (`169.254.0.0/16`, `fe80::/10`) and
-///   unspecified (`0.0.0.0`, `::`) addresses are always rejected;
-/// - loopback (`127.0.0.0/8`, `::1`, `localhost`) is rejected in production
-///   unless `HM_OTA_ALLOW_LOOPBACK_CHANNEL=1` (always allowed in `#[cfg(test)]`).
-pub(crate) fn validate_channel_url(raw: &str) -> Result<(), String> {
-    let parsed = reqwest::Url::parse(raw).map_err(|e| format!("invalid channel url: {e}"))?;
-    match parsed.scheme() {
-        "http" | "https" => {}
-        other => return Err(format!("unsupported channel url scheme '{other}'")),
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "channel url missing host".to_string())?;
-    let allow_loopback = cfg!(test)
+fn ota_allow_loopback_channel() -> bool {
+    cfg!(test)
         || std::env::var("HM_OTA_ALLOW_LOOPBACK_CHANNEL")
             .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if !allow_loopback && host.eq_ignore_ascii_case("localhost") {
-        return Err("channel url must not target loopback host 'localhost'".into());
-    }
-    let ip_str = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
-        let forbidden = match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_unspecified() || v4.is_link_local() || (!allow_loopback && v4.is_loopback())
-            }
-            std::net::IpAddr::V6(v6) => {
-                v6.is_unspecified()
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-                    || (!allow_loopback && v6.is_loopback())
-            }
-        };
-        if forbidden {
-            return Err(format!("channel url targets disallowed host '{ip}'"));
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn validate_channel_url_with(raw: &str, allow_loopback: bool) -> Result<(), String> {
+    crate::tool::http::validate_outbound_url(
+        raw,
+        crate::tool::http::OutboundPolicy::PublicOrLan { allow_loopback },
+    )
+    .map(|_| ())
+    .map_err(|e| format!("invalid channel url: {e}"))
+}
+
+/// Validate an OTA channel/APK URL against SSRF hazards using
+/// [`crate::tool::http::OutboundPolicy::PublicOrLan`]:
+/// - only `http://` and `https://` are allowed (no userinfo);
+/// - cloud metadata / link-local (`169.254.0.0/16`, `fe80::/10`,
+///   `[::ffff:169.254.169.254]`, `fd00:ec2::254`, metadata hostnames),
+///   CGNAT (`100.64.0.0/10`), and unspecified/multicast/broadcast addresses
+///   are always rejected;
+/// - loopback (`127.0.0.0/8`, `::1`, `[::ffff:127.0.0.1]`, `localhost`) is
+///   rejected in production unless `HM_OTA_ALLOW_LOOPBACK_CHANNEL=1`
+///   (always allowed in `#[cfg(test)]`).
+pub(crate) fn validate_channel_url(raw: &str) -> Result<(), String> {
+    validate_channel_url_with(raw, ota_allow_loopback_channel())
+}
+
+fn build_ota_http_client(timeout: std::time::Duration) -> Result<reqwest::Client, String> {
+    build_ota_http_client_inner(
+        timeout,
+        ota_allow_loopback_channel(),
+        ota_allow_loopback_channel(),
+    )
+}
+
+fn build_ota_http_client_inner(
+    timeout: std::time::Duration,
+    dns_allow_loopback: bool,
+    redirect_allow_loopback: bool,
+) -> Result<reqwest::Client, String> {
+    let policy = crate::tool::http::OutboundPolicy::PublicOrLan {
+        allow_loopback: dns_allow_loopback,
+    };
+    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
         }
-    }
-    Ok(())
+        match validate_channel_url_with(attempt.url().as_str(), redirect_allow_loopback) {
+            Ok(()) => attempt.follow(),
+            Err(err) => attempt.error(err),
+        }
+    });
+    crate::tool::http::apply_policy_resolver(reqwest::Client::builder(), policy)
+        .redirect(redirect)
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("http client: {e}"))
 }
 
 async fn fetch_text_capped(url: &str, max_bytes: usize) -> Result<String, String> {
     use futures::StreamExt;
-    let res = reqwest::Client::new()
+    let res = build_ota_http_client(std::time::Duration::from_secs(30))?
         .get(url)
-        .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
         .and_then(|r| r.error_for_status())
@@ -1155,9 +1260,10 @@ async fn fetch_text_capped(url: &str, max_bytes: usize) -> Result<String, String
     String::from_utf8(buf).map_err(|e| format!("version.json utf-8: {e}"))
 }
 
-/// Format an IP address for an HTTP URL host (IPv6 literals require `[...]`).
+/// Format an IP address for an HTTP URL host (canonicalizing IPv4-mapped IPv6
+/// and bracketing true IPv6 literals).
 fn format_url_host(ip: std::net::IpAddr) -> String {
-    match ip {
+    match ip.to_canonical() {
         std::net::IpAddr::V4(v4) => v4.to_string(),
         std::net::IpAddr::V6(v6) => format!("[{v6}]"),
     }
@@ -1189,9 +1295,8 @@ async fn download_and_hash(
 ) -> Result<(u64, String), String> {
     use futures::StreamExt;
     use tokio::io::AsyncWriteExt;
-    let res = reqwest::Client::new()
+    let res = build_ota_http_client(std::time::Duration::from_secs(300))?
         .get(url)
-        .timeout(std::time::Duration::from_secs(300))
         .send()
         .await
         .and_then(|r| r.error_for_status())

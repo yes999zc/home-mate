@@ -163,6 +163,8 @@ impl MockGw {
                 capabilities: caps.iter().map(|s| (*s).into()).collect(),
                 audio_profile: "default".into(),
                 wifi_ssid: None,
+                default_kws_threshold: None,
+                default_kws_score: None,
             })
             .collect();
         let hello = GatewayFrame::Hello {
@@ -422,6 +424,8 @@ async fn p1_2_offline_device_id_reservation_blocks_unauth_lan_hijack() {
                 capabilities: vec!["audio_out".into()],
                 audio_profile: "default".into(),
                 wifi_ssid: None,
+                default_kws_threshold: None,
+                default_kws_score: None,
             }),
             northbound: None,
         })
@@ -592,6 +596,7 @@ async fn p1_4_single_core_multi_gateway_arbitration_with_zero_fleet_peers() {
             self_heard: false,
             class: None,
             rms_dbfs: Some(-12.0),
+            snr_db: None,
             lag_ms: Some(20),
             origin: InputOrigin::Legacy,
             bundle_id: None,
@@ -612,6 +617,7 @@ async fn p1_4_single_core_multi_gateway_arbitration_with_zero_fleet_peers() {
             self_heard: false,
             class: None,
             rms_dbfs: Some(-30.0),
+            snr_db: None,
             lag_ms: Some(20),
             origin: InputOrigin::Legacy,
             bundle_id: None,
@@ -2006,6 +2012,8 @@ async fn p2_12_stale_play_frames_dropped_and_single_device_reclaim_evicts_plays(
                 capabilities: vec!["audio_out".into(), "play_stream".into()],
                 audio_profile: "default".into(),
                 wifi_ssid: None,
+                default_kws_threshold: None,
+                default_kws_score: None,
             }),
             northbound: None,
         })

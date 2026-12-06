@@ -131,7 +131,8 @@ pub struct SharedMemoryService {
 
 impl SharedMemoryService {
     pub fn new(store: Arc<Store>) -> Arc<Self> {
-        let client = reqwest::Client::builder()
+        let client = crate::net::apply_resolver(reqwest::Client::builder())
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(SYNC_HTTP_BUDGET)
             .timeout(SYNC_HTTP_BUDGET)
             .build()

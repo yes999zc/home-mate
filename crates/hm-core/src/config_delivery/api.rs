@@ -13,6 +13,22 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 type Response = std::result::Result<Json<Value>, (StatusCode, Json<Value>)>;
+type DeprecatedResponse = std::result::Result<(HeaderMap, Json<Value>), (StatusCode, Json<Value>)>;
+
+fn deprecated_profile_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::HeaderName::from_static("deprecation"),
+        axum::http::HeaderValue::from_static("true"),
+    );
+    headers.insert(
+        axum::http::header::HeaderName::from_static("x-hm-deprecated"),
+        axum::http::HeaderValue::from_static(
+            "personal-node-profile; use /api/v1/config/exports and /api/v1/config/applications",
+        ),
+    );
+    headers
+}
 fn error(e: DeliveryError) -> (StatusCode, Json<Value>) {
     (
         StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -73,11 +89,13 @@ pub fn routes() -> Router<Arc<AppState>> {
             post(rollback),
         )
 }
+/// Deprecated personal-node helper route (`P2-4`). Prefer generic
+/// `/api/v1/config/exports` and `/api/v1/config/applications` for new clients.
 async fn dot2d_profile(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> DeprecatedResponse {
     let actor = principal(&state, &headers).map_err(error)?;
     let body = v1::parse(&body).map_err(error)?;
     if !body.as_object().is_some_and(|object| object.is_empty()) {
@@ -104,13 +122,15 @@ async fn dot2d_profile(
             "configured Core identity changed during review",
         )));
     }
-    Ok(Json(generated))
+    Ok((deprecated_profile_headers(), Json(generated)))
 }
+/// Deprecated personal-node helper route (`P2-4`). Prefer generic
+/// `/api/v1/config/exports` and `/api/v1/config/applications` for new clients.
 async fn dot2d_family_profile(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> DeprecatedResponse {
     let actor = principal(&state, &headers).map_err(error)?;
     let body = v1::parse(&body).map_err(error)?;
     if !body.as_object().is_some_and(|object| object.is_empty()) {
@@ -135,7 +155,7 @@ async fn dot2d_family_profile(
             "configured Core identity changed during review",
         )));
     }
-    Ok(Json(generated))
+    Ok((deprecated_profile_headers(), Json(generated)))
 }
 async fn issue_invitation(
     State(state): State<Arc<AppState>>,

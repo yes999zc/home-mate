@@ -145,6 +145,9 @@ async fn reconnect_with_older_version_code_fails_explicitly() {
     env.service
         .apply("r1-a", &artifact.artifact_id, Some(42))
         .unwrap();
+    env.service
+        .on_progress("r1-a", "installing", Some(100), None, Some(42));
+    env.service.on_device_left("r1-a");
     test_support_set_vc(&env, 1, 41);
     env.service.on_device_joined("r1-a");
     let status = env.service.status("r1-a");
@@ -556,18 +559,78 @@ async fn cache_lru_evicts_oldest_beyond_the_cap() {
 // --- one-time tokens ------------------------------------------------------------
 
 #[tokio::test]
-async fn token_is_single_use() {
+async fn token_allows_bounded_retries_and_purges_on_terminal_states() {
     let env = env_with("r1-a", &[OTA_SELF_INSTALL_CAPABILITY], true);
     let artifact = put_artifact(&env, b"token-apk");
     let receipt = env
         .service
         .apply("r1-a", &artifact.artifact_id, Some(5))
         .unwrap();
-    assert!(env.service.consume_token(&receipt.token, None).is_ok());
+    for attempt in 0..DOWNLOAD_TOKEN_MAX_USES {
+        assert!(
+            env.service.consume_token(&receipt.token, None).is_ok(),
+            "attempt {} must succeed",
+            attempt + 1
+        );
+    }
     assert!(
         env.service.consume_token(&receipt.token, None).is_err(),
-        "token must be single-use"
+        "5th consume_token must fail after 4 bounded uses"
     );
+    assert_eq!(env.service.outstanding_tokens("r1-a"), 0);
+
+    // Move first OTA to terminal Failed so we can apply r2, then verify
+    // terminal on_progress("installing") purges outstanding tokens.
+    env.service
+        .on_progress("r1-a", "failed", None, Some("reset".into()), Some(5));
+    let r2 = env
+        .service
+        .apply("r1-a", &artifact.artifact_id, Some(5))
+        .unwrap();
+    assert_eq!(env.service.outstanding_tokens("r1-a"), 1);
+    env.service
+        .on_progress("r1-a", "installing", Some(95), None, Some(5));
+    assert_eq!(env.service.outstanding_tokens("r1-a"), 0);
+    assert!(env.service.consume_token(&r2.token, None).is_err());
+
+    // Terminal on_device_joined_with_version_code (Done) purges any tokens too.
+    env.service
+        .on_device_joined_with_version_code("r1-a", Some(5));
+    assert_eq!(env.service.status("r1-a").state, OtaState::Done);
+
+    // Terminal on_progress("failed") purges outstanding tokens.
+    let r3 = env
+        .service
+        .apply("r1-a", &artifact.artifact_id, Some(6))
+        .unwrap();
+    assert_eq!(env.service.outstanding_tokens("r1-a"), 1);
+    env.service
+        .on_progress("r1-a", "failed", None, Some("err".into()), Some(6));
+    assert_eq!(env.service.outstanding_tokens("r1-a"), 0);
+    assert!(env.service.consume_token(&r3.token, None).is_err());
+
+    // Terminal on_device_joined_with_version_code (Failed on version mismatch
+    // after installing) purges any remaining tokens.
+    let r4 = env
+        .service
+        .apply("r1-a", &artifact.artifact_id, Some(7))
+        .unwrap();
+    assert_eq!(env.service.outstanding_tokens("r1-a"), 1);
+    env.service.on_device_left("r1-a");
+    {
+        // Advance state past Pushing -> DeviceInstalling without on_progress
+        // so token remains until on_device_joined_with_version_code fails it.
+        let mut inner = lock(&env.service.inner);
+        if let Some(ota) = inner.devices.get_mut("r1-a") {
+            ota.state = OtaState::AwaitingReboot;
+        }
+    }
+    env.service
+        .on_device_joined_with_version_code("r1-a", Some(6));
+    assert_eq!(env.service.status("r1-a").state, OtaState::Failed);
+    assert_eq!(env.service.outstanding_tokens("r1-a"), 0);
+    assert!(env.service.consume_token(&r4.token, None).is_err());
+
     cleanup(&env);
 }
 
@@ -600,16 +663,19 @@ async fn token_binding_refuses_a_foreign_peer_ip() {
 }
 
 /// Without ConnectInfo the HTTP layer cannot see the requester's IP; the
-/// binding then degrades to device+sha only (in-process test servers).
+/// binding then degrades to device+sha only (in-process test servers) while
+/// still enforcing the 4-use bound.
 #[tokio::test]
-async fn token_without_peer_info_still_single_use() {
+async fn token_without_peer_info_still_bounded() {
     let env = env_with("r1-a", &[OTA_SELF_INSTALL_CAPABILITY], true);
     let artifact = put_artifact(&env, b"nopeer-apk");
     let receipt = env
         .service
         .apply("r1-a", &artifact.artifact_id, Some(5))
         .unwrap();
-    assert!(env.service.consume_token(&receipt.token, None).is_ok());
+    for _ in 0..DOWNLOAD_TOKEN_MAX_USES {
+        assert!(env.service.consume_token(&receipt.token, None).is_ok());
+    }
     assert!(env.service.consume_token(&receipt.token, None).is_err());
     cleanup(&env);
 }
@@ -858,9 +924,173 @@ async fn fetch_channel_rejects_non_apk_payload_even_when_sha256_matches() {
 fn validate_channel_url_blocks_non_http_and_link_local_metadata() {
     assert!(validate_channel_url("file:///etc/passwd").is_err());
     assert!(validate_channel_url("http://169.254.169.254/latest/meta-data/").is_err());
+    assert!(validate_channel_url("http://[::ffff:169.254.169.254]/latest/meta-data/").is_err());
+    assert!(validate_channel_url("http://metadata.google.internal/computeMetadata/v1/").is_err());
     assert!(validate_channel_url("http://0.0.0.0:8080/version.json").is_err());
     assert!(validate_channel_url("http://[fe80::1]/version.json").is_err());
+    assert!(validate_channel_url("http://100.64.0.1/version.json").is_err());
+    assert!(validate_channel_url("http://user:pass@example.com/version.json").is_err());
+    // Production policy (allow_loopback = false) must block IPv4-mapped loopback too.
+    assert!(validate_channel_url_with("http://[::ffff:127.0.0.1]/version.json", false).is_err());
+    assert!(validate_channel_url_with("http://127.0.0.1/version.json", false).is_err());
     assert!(validate_channel_url("https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.1/version.json").is_ok());
+}
+
+#[tokio::test]
+async fn set_channel_url_validates_before_persisting() {
+    let env = env_with("r1-a", &[OTA_SELF_INSTALL_CAPABILITY], true);
+    assert!(env
+        .service
+        .set_channel_url(Some("http://[::ffff:169.254.169.254]/version.json"))
+        .is_err());
+    assert!(env.service.channel_url().is_none());
+    assert!(env
+        .service
+        .set_channel_url(Some("http://metadata.google.internal/version.json"))
+        .is_err());
+    assert!(env.service.channel_url().is_none());
+    cleanup(&env);
+}
+
+async fn serve_redirect_once(location: &str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let location = location.to_string();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    format!("http://{addr}/redirect")
+}
+
+#[tokio::test]
+async fn ota_http_client_blocks_ssrf_redirects_and_excessive_hops() {
+    // Redirect to metadata / IPv4-mapped metadata / CGNAT must be rejected.
+    for target in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://100.64.0.1/secret",
+    ] {
+        let url = serve_redirect_once(target).await;
+        let err = fetch_text_capped(&url, OTA_MAX_MANIFEST_BYTES)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("channel fetch"),
+            "redirect to {target} should fail fetch_text_capped, got {err}"
+        );
+    }
+
+    // Production redirect policy (allow_loopback = false) blocks 302 to loopback
+    // and IPv4-mapped loopback even when initial host was allowed.
+    for target in [
+        "http://127.0.0.1:9/admin",
+        "http://[::ffff:127.0.0.1]:9/admin",
+    ] {
+        let url = serve_redirect_once(target).await;
+        let client = build_ota_http_client_inner(std::time::Duration::from_secs(5), true, false)
+            .expect("client");
+        let err = client.get(&url).send().await.unwrap_err();
+        assert!(
+            err.is_redirect() || err.to_string().contains("invalid channel url"),
+            "redirect to {target} must be rejected by redirect policy: {err}"
+        );
+    }
+
+    // Redirect loop > 5 hops must be rejected.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for hop in 0..8 {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/hop/{hop}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+    let err = fetch_text_capped(&format!("http://{addr}/start"), OTA_MAX_MANIFEST_BYTES)
+        .await
+        .unwrap_err();
+    assert!(err.contains("channel fetch"), "excessive hops err: {err}");
+}
+
+#[tokio::test]
+async fn token_and_download_url_canonicalize_ipv4_mapped_ipv6() {
+    let env = env_with("r1-mapped", &[OTA_SELF_INSTALL_CAPABILITY], true);
+    crate::gateway::ota::test_support::attach_single_device_gateway_with_addrs(
+        &env.hub,
+        4,
+        "r1-mapped",
+        &[OTA_SELF_INSTALL_CAPABILITY],
+        true,
+        Some("[::ffff:192.168.1.21]:54321".parse().unwrap()),
+        Some("[::ffff:192.168.1.168]:8932".parse().unwrap()),
+    );
+    let artifact = put_artifact(&env, b"mapped-apk");
+    let receipt = env
+        .service
+        .apply("r1-mapped", &artifact.artifact_id, Some(461))
+        .expect("mapped apply must succeed");
+    assert!(
+        receipt.url.starts_with("http://192.168.1.168:"),
+        "format_url_host must canonicalize ::ffff:192.168.1.168 to IPv4, got {}",
+        receipt.url
+    );
+    // Both IPv4 and IPv4-mapped IPv6 peer addresses match after canonicalization.
+    assert!(env
+        .service
+        .consume_token(&receipt.token, Some("192.168.1.21".parse().unwrap()))
+        .is_ok());
+    assert!(env
+        .service
+        .consume_token(&receipt.token, Some("::ffff:192.168.1.21".parse().unwrap()))
+        .is_ok());
+    // A different IP is still rejected without consuming the remaining uses.
+    assert!(env
+        .service
+        .consume_token(&receipt.token, Some("192.168.1.99".parse().unwrap()))
+        .is_err());
+    cleanup(&env);
+}
+
+#[tokio::test]
+async fn transient_reconnect_during_preparing_and_pushing_does_not_fail_ota() {
+    let env = env_with("r1-prep", &[OTA_SELF_INSTALL_CAPABILITY], true);
+    let artifact = put_artifact(&env, b"prep-push-apk");
+    env.service
+        .apply("r1-prep", &artifact.artifact_id, Some(456))
+        .unwrap();
+    assert_eq!(env.service.status("r1-prep").state, OtaState::Pushing);
+
+    // Reconnect with old version_code while Pushing must NOT fail OTA.
+    env.service
+        .on_device_joined_with_version_code("r1-prep", Some(455));
+    assert_eq!(env.service.status("r1-prep").state, OtaState::Pushing);
+
+    // Same-version reconnect while Preparing must NOT falsely complete Done.
+    {
+        let mut inner = lock(&env.service.inner);
+        if let Some(ota) = inner.devices.get_mut("r1-prep") {
+            ota.state = OtaState::Preparing;
+        }
+    }
+    env.service
+        .on_device_joined_with_version_code("r1-prep", Some(456));
+    assert_eq!(env.service.status("r1-prep").state, OtaState::Preparing);
+    cleanup(&env);
 }
 
 fn cleanup(env: &TestEnv) {

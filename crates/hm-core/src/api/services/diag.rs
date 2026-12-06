@@ -288,7 +288,7 @@ pub(in crate::api) struct ReleaseInstall {
 const RELEASE_LOCAL_PREFIX: &str = "/data/hm/releases/";
 const MAX_RELEASE_REASON_LEN: usize = 256;
 
-fn validate_release_package(raw: &str) -> Result<String, String> {
+fn validate_release_package_syntax(raw: &str) -> Result<(String, bool), String> {
     let url = raw.trim();
     if url.is_empty() {
         return Err("url is required".into());
@@ -304,7 +304,7 @@ fn validate_release_package(raw: &str) -> Result<String, String> {
             },
         )
         .map_err(|e| format!("invalid package URL: {e}"))?;
-        return Ok(url.to_string());
+        return Ok((url.to_string(), false));
     }
     if url.starts_with('/') {
         if !url.starts_with(RELEASE_LOCAL_PREFIX) || url.len() <= RELEASE_LOCAL_PREFIX.len() {
@@ -318,14 +318,34 @@ fn validate_release_package(raw: &str) -> Result<String, String> {
         {
             return Err("local package path must not contain '..'".into());
         }
-        if let Ok(canon) = std::fs::canonicalize(path) {
+        return Ok((url.to_string(), true));
+    }
+    Err("package must be an http(s):// URL or a path under /data/hm/releases/".into())
+}
+
+#[cfg(test)]
+fn validate_release_package(raw: &str) -> Result<String, String> {
+    let (url, is_local) = validate_release_package_syntax(raw)?;
+    if is_local {
+        if let Ok(canon) = std::fs::canonicalize(&url) {
             if !canon.starts_with(RELEASE_LOCAL_PREFIX) {
                 return Err("canonical package path escapes /data/hm/releases/".into());
             }
         }
-        return Ok(url.to_string());
     }
-    Err("package must be an http(s):// URL or a path under /data/hm/releases/".into())
+    Ok(url)
+}
+
+async fn validate_release_package_async(raw: &str) -> Result<String, String> {
+    let (url, is_local) = validate_release_package_syntax(raw)?;
+    if is_local {
+        if let Ok(canon) = tokio::fs::canonicalize(&url).await {
+            if !canon.starts_with(RELEASE_LOCAL_PREFIX) {
+                return Err("canonical package path escapes /data/hm/releases/".into());
+            }
+        }
+    }
+    Ok(url)
 }
 
 fn validate_release_id(raw: &str) -> Result<String, String> {
@@ -369,20 +389,28 @@ pub(in crate::api) async fn release_install(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ReleaseInstall>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let url =
-        validate_release_package(&req.url).map_err(|e| release_fail(StatusCode::BAD_REQUEST, e))?;
-    if crate::release::busy(&state.data_dir) {
-        return Err(release_fail(
-            StatusCode::CONFLICT,
-            "a release install/activation is already running",
-        ));
-    }
+    let url = validate_release_package_async(&req.url)
+        .await
+        .map_err(|e| release_fail(StatusCode::BAD_REQUEST, e))?;
+    let data_dir = state.data_dir.clone();
     let mut args = vec!["install".to_string(), "--package".to_string(), url];
     if req.activate {
         args.push("--activate".to_string());
     }
-    let pid = crate::release::spawn_tool(&state.data_dir, &args)
-        .map_err(|e| release_fail(StatusCode::CONFLICT, e))?;
+    let pid = tokio::task::spawn_blocking(move || {
+        if crate::release::busy(&data_dir) {
+            return Err("a release install/activation is already running".to_string());
+        }
+        crate::release::spawn_tool(&data_dir, &args)
+    })
+    .await
+    .map_err(|e| {
+        release_fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("release task: {e}"),
+        )
+    })?
+    .map_err(|e| release_fail(StatusCode::CONFLICT, e))?;
     tracing::info!(
         "release install started (pid {pid}, activate={})",
         req.activate
@@ -523,7 +551,7 @@ pub(in crate::api) async fn release_snapshot(
             )
         })?
         .map_err(|e| release_fail(StatusCode::INTERNAL_SERVER_ERROR, format!("snapshot: {e}")))?;
-    prune_snapshots(&dir, 2);
+    prune_snapshots(&dir, 2).await;
     tracing::info!(
         "release DB snapshot at {} (schema {schema})",
         path.display()
@@ -535,30 +563,29 @@ pub(in crate::api) async fn release_snapshot(
     })))
 }
 
-fn prune_snapshots(dir: &std::path::Path, keep: usize) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+async fn prune_snapshots(dir: &std::path::Path, keep: usize) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
         return;
     };
-    let mut files: Vec<(u64, std::path::PathBuf)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("db") {
-                return None;
-            }
-            let ms = e
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            Some((ms, p))
-        })
-        .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut files: Vec<(u64, std::path::PathBuf)> = Vec::new();
+    while let Ok(Some(e)) = entries.next_entry().await {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("db") {
+            continue;
+        }
+        let ms = e
+            .metadata()
+            .await
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        files.push((ms, p));
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (_, p) in files.into_iter().skip(keep) {
-        let _ = std::fs::remove_file(p);
+        let _ = tokio::fs::remove_file(p).await;
     }
 }
 

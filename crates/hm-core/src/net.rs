@@ -13,8 +13,8 @@
 //!    plain HTTP from a fixed IP before anything else starts.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::Mutex;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// DoH base URL (IP literal on purpose: no recursive lookup, works when the
@@ -266,6 +266,596 @@ pub async fn time_bootstrap_if_needed() -> Option<i64> {
             None
         }
     }
+}
+
+/// Seconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
+const NTP_EPOCH_DELTA_SECS: i64 = 2_208_988_800;
+/// Default SNTP servers for embedded speakers: domestic NTP hostnames resolved
+/// via DoH when `HM_RESOLVER=doh`, plus direct IP fallbacks in case DNS/DoH is
+/// unavailable. Overridable with `HM_NTP_SERVERS` (comma-separated).
+const DEFAULT_NTP_SERVERS: &str = "ntp.aliyun.com,ntp.tencent.com,203.107.6.88,119.29.26.206";
+const DEFAULT_NTP_INTERVAL_SECS: u64 = 1_800;
+const MIN_NTP_INTERVAL_SECS: u64 = 60;
+const NTP_RETRY_INTERVAL_SECS: u64 = 120;
+const NTP_INITIAL_DELAY_SECS: u64 = 10;
+const NTP_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+const NTP_ALIGNED_THRESHOLD_US: i64 = 25_000;
+const NTP_SLEW_MAX_OFFSET_US: i64 = 500_000;
+const NTP_MAX_DELAY_US: i64 = 1_000_000;
+const NTP_STEP_CONSISTENCY_US: i64 = 200_000;
+
+/// Latest periodic SNTP clock-sync observation, exposed on `/api/v0/status`.
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct ClockSyncSnapshot {
+    pub enabled: bool,
+    pub last_sync_ms: u64,
+    pub server: String,
+    pub offset_ms: i64,
+    pub delay_ms: i64,
+    pub stratum: u8,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+static CLOCK_SYNC_STATE: OnceLock<Mutex<Option<ClockSyncSnapshot>>> = OnceLock::new();
+
+/// Latest periodic SNTP sync status (`None` when periodic SNTP is disabled or
+/// has not completed its first sample yet).
+pub fn clock_sync_snapshot() -> Option<ClockSyncSnapshot> {
+    CLOCK_SYNC_STATE
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
+}
+
+fn record_clock_sync(snap: ClockSyncSnapshot) {
+    let lock = CLOCK_SYNC_STATE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = Some(snap);
+    }
+}
+
+/// Pure policy check for periodic SNTP sync:
+/// - `HM_NTP_SYNC` (`1|true|yes` vs `0|false|no`) takes precedence.
+/// - Otherwise enabled automatically when `HM_TIME_BOOTSTRAP=1` (embedded
+///   speaker deployments whose router drops UDP/53 DNS and breaks stock `ntpd`).
+pub fn ntp_sync_enabled_from(ntp_env: Option<&str>, bootstrap_env: Option<&str>) -> bool {
+    if let Some(raw) = ntp_env {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => return true,
+            "0" | "false" | "no" => return false,
+            _ => {}
+        }
+    }
+    bootstrap_env.map(str::trim) == Some("1")
+}
+
+pub fn ntp_sync_enabled() -> bool {
+    let ntp = std::env::var("HM_NTP_SYNC").ok();
+    let boot = std::env::var("HM_TIME_BOOTSTRAP").ok();
+    ntp_sync_enabled_from(ntp.as_deref(), boot.as_deref())
+}
+
+/// Validated RFC 4330 SNTP measurement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SntpSample {
+    /// Estimated `server_time - local_time` in microseconds.
+    pub offset_us: i64,
+    /// Round-trip network delay in microseconds.
+    pub delay_us: i64,
+    pub stratum: u8,
+    /// Estimated true Unix time at receive instant (`T4 + offset`) in microseconds.
+    pub target_unix_us: i64,
+}
+
+fn system_unix_us() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+/// Convert Unix microseconds to NTP `(seconds, fraction)` (RFC 4330 §3).
+pub fn unix_us_to_ntp_ts(unix_us: i64) -> Option<(u32, u32)> {
+    let unix_secs = unix_us.div_euclid(1_000_000);
+    let rem_us = unix_us.rem_euclid(1_000_000) as u128;
+    let ntp_secs = unix_secs.checked_add(NTP_EPOCH_DELTA_SECS)?;
+    let sec = u32::try_from(ntp_secs).ok()?;
+    let frac = ((rem_us << 32) / 1_000_000) as u32;
+    Some((sec, frac))
+}
+
+/// Convert NTP `(seconds, fraction)` to Unix microseconds.
+pub fn ntp_ts_to_unix_us(sec: u32, frac: u32) -> i64 {
+    let unix_secs = (sec as i64) - NTP_EPOCH_DELTA_SECS;
+    let us = (((frac as u128) * 1_000_000) >> 32) as i64;
+    unix_secs * 1_000_000 + us
+}
+
+/// Build a 48-byte RFC 4330 SNTP v4 client request carrying transmit timestamp `T1`.
+pub fn build_sntp_request(t1_sec: u32, t1_frac: u32) -> [u8; 48] {
+    let mut buf = [0u8; 48];
+    buf[0] = 0x23; // LI=0, VN=4, Mode=3 (client)
+    buf[40..44].copy_from_slice(&t1_sec.to_be_bytes());
+    buf[44..48].copy_from_slice(&t1_frac.to_be_bytes());
+    buf
+}
+
+/// Validate and parse a 48-byte RFC 4330 SNTP server reply using client send/receive
+/// timestamps `T1` and `T4`.
+pub fn parse_sntp_reply(
+    buf: &[u8],
+    t1_sec: u32,
+    t1_frac: u32,
+    t1_unix_us: i64,
+    t4_unix_us: i64,
+) -> Result<SntpSample, String> {
+    if buf.len() < 48 {
+        return Err(format!("sntp short packet: {} bytes", buf.len()));
+    }
+    let li = (buf[0] >> 6) & 0x3;
+    let mode = buf[0] & 0x7;
+    let stratum = buf[1];
+    if mode != 4 {
+        return Err(format!("sntp unexpected mode={mode}"));
+    }
+    if li == 3 {
+        return Err("sntp server reports unsynchronized (LI=3)".into());
+    }
+    if stratum == 0 || stratum > 15 {
+        return Err(format!("sntp invalid stratum={stratum}"));
+    }
+    let orig_sec = u32::from_be_bytes([buf[24], buf[25], buf[26], buf[27]]);
+    let orig_frac = u32::from_be_bytes([buf[28], buf[29], buf[30], buf[31]]);
+    if orig_sec != t1_sec || orig_frac != t1_frac {
+        return Err("sntp originate timestamp mismatch".into());
+    }
+    let rx_sec = u32::from_be_bytes([buf[32], buf[33], buf[34], buf[35]]);
+    let rx_frac = u32::from_be_bytes([buf[36], buf[37], buf[38], buf[39]]);
+    let tx_sec = u32::from_be_bytes([buf[40], buf[41], buf[42], buf[43]]);
+    let tx_frac = u32::from_be_bytes([buf[44], buf[45], buf[46], buf[47]]);
+    if tx_sec == 0 {
+        return Err("sntp server transmit timestamp is zero".into());
+    }
+
+    let t2 = ntp_ts_to_unix_us(rx_sec, rx_frac);
+    let t3 = ntp_ts_to_unix_us(tx_sec, tx_frac);
+    let delay_us = (t4_unix_us - t1_unix_us) - (t3 - t2);
+    if !(0..=NTP_MAX_DELAY_US).contains(&delay_us) {
+        return Err(format!("sntp unreasonable delay_us={delay_us}"));
+    }
+    let offset_us = ((t2 - t1_unix_us) + (t3 - t4_unix_us)) / 2;
+    let target_unix_us = t4_unix_us.saturating_add(offset_us);
+    let target_secs = target_unix_us.div_euclid(1_000_000);
+    if !is_sane_bootstrap_time(target_secs) {
+        return Err(format!(
+            "sntp target unix_secs={target_secs} outside sane window"
+        ));
+    }
+    Ok(SntpSample {
+        offset_us,
+        delay_us,
+        stratum,
+        target_unix_us,
+    })
+}
+
+/// Perform one UDP SNTP v4 query against `addr`.
+pub async fn query_sntp_addr(addr: SocketAddr, timeout: Duration) -> Result<SntpSample, String> {
+    let bind_addr = if addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let sock = tokio::net::UdpSocket::bind(bind_addr)
+        .await
+        .map_err(|e| format!("sntp bind: {e}"))?;
+    sock.connect(addr)
+        .await
+        .map_err(|e| format!("sntp connect {addr}: {e}"))?;
+    let t1_unix_us = system_unix_us();
+    let (t1_sec, t1_frac) =
+        unix_us_to_ntp_ts(t1_unix_us).ok_or_else(|| "sntp local clock out of range".to_string())?;
+    let req = build_sntp_request(t1_sec, t1_frac);
+    sock.send(&req)
+        .await
+        .map_err(|e| format!("sntp send {addr}: {e}"))?;
+    let mut resp = [0u8; 64];
+    let n = tokio::time::timeout(timeout, sock.recv(&mut resp))
+        .await
+        .map_err(|_| format!("sntp timeout waiting for {addr}"))?
+        .map_err(|e| format!("sntp recv {addr}: {e}"))?;
+    let t4_unix_us = system_unix_us();
+    parse_sntp_reply(&resp[..n], t1_sec, t1_frac, t1_unix_us, t4_unix_us)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClockAdjust {
+    Slew(i64),
+    Step(i64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SntpCycleOutcome {
+    ok: bool,
+    disable: bool,
+}
+
+#[derive(Debug)]
+enum ClockApplyError {
+    PermissionDenied,
+    Other(String),
+}
+
+#[cfg(unix)]
+fn is_perm_errno(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+}
+
+/// Smoothly slew the system clock by `offset_us` via `adjtime(2)` so audio
+/// timelines and monotonic timers never observe a step jump.
+/// Android Bionic does not export `adjtime(2)` (and unrooted companion apps
+/// lack `CAP_SYS_TIME` anyway).
+#[cfg(all(unix, not(target_os = "android")))]
+fn slew_system_clock_us(offset_us: i64) -> Result<(), ClockApplyError> {
+    let tv = libc::timeval {
+        tv_sec: (offset_us / 1_000_000) as _,
+        tv_usec: (offset_us % 1_000_000) as _,
+    };
+    let rc = unsafe { libc::adjtime(&tv, std::ptr::null_mut()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        if is_perm_errno(&err) {
+            Err(ClockApplyError::PermissionDenied)
+        } else {
+            Err(ClockApplyError::Other(format!("adjtime rc={rc}: {err}")))
+        }
+    }
+}
+
+#[cfg(not(all(unix, not(target_os = "android"))))]
+fn slew_system_clock_us(_offset_us: i64) -> Result<(), ClockApplyError> {
+    Err(ClockApplyError::PermissionDenied)
+}
+
+/// Step the system clock to `unix_us` with microsecond precision via `settimeofday(2)`.
+#[cfg(unix)]
+fn set_system_clock_us(unix_us: i64) -> Result<(), ClockApplyError> {
+    let unix_secs = unix_us.div_euclid(1_000_000);
+    let rem_us = unix_us.rem_euclid(1_000_000);
+    if !is_sane_bootstrap_time(unix_secs) {
+        return Err(ClockApplyError::Other(format!(
+            "timestamp {unix_secs} outside sane window [{MIN_SANE_UNIX_SECS}..={MAX_SANE_UNIX_SECS}]"
+        )));
+    }
+    let tv = libc::timeval {
+        tv_sec: unix_secs as _,
+        tv_usec: rem_us as _,
+    };
+    let rc = unsafe { libc::settimeofday(&tv, std::ptr::null()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        if is_perm_errno(&err) {
+            Err(ClockApplyError::PermissionDenied)
+        } else {
+            Err(ClockApplyError::Other(format!(
+                "settimeofday rc={rc}: {err}"
+            )))
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn set_system_clock_us(_unix_us: i64) -> Result<(), ClockApplyError> {
+    Err(ClockApplyError::PermissionDenied)
+}
+
+fn parse_ntp_host_port(entry: &str) -> Option<(String, u16)> {
+    let s = entry.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(addr) = s.parse::<SocketAddr>() {
+        return Some((addr.ip().to_string(), addr.port()));
+    }
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some((ip.to_string(), 123));
+    }
+    if let Some((host, port_s)) = s.rsplit_once(':') {
+        if let Ok(port) = port_s.parse::<u16>() {
+            if !host.trim().is_empty() && port > 0 {
+                return Some((host.trim().to_string(), port));
+            }
+        }
+    }
+    Some((s.to_string(), 123))
+}
+
+async fn resolve_ntp_addrs(entry: &str, doh: Option<&DohResolver>) -> Vec<SocketAddr> {
+    let Some((host, port)) = parse_ntp_host_port(entry) else {
+        return Vec::new();
+    };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return vec![SocketAddr::new(ip, port)];
+    }
+    if let Some(resolver) = doh {
+        return match DohResolver::lookup(
+            resolver.http.clone(),
+            resolver.base_url.clone(),
+            host.clone(),
+        )
+        .await
+        {
+            Ok(addrs) => addrs
+                .into_iter()
+                .map(|a| SocketAddr::new(a.ip(), port))
+                .collect(),
+            // Do NOT fall through to system UDP/53 DNS when DoH is active:
+            // routers that blackhole port 53 stall `lookup_host` for 10-15 s
+            // per hostname. Return empty so failover reaches IP peers directly.
+            Err(_) => Vec::new(),
+        };
+    }
+    let resolved = match tokio::net::lookup_host((host.as_str(), port)).await {
+        Ok(iter) => {
+            let mut v4 = Vec::new();
+            let mut v6 = Vec::new();
+            for a in iter {
+                if a.is_ipv4() {
+                    v4.push(a);
+                } else {
+                    v6.push(a);
+                }
+            }
+            v4.extend(v6);
+            v4
+        }
+        Err(_) => Vec::new(),
+    };
+    resolved
+}
+
+async fn sample_configured_ntp(
+    servers: &[String],
+    doh: Option<&DohResolver>,
+) -> Result<(String, SocketAddr, SntpSample), String> {
+    let mut last_err = "no NTP servers configured".to_string();
+    for entry in servers {
+        let addrs = resolve_ntp_addrs(entry, doh).await;
+        if addrs.is_empty() {
+            last_err = format!("could not resolve NTP server '{entry}'");
+            continue;
+        }
+        for addr in addrs.into_iter().take(2) {
+            match query_sntp_addr(addr, NTP_QUERY_TIMEOUT).await {
+                Ok(sample) => return Ok((entry.clone(), addr, sample)),
+                Err(e) => last_err = e,
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn apply_system_clock_adjust(adj: ClockAdjust) -> Result<(), ClockApplyError> {
+    match adj {
+        ClockAdjust::Slew(offset_us) => slew_system_clock_us(offset_us),
+        ClockAdjust::Step(target_unix_us) => set_system_clock_us(target_unix_us),
+    }
+}
+
+async fn run_sntp_sync_cycle(servers: &[String], doh: Option<&DohResolver>) -> SntpCycleOutcome {
+    run_sntp_sync_cycle_with(
+        servers,
+        doh,
+        Duration::from_millis(300),
+        apply_system_clock_adjust,
+    )
+    .await
+}
+
+async fn run_sntp_sync_cycle_with<F>(
+    servers: &[String],
+    doh: Option<&DohResolver>,
+    confirm_delay: Duration,
+    mut apply: F,
+) -> SntpCycleOutcome
+where
+    F: FnMut(ClockAdjust) -> Result<(), ClockApplyError>,
+{
+    let now_ms = crate::id::now_ms();
+    let (label, addr, sample) = match sample_configured_ntp(servers, doh).await {
+        Ok(res) => res,
+        Err(e) => {
+            tracing::warn!(error = %e, "sntp clock sync: all servers failed");
+            record_clock_sync(ClockSyncSnapshot {
+                enabled: true,
+                last_sync_ms: now_ms,
+                server: String::new(),
+                offset_ms: 0,
+                delay_ms: 0,
+                stratum: 0,
+                action: "failed".into(),
+                detail: Some(e),
+            });
+            return SntpCycleOutcome {
+                ok: false,
+                disable: false,
+            };
+        }
+    };
+
+    let offset_ms = sample.offset_us / 1_000;
+    let delay_ms = sample.delay_us / 1_000;
+    let abs_us = sample.offset_us.abs();
+
+    if abs_us < NTP_ALIGNED_THRESHOLD_US {
+        tracing::debug!(
+            server = %label,
+            addr = %addr,
+            offset_ms,
+            delay_ms,
+            stratum = sample.stratum,
+            "sntp clock sync: aligned"
+        );
+        record_clock_sync(ClockSyncSnapshot {
+            enabled: true,
+            last_sync_ms: crate::id::now_ms(),
+            server: label,
+            offset_ms,
+            delay_ms,
+            stratum: sample.stratum,
+            action: "aligned".into(),
+            detail: None,
+        });
+        return SntpCycleOutcome {
+            ok: true,
+            disable: false,
+        };
+    }
+
+    let apply_res = if abs_us <= NTP_SLEW_MAX_OFFSET_US {
+        apply(ClockAdjust::Slew(sample.offset_us))
+            .map(|()| ("slewed", sample.offset_us, sample.delay_us))
+    } else {
+        // Large offset (>500 ms): require a second consistent sample before stepping
+        // so a single transient network spike never jumps the wall clock.
+        if !confirm_delay.is_zero() {
+            tokio::time::sleep(confirm_delay).await;
+        }
+        match query_sntp_addr(addr, NTP_QUERY_TIMEOUT).await {
+            Ok(confirm)
+                if (confirm.offset_us - sample.offset_us).abs() <= NTP_STEP_CONSISTENCY_US =>
+            {
+                apply(ClockAdjust::Step(confirm.target_unix_us))
+                    .map(|()| ("stepped", confirm.offset_us, confirm.delay_us))
+            }
+            Ok(confirm) => Err(ClockApplyError::Other(format!(
+                "inconsistent step confirmation ({} ms vs {} ms)",
+                sample.offset_us / 1_000,
+                confirm.offset_us / 1_000
+            ))),
+            Err(e) => Err(ClockApplyError::Other(format!(
+                "step confirmation failed: {e}"
+            ))),
+        }
+    };
+
+    match apply_res {
+        Ok((action, eff_off_us, eff_delay_us)) => {
+            tracing::info!(
+                server = %label,
+                addr = %addr,
+                action,
+                offset_ms = eff_off_us / 1_000,
+                delay_ms = eff_delay_us / 1_000,
+                stratum = sample.stratum,
+                "sntp clock sync applied"
+            );
+            record_clock_sync(ClockSyncSnapshot {
+                enabled: true,
+                last_sync_ms: crate::id::now_ms(),
+                server: label,
+                offset_ms: eff_off_us / 1_000,
+                delay_ms: eff_delay_us / 1_000,
+                stratum: sample.stratum,
+                action: action.into(),
+                detail: None,
+            });
+            SntpCycleOutcome {
+                ok: true,
+                disable: false,
+            }
+        }
+        Err(ClockApplyError::PermissionDenied) => {
+            tracing::info!(
+                server = %label,
+                offset_ms,
+                "sntp clock sync: no privilege to adjust system clock (EPERM); disabling periodic sync"
+            );
+            record_clock_sync(ClockSyncSnapshot {
+                enabled: false,
+                last_sync_ms: crate::id::now_ms(),
+                server: label,
+                offset_ms,
+                delay_ms,
+                stratum: sample.stratum,
+                action: "eperm_disabled".into(),
+                detail: Some("process lacks root/CAP_SYS_TIME".into()),
+            });
+            SntpCycleOutcome {
+                ok: false,
+                disable: true,
+            }
+        }
+        Err(ClockApplyError::Other(e)) => {
+            tracing::warn!(server = %label, offset_ms, error = %e, "sntp clock sync adjust failed");
+            record_clock_sync(ClockSyncSnapshot {
+                enabled: true,
+                last_sync_ms: crate::id::now_ms(),
+                server: label,
+                offset_ms,
+                delay_ms,
+                stratum: sample.stratum,
+                action: "failed".into(),
+                detail: Some(e),
+            });
+            SntpCycleOutcome {
+                ok: false,
+                disable: false,
+            }
+        }
+    }
+}
+
+/// Spawn a lightweight periodic SNTP v4 clock-sync background task on embedded
+/// speaker deployments (`HM_TIME_BOOTSTRAP=1` or `HM_NTP_SYNC=1`).
+///
+/// Resolves NTP hostnames via `DohResolver` when `HM_RESOLVER=doh` (so Dot2
+/// units behind routers that drop UDP/53 DNS stay synchronized within `< 25 ms`),
+/// slews small offsets via `adjtime(2)`, requires two consistent samples before
+/// stepping large offsets, and exits quietly if the process lacks `CAP_SYS_TIME`.
+pub fn spawn_ntp_sync_if_enabled() {
+    if !ntp_sync_enabled() {
+        return;
+    }
+    let servers: Vec<String> = std::env::var("HM_NTP_SERVERS")
+        .unwrap_or_else(|_| DEFAULT_NTP_SERVERS.to_string())
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if servers.is_empty() {
+        return;
+    }
+    let interval_secs = std::env::var("HM_NTP_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_NTP_INTERVAL_SECS)
+        .max(MIN_NTP_INTERVAL_SECS);
+    let use_doh = std::env::var("HM_RESOLVER").ok().as_deref() == Some("doh");
+
+    tokio::spawn(async move {
+        let doh = use_doh.then(DohResolver::from_env);
+        tokio::time::sleep(Duration::from_secs(NTP_INITIAL_DELAY_SECS)).await;
+        loop {
+            let outcome = run_sntp_sync_cycle(&servers, doh.as_ref()).await;
+            if outcome.disable {
+                break;
+            }
+            let wait = if outcome.ok {
+                interval_secs
+            } else {
+                NTP_RETRY_INTERVAL_SECS.min(interval_secs)
+            };
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+    });
 }
 
 /// RFC1918 + Tailscale CGNAT private CIDRs permitted when opening speaker
@@ -743,5 +1333,286 @@ mod tests {
         let name: reqwest::dns::Name = "x.test".parse().unwrap();
         let addrs: Vec<SocketAddr> = resolver.resolve(name).await.unwrap().collect();
         assert_eq!(addrs, vec!["192.0.2.10:0".parse().unwrap()]);
+    }
+
+    #[test]
+    fn ntp_sync_policy_respects_explicit_flag_and_bootstrap_default() {
+        assert!(!ntp_sync_enabled_from(None, None));
+        assert!(!ntp_sync_enabled_from(None, Some("0")));
+        assert!(ntp_sync_enabled_from(None, Some("1")));
+        assert!(ntp_sync_enabled_from(Some("1"), Some("0")));
+        assert!(ntp_sync_enabled_from(Some("true"), None));
+        assert!(!ntp_sync_enabled_from(Some("0"), Some("1")));
+        assert!(!ntp_sync_enabled_from(Some("false"), Some("1")));
+    }
+
+    #[test]
+    fn sntp_packet_roundtrip_math_and_rejection_guards() {
+        // Client clock is 400 ms behind server; 40 ms symmetric network RTT.
+        let t1_us: i64 = 1_796_560_000_000_000;
+        let t2_us: i64 = t1_us + 420_000; // +400 ms skew + 20 ms one-way
+        let t3_us: i64 = t2_us + 2_000; // 2 ms server processing
+        let t4_us: i64 = t1_us + 42_000; // 40 ms RTT + 2 ms processing
+
+        let (t1_sec, t1_frac) = unix_us_to_ntp_ts(t1_us).unwrap();
+        let (t2_sec, t2_frac) = unix_us_to_ntp_ts(t2_us).unwrap();
+        let (t3_sec, t3_frac) = unix_us_to_ntp_ts(t3_us).unwrap();
+
+        let req = build_sntp_request(t1_sec, t1_frac);
+        assert_eq!(req[0], 0x23);
+        assert_eq!(&req[40..44], &t1_sec.to_be_bytes());
+        assert_eq!(&req[44..48], &t1_frac.to_be_bytes());
+
+        let mut reply = [0u8; 48];
+        reply[0] = 0x24; // LI=0, VN=4, Mode=4 (server)
+        reply[1] = 2; // Stratum 2
+        reply[24..28].copy_from_slice(&t1_sec.to_be_bytes());
+        reply[28..32].copy_from_slice(&t1_frac.to_be_bytes());
+        reply[32..36].copy_from_slice(&t2_sec.to_be_bytes());
+        reply[36..40].copy_from_slice(&t2_frac.to_be_bytes());
+        reply[40..44].copy_from_slice(&t3_sec.to_be_bytes());
+        reply[44..48].copy_from_slice(&t3_frac.to_be_bytes());
+
+        let sample = parse_sntp_reply(&reply, t1_sec, t1_frac, t1_us, t4_us).unwrap();
+        assert_eq!(sample.stratum, 2);
+        assert!((sample.offset_us - 400_000).abs() <= 5, "{sample:?}");
+        assert!((sample.delay_us - 40_000).abs() <= 5, "{sample:?}");
+
+        // Reject short packet, wrong mode, LI=3, stratum 0/16, tx_sec=0,
+        // spoofed originate, negative/excessive delay, and out-of-window time.
+        assert!(parse_sntp_reply(&reply[..12], t1_sec, t1_frac, t1_us, t4_us).is_err());
+
+        let mut bad = reply;
+        bad[0] = 0x23; // mode 3 instead of 4
+        assert!(parse_sntp_reply(&bad, t1_sec, t1_frac, t1_us, t4_us).is_err());
+
+        let mut bad = reply;
+        bad[0] = 0xE4; // LI=3 unsynchronized
+        assert!(parse_sntp_reply(&bad, t1_sec, t1_frac, t1_us, t4_us).is_err());
+
+        for bad_stratum in [0u8, 16u8] {
+            let mut bad = reply;
+            bad[1] = bad_stratum;
+            assert!(parse_sntp_reply(&bad, t1_sec, t1_frac, t1_us, t4_us).is_err());
+        }
+
+        let mut bad = reply;
+        bad[40..44].copy_from_slice(&0u32.to_be_bytes()); // tx_sec == 0
+        assert!(parse_sntp_reply(&bad, t1_sec, t1_frac, t1_us, t4_us).is_err());
+
+        let mut bad = reply;
+        bad[27] ^= 1; // spoofed originate timestamp
+        assert!(parse_sntp_reply(&bad, t1_sec, t1_frac, t1_us, t4_us).is_err());
+
+        // Excessive delay (>1 s) and negative delay (<0)
+        assert!(parse_sntp_reply(&reply, t1_sec, t1_frac, t1_us, t1_us + 2_000_000).is_err());
+        assert!(parse_sntp_reply(&reply, t1_sec, t1_frac, t1_us, t1_us - 50_000).is_err());
+
+        // Out-of-window target timestamps (< 2025 and > 2036)
+        for bad_unix_secs in [MIN_SANE_UNIX_SECS - 10, MAX_SANE_UNIX_SECS + 10] {
+            let bad_us = bad_unix_secs * 1_000_000;
+            let (bs, bf) = unix_us_to_ntp_ts(bad_us).unwrap();
+            let mut bad = reply;
+            bad[32..36].copy_from_slice(&bs.to_be_bytes());
+            bad[36..40].copy_from_slice(&bf.to_be_bytes());
+            bad[40..44].copy_from_slice(&bs.to_be_bytes());
+            bad[44..48].copy_from_slice(&bf.to_be_bytes());
+            assert!(parse_sntp_reply(&bad, t1_sec, t1_frac, t1_us, t4_us).is_err());
+        }
+    }
+
+    async fn spawn_mock_sntp_server(offsets_us: Vec<i64>) -> SocketAddr {
+        let srv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = srv.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut req = [0u8; 64];
+            for off in offsets_us {
+                let Ok((n, peer)) = srv.recv_from(&mut req).await else {
+                    break;
+                };
+                if n < 48 {
+                    continue;
+                }
+                let now_srv_us = system_unix_us() + off;
+                let (s_sec, s_frac) = unix_us_to_ntp_ts(now_srv_us).unwrap();
+                let mut resp = [0u8; 48];
+                resp[0] = 0x24; // LI=0, VN=4, Mode=4
+                resp[1] = 2; // Stratum 2
+                resp[24..32].copy_from_slice(&req[40..48]);
+                resp[32..36].copy_from_slice(&s_sec.to_be_bytes());
+                resp[36..40].copy_from_slice(&s_frac.to_be_bytes());
+                resp[40..44].copy_from_slice(&s_sec.to_be_bytes());
+                resp[44..48].copy_from_slice(&s_frac.to_be_bytes());
+                let _ = srv.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn sntp_query_against_real_loopback_udp_server() {
+        let simulated_offset_us: i64 = 350_000;
+        let addr = spawn_mock_sntp_server(vec![simulated_offset_us]).await;
+
+        let sample = query_sntp_addr(addr, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(sample.stratum, 2);
+        assert!(
+            (sample.offset_us - simulated_offset_us).abs() < 50_000,
+            "expected ~+350 ms offset, got {sample:?}"
+        );
+        assert!(
+            sample.delay_us < 100_000,
+            "loopback delay too large: {sample:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sntp_cycle_state_machine_aligned_slew_step_inconsistent_and_eperm() {
+        // 1) Aligned (< 25 ms): no clock adjust call, snapshot action == "aligned".
+        let addr_aligned = spawn_mock_sntp_server(vec![5_000]).await;
+        let mut calls = Vec::new();
+        let out =
+            run_sntp_sync_cycle_with(&[addr_aligned.to_string()], None, Duration::ZERO, |adj| {
+                calls.push(adj);
+                Ok(())
+            })
+            .await;
+        assert_eq!(
+            out,
+            SntpCycleOutcome {
+                ok: true,
+                disable: false
+            }
+        );
+        assert!(calls.is_empty());
+        let snap = clock_sync_snapshot().unwrap();
+        assert_eq!(snap.action, "aligned");
+        assert!(snap.enabled);
+
+        // 2) Moderate offset (+300 ms and -300 ms): slews via adjtime, never steps.
+        for sim_off in [300_000i64, -300_000i64] {
+            let addr_slew = spawn_mock_sntp_server(vec![sim_off]).await;
+            let mut slew_calls = Vec::new();
+            let out =
+                run_sntp_sync_cycle_with(&[addr_slew.to_string()], None, Duration::ZERO, |adj| {
+                    slew_calls.push(adj);
+                    Ok(())
+                })
+                .await;
+            assert_eq!(
+                out,
+                SntpCycleOutcome {
+                    ok: true,
+                    disable: false
+                }
+            );
+            assert_eq!(slew_calls.len(), 1);
+            assert!(matches!(slew_calls[0], ClockAdjust::Slew(v) if (v - sim_off).abs() < 50_000));
+            assert_eq!(clock_sync_snapshot().unwrap().action, "slewed");
+        }
+
+        // 3) Large offset (> 500 ms) with consistent 2nd sample: steps once.
+        let addr_step = spawn_mock_sntp_server(vec![1_800_000, 1_820_000]).await;
+        let mut step_calls = Vec::new();
+        let out = run_sntp_sync_cycle_with(&[addr_step.to_string()], None, Duration::ZERO, |adj| {
+            step_calls.push(adj);
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            out,
+            SntpCycleOutcome {
+                ok: true,
+                disable: false
+            }
+        );
+        assert_eq!(step_calls.len(), 1);
+        assert!(matches!(step_calls[0], ClockAdjust::Step(_)));
+        assert_eq!(clock_sync_snapshot().unwrap().action, "stepped");
+
+        // 4) Large offset with inconsistent 2nd sample (> 200 ms delta): refuses to step.
+        let addr_bad = spawn_mock_sntp_server(vec![1_800_000, 1_200_000]).await;
+        let mut bad_calls = Vec::new();
+        let out = run_sntp_sync_cycle_with(&[addr_bad.to_string()], None, Duration::ZERO, |adj| {
+            bad_calls.push(adj);
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            out,
+            SntpCycleOutcome {
+                ok: false,
+                disable: false
+            }
+        );
+        assert!(
+            bad_calls.is_empty(),
+            "inconsistent 2nd sample must not step"
+        );
+        assert_eq!(clock_sync_snapshot().unwrap().action, "failed");
+
+        // 5) PermissionDenied (EPERM): disables periodic sync cleanly.
+        let addr_eperm = spawn_mock_sntp_server(vec![250_000]).await;
+        let out = run_sntp_sync_cycle_with(&[addr_eperm.to_string()], None, Duration::ZERO, |_| {
+            Err(ClockApplyError::PermissionDenied)
+        })
+        .await;
+        assert_eq!(
+            out,
+            SntpCycleOutcome {
+                ok: false,
+                disable: true
+            }
+        );
+        let snap = clock_sync_snapshot().unwrap();
+        assert_eq!(snap.action, "eperm_disabled");
+        assert!(!snap.enabled);
+
+        // 6) Multi-server failover when DoH lookup fails: falls through to direct IP peer.
+        let bad_doh = DohResolver {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_millis(200))
+                .build()
+                .unwrap(),
+            base_url: "http://127.0.0.1:1/resolve".into(),
+            cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
+        };
+        let addr_fallback = spawn_mock_sntp_server(vec![10_000]).await;
+        let out = run_sntp_sync_cycle_with(
+            &["unreachable.ntp.invalid".into(), addr_fallback.to_string()],
+            Some(&bad_doh),
+            Duration::ZERO,
+            |_| Ok(()),
+        )
+        .await;
+        assert_eq!(
+            out,
+            SntpCycleOutcome {
+                ok: true,
+                disable: false
+            }
+        );
+        assert_eq!(clock_sync_snapshot().unwrap().action, "aligned");
+    }
+
+    #[tokio::test]
+    async fn sntp_resolves_hostname_via_doh_without_system_dns() {
+        let url = mock_doh(
+            r#"{"Status":0,"Answer":[{"name":"ntp.test.","type":1,"TTL":60,"data":"203.107.6.88"}]}"#,
+        )
+        .await;
+        let doh = DohResolver {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            base_url: url,
+            cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
+        };
+        let addrs = resolve_ntp_addrs("ntp.test", Some(&doh)).await;
+        assert_eq!(addrs, vec!["203.107.6.88:123".parse().unwrap()]);
+
+        let direct = resolve_ntp_addrs("119.29.26.206", Some(&doh)).await;
+        assert_eq!(direct, vec!["119.29.26.206:123".parse().unwrap()]);
     }
 }

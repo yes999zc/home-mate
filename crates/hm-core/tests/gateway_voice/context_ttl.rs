@@ -1289,6 +1289,8 @@ async fn clear_device_conversation_include_archived_multi_device_scope_and_confi
                     capabilities: vec!["audio_in".into(), "audio_out".into()],
                     audio_profile: "fireos_builtin_speaker".into(),
                     wifi_ssid: None,
+                    default_kws_threshold: None,
+                    default_kws_score: None,
                 },
                 hm_core::gateway::HelloDevice {
                     stable_id: "dot2-fresh".into(),
@@ -1297,6 +1299,8 @@ async fn clear_device_conversation_include_archived_multi_device_scope_and_confi
                     capabilities: vec!["audio_in".into(), "audio_out".into()],
                     audio_profile: "fireos_builtin_speaker".into(),
                     wifi_ssid: None,
+                    default_kws_threshold: None,
+                    default_kws_score: None,
                 },
             ],
             aec_tail_ms: None,

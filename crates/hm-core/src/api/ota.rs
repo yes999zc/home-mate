@@ -365,7 +365,7 @@ pub(super) async fn ota_file_download(
         .map(str::to_string);
     let path = state
         .ota
-        .consume_token(&token, requester_ip)
+        .validate_token(&token, requester_ip)
         .map_err(|_| error_resp(StatusCode::NOT_FOUND, "unknown or expired token".into()))?;
     let mut file = tokio::fs::File::open(&path)
         .await
@@ -386,6 +386,11 @@ pub(super) async fn ota_file_download(
         },
         None => None,
     };
+
+    state
+        .ota
+        .consume_token(&token, requester_ip)
+        .map_err(|_| error_resp(StatusCode::NOT_FOUND, "unknown or expired token".into()))?;
 
     let (status, content_len, content_range, reader): (
         StatusCode,
@@ -497,7 +502,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_token_serves_bytes_once_then_404() {
+    async fn download_token_serves_bounded_retries_then_404() {
         let (base, state) = spawn_app().await;
         attach_single_device_gateway(
             &state.hub,
@@ -534,17 +539,25 @@ mod tests {
         assert!(receipt.url.starts_with("http://127.0.0.1:"));
         let client = reqwest::Client::new();
         let token_url = format!("{base}/ota/file/{}", receipt.token);
-        let res = client.get(&token_url).send().await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(
-            res.headers().get("content-type").unwrap(),
-            "application/vnd.android.package-archive"
-        );
-        let bytes = res.bytes().await.unwrap();
-        assert_eq!(bytes, content.as_slice());
-        // Single use: second fetch is a bare 404.
+        for attempt in 0..crate::ota::DOWNLOAD_TOKEN_MAX_USES {
+            let res = client.get(&token_url).send().await.unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::OK,
+                "attempt {} should succeed within bounded retries",
+                attempt + 1
+            );
+            assert_eq!(
+                res.headers().get("content-type").unwrap(),
+                "application/vnd.android.package-archive"
+            );
+            let bytes = res.bytes().await.unwrap();
+            assert_eq!(bytes, content.as_slice());
+        }
+        // Bounded uses exhausted: 5th fetch is a bare 404.
         let res = client.get(&token_url).send().await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
         // Unknown tokens never disclose more than "unknown or expired".
         let res = client
             .get(format!("{base}/ota/file/otadl-forged"))
@@ -727,6 +740,28 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some(format!("bytes */{size}").as_str())
         );
+
+        // 416 must NOT consume any of the 4 bounded download retries.
+        for attempt in 0..crate::ota::DOWNLOAD_TOKEN_MAX_USES {
+            let ok_after_416 = client
+                .get(format!("{base}/ota/file/{}", r2.token))
+                .header("Range", "bytes=0-15")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                ok_after_416.status(),
+                StatusCode::PARTIAL_CONTENT,
+                "416 must not burn retry #{}",
+                attempt + 1
+            );
+        }
+        let exhausted = client
+            .get(format!("{base}/ota/file/{}", r2.token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exhausted.status(), StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(&state.data_dir);
     }
 }

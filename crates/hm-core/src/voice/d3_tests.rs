@@ -281,6 +281,8 @@ async fn speak_program_interrupted_by_stop_epoch_clears_live_program() {
             capabilities: vec!["audio_out".into(), "audio_in".into(), "play_stream".into()],
             audio_profile: String::new(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }],
         aec_tail_ms: None,
         profile_version: None,
@@ -869,6 +871,8 @@ async fn android_kws_defaults_are_isolated_from_dot2_global_defaults() {
                 capabilities: vec!["audio_out".into(), "audio_in".into()],
                 audio_profile: "fireos_builtin_speaker".into(),
                 wifi_ssid: None,
+                default_kws_threshold: None,
+                default_kws_score: None,
             }],
             aec_tail_ms: None,
             profile_version: None,
@@ -893,6 +897,8 @@ async fn android_kws_defaults_are_isolated_from_dot2_global_defaults() {
                     capabilities: vec!["audio_out".into(), "audio_in".into()],
                     audio_profile: "android_phone".into(),
                     wifi_ssid: None,
+                    default_kws_threshold: None,
+                    default_kws_score: None,
                 },
                 crate::gateway::HelloDevice {
                     stable_id: "phone-desk".into(),
@@ -901,6 +907,8 @@ async fn android_kws_defaults_are_isolated_from_dot2_global_defaults() {
                     capabilities: vec!["audio_out".into(), "audio_in".into()],
                     audio_profile: "android_phone".into(),
                     wifi_ssid: None,
+                    default_kws_threshold: None,
+                    default_kws_score: None,
                 },
                 crate::gateway::HelloDevice {
                     stable_id: "android-override".into(),
@@ -909,6 +917,8 @@ async fn android_kws_defaults_are_isolated_from_dot2_global_defaults() {
                     capabilities: vec!["audio_out".into(), "audio_in".into()],
                     audio_profile: "android_phone".into(),
                     wifi_ssid: None,
+                    default_kws_threshold: None,
+                    default_kws_score: None,
                 },
             ],
             aec_tail_ms: None,
@@ -934,6 +944,8 @@ async fn android_kws_defaults_are_isolated_from_dot2_global_defaults() {
                     capabilities: vec!["audio_out".into(), "audio_in".into()],
                     audio_profile: "lx06_shared_dmix".into(),
                     wifi_ssid: None,
+                    default_kws_threshold: None,
+                    default_kws_score: None,
                 },
                 crate::gateway::HelloDevice {
                     stable_id: "living-room-pro".into(),
@@ -942,6 +954,8 @@ async fn android_kws_defaults_are_isolated_from_dot2_global_defaults() {
                     capabilities: vec!["audio_out".into(), "audio_in".into()],
                     audio_profile: "lx06_shared_dmix".into(),
                     wifi_ssid: None,
+                    default_kws_threshold: None,
+                    default_kws_score: None,
                 },
             ],
             aec_tail_ms: None,
@@ -1053,4 +1067,154 @@ async fn android_kws_defaults_are_isolated_from_dot2_global_defaults() {
     let dot2_scoped = pipe.mode_snapshot_for(Some("dot2-d"));
     assert_eq!(dot2_scoped["kws_threshold"], json!(0.32));
     assert_eq!(dot2_scoped["kws_score"], json!(2.5));
+}
+
+#[tokio::test]
+async fn hello_self_declared_kws_defaults_and_keyword_snr_claim() {
+    use tokio::io::AsyncWriteExt;
+
+    let pipe = pipeline();
+    {
+        let mut s = pipe.settings.lock().unwrap();
+        s.kws_threshold = 0.32;
+        s.kws_score = 2.50;
+        s.device_overrides.insert(
+            "esp32-override".into(),
+            DeviceVoiceOverrides {
+                kws_threshold: Some(0.15),
+                kws_score: Some(2.90),
+                ..Default::default()
+            },
+        );
+    }
+
+    let mut ctrl = pipe.hub.subscribe_control();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_hub = pipe.hub.clone();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let _ = srv_hub.serve_connection(stream).await;
+        }
+    });
+    let _pump = pipe.clone().start();
+
+    let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let hello = crate::gateway::GatewayFrame::Hello {
+        protocol: 2,
+        min_protocol: 0,
+        supported_versions: vec![0, 2],
+        gateway: "esp32-gw".into(),
+        gateway_version: "0.1.0".into(),
+        devices: vec![
+            crate::gateway::HelloDevice {
+                stable_id: "esp32-desk".into(),
+                model: "ESP32-S3-Box".into(),
+                firmware: Some("0.1.0".into()),
+                capabilities: vec!["audio_in".into(), "audio_out".into(), "gateway_vad".into()],
+                audio_profile: "esp32s3-afe".into(),
+                wifi_ssid: None,
+                default_kws_threshold: Some(0.18),
+                default_kws_score: Some(2.2),
+            },
+            crate::gateway::HelloDevice {
+                stable_id: "esp32-override".into(),
+                model: "ESP32-S3-Box".into(),
+                firmware: Some("0.1.0".into()),
+                capabilities: vec!["audio_in".into(), "audio_out".into()],
+                audio_profile: "esp32s3-afe".into(),
+                wifi_ssid: None,
+                default_kws_threshold: Some(0.18),
+                default_kws_score: Some(2.2),
+            },
+            crate::gateway::HelloDevice {
+                stable_id: "esp32-bad-bounds".into(),
+                model: "ESP32-S3-Box".into(),
+                firmware: Some("0.1.0".into()),
+                capabilities: vec!["audio_in".into(), "audio_out".into()],
+                audio_profile: "esp32s3-afe".into(),
+                wifi_ssid: None,
+                default_kws_threshold: Some(9.9),
+                default_kws_score: Some(-1.0),
+            },
+        ],
+        aec_tail_ms: Some(120),
+        profile_version: Some("esp32s3-afe-v1".into()),
+        auth_token: None,
+    };
+    let line = format!("{}\n", serde_json::to_string(&hello).unwrap());
+    conn.write_all(line.as_bytes()).await.unwrap();
+    conn.flush().await.unwrap();
+
+    let mut joined = std::collections::HashSet::new();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while joined.len() < 3 {
+            if let Ok(crate::gateway::DeviceEvent::DeviceJoined { device, .. }) = ctrl.recv().await
+            {
+                joined.insert(device.stable_id);
+            }
+        }
+    })
+    .await
+    .expect("all three esp32 test devices must join");
+
+    // 1) Self-declared Hello KWS defaults take effect without a new DeviceKwsClass variant.
+    assert_eq!(
+        pipe.hub.kws_device_class("esp32-desk"),
+        DeviceKwsClass::Standard
+    );
+    assert_eq!(pipe.effective_kws_for("esp32-desk"), (0.18, 2.2));
+    // 2) Explicit per-device override still wins over Hello defaults.
+    assert_eq!(pipe.effective_kws_for("esp32-override"), (0.15, 2.9));
+    // 3) Out-of-bounds Hello defaults are ignored safely and fall back to node-global.
+    assert_eq!(pipe.effective_kws_for("esp32-bad-bounds"), (0.32, 2.5));
+
+    // 4) Keyword carrying `snr_db` and unsynced `ts: 0` populates `mic_levels.snr_db`
+    //    and yields a wake claim with measured SNR and non-zero wall clock `heard_ms`.
+    let kw = crate::gateway::GatewayFrame::Keyword {
+        device: "esp32-desk".into(),
+        origin: crate::gateway::InputOrigin::Legacy,
+        ts: 0,
+        seq: 1,
+        keyword: "你好小智".into(),
+        fed_ms: Some(300),
+        self_heard: false,
+        rms_dbfs: Some(-20.0),
+        snr_db: Some(15.5),
+        lag_ms: Some(100),
+        bundle_id: None,
+        kws_generation: None,
+        kws_tier: None,
+        wake_dur_ms: None,
+        max_gap_ms: None,
+        l2_passed: None,
+        class: Some("wake".into()),
+    };
+    let kw_line = format!("{}\n", serde_json::to_string(&kw).unwrap());
+    conn.write_all(kw_line.as_bytes()).await.unwrap();
+    conn.flush().await.unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if pipe
+                .fresh_mic_level("esp32-desk")
+                .is_some_and(|m| m.snr_db == Some(15.5))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Keyword.snr_db must populate fresh_mic_level");
+
+    let claim = pipe
+        .wake_claim_for("esp32-desk", "你好小智", 0, Some(100), Some(-20.0))
+        .expect("claim must be built when multiple household devices are online");
+    assert_eq!(claim.snr_db, Some(15.5));
+    assert!(
+        claim.heard_ms > 1_700_000_000_000,
+        "ts == 0 must fall back to wall clock, got heard_ms={}",
+        claim.heard_ms
+    );
 }

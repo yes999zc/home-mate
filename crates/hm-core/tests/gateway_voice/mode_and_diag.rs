@@ -925,6 +925,8 @@ async fn re_introduced_device_gets_fresh_seq_epoch() {
             capabilities: vec!["audio_in".into()],
             audio_profile: "fireos_builtin_speaker".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }),
     })
     .await;
@@ -2225,6 +2227,7 @@ async fn keyword_stops_voice_playback_once_and_opens_follow_window() {
         self_heard: false,
         class: None,
         rms_dbfs: None,
+        snr_db: None,
         lag_ms: None,
         bundle_id: None,
         kws_generation: None,
@@ -2341,6 +2344,8 @@ async fn two_stable_ids_hold_independent_volume_and_meta_with_echomuse_preset() 
             capabilities: vec!["audio_in".into(), "audio_out".into()],
             audio_profile: "dot2-unit-e".into(),
             wifi_ssid: Some("Home".into()),
+            default_kws_threshold: None,
+            default_kws_score: None,
         }),
     })
     .await;

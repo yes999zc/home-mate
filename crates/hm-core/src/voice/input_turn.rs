@@ -1432,9 +1432,11 @@ impl VoicePipeline {
                         .wake_ack
                         .enabled;
                     if ack_enabled {
-                        match self.pick_ack_phrase_for(&t.device) {
+                        match self.pick_ack_phrase_for_async(&t.device).await {
                             Some(phrase) => {
-                                let _ = self.play_local_ack(&t.device, &phrase, "wake_ack");
+                                let _ = self
+                                    .play_local_ack_async(&t.device, &phrase, "wake_ack")
+                                    .await;
                             }
                             None => {
                                 let synth = self.clone();

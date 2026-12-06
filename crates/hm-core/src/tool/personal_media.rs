@@ -1549,6 +1549,8 @@ mod tests {
                 capabilities: vec!["audio_out".into(), "play_stream".into()],
                 audio_profile: String::new(),
                 wifi_ssid: None,
+                default_kws_threshold: None,
+                default_kws_score: None,
             }],
             aec_tail_ms: None,
             profile_version: None,

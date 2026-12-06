@@ -100,7 +100,7 @@ assert r.returncode == 0, f"Clean binary with /api/v0/config/services/home/test/
 
 priv_slug = b"home-mate" + b"-b"
 for label, payload in [
-    ("macos_users", b"\x7fELF\x00/home/alice/projects/hm-core/src/main.rs\x00" + b"A" * 131072),  # privacy-scan: allow (leak-scanner negative fixture: the planted /Users path MUST keep firing)
+    ("macos_users", b"\x7fELF\x00/Users/alice/projects/hm-core/src/main.rs\x00" + b"A" * 131072),
     ("linux_home", b"\x7fELF\x00/home/runner/work/hm-core/src/main.rs\x00" + b"B" * 131072),
     ("linux_home_file_uri", b"\x7fELF\x00file:///home/runner/work/hm-core/src/main.rs\x00" + b"D" * 131072),
     ("linux_home_double_slash", b"\x7fELF\x00//home/alice/secret/main.rs\x00" + b"E" * 131072),

@@ -153,7 +153,7 @@ impl SecretVault {
     /// call, so a store reopened in memory cannot read another's rows.
     pub fn ephemeral() -> Self {
         let key = random_key().unwrap_or_else(|_| {
-            // random_key only fails when /dev/urandom is unreadable (fatal for
+            // random_key only fails when the OS CSPRNG is unavailable (fatal for
             // the device's own API tokens too); a test still gets a key.
             let mut k = [0u8; KEY_LEN];
             for (i, b) in k.iter_mut().enumerate() {
@@ -258,11 +258,8 @@ fn random_key() -> Result<[u8; KEY_LEN], VaultError> {
 }
 
 fn random_bytes<const N: usize>() -> Result<[u8; N], VaultError> {
-    use std::io::Read;
     let mut bytes = [0u8; N];
-    let mut f = std::fs::File::open("/dev/urandom").map_err(|e| VaultError::Io(e.to_string()))?;
-    f.read_exact(&mut bytes)
-        .map_err(|e| VaultError::Io(e.to_string()))?;
+    getrandom::getrandom(&mut bytes).map_err(|e| VaultError::Io(e.to_string()))?;
     Ok(bytes)
 }
 

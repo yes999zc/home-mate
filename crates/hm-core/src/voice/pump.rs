@@ -569,7 +569,10 @@ impl VoicePipeline {
         let phrase = crate::lock_or_recover(&self.settings, "voice.settings")
             .window_close_ack
             .clone();
-        match self.play_local_ack_at(device, &phrase, "follow_window_close", permit) {
+        match self
+            .play_local_ack_at_async(device, &phrase, "follow_window_close", permit)
+            .await
+        {
             Some(mut ticket) => {
                 // Contract v2 #4 (2026-11-16): this cue is recorded as kind
                 // "ack", so its own PlayFinished cannot move the window it
@@ -1596,6 +1599,7 @@ impl VoicePipeline {
                 fed_ms,
                 self_heard,
                 rms_dbfs,
+                snr_db,
                 lag_ms,
                 kws_tier,
                 wake_dur_ms,
@@ -1604,10 +1608,17 @@ impl VoicePipeline {
                 class,
                 provenance,
             } => {
-                if let Some(db) = rms_dbfs.and_then(crate::gateway::valid_db) {
+                let valid_rms = rms_dbfs.and_then(crate::gateway::valid_db);
+                let valid_snr = snr_db.filter(|v| v.is_finite() && (-60.0..=120.0).contains(v));
+                if valid_rms.is_some() || valid_snr.is_some() {
                     let mut levels = crate::lock_or_recover(&self.mic_levels, "voice.mic_levels");
                     let entry = levels.entry(device.clone()).or_default();
-                    entry.rms_dbfs = Some(db);
+                    if let Some(db) = valid_rms {
+                        entry.rms_dbfs = Some(db);
+                    }
+                    if let Some(snr) = valid_snr {
+                        entry.snr_db = Some(snr);
+                    }
                     entry.at_ms = id::now_ms();
                 }
                 let acoustics = WakeAcoustics {
@@ -2692,14 +2703,20 @@ impl VoicePipeline {
                     let s = crate::lock_or_recover(&self.settings, "voice.settings");
                     let eff = s.effective_for(device);
                     let kws_class = self.hub.kws_device_class(device);
-                    let (kws_threshold, kws_score) = s.effective_kws_for(device, kws_class);
+                    let hello_defaults = self.hub.hello_kws_defaults(device);
+                    let (kws_threshold, kws_score) =
+                        s.effective_kws_for_with_defaults(device, kws_class, hello_defaults);
                     let (base_threshold, base_score) = match kws_class {
-                        DeviceKwsClass::Android => {
-                            (default_android_kws_threshold(), default_android_kws_score())
-                        }
-                        DeviceKwsClass::Standard | DeviceKwsClass::Lx06 => {
-                            (default_kws_threshold(), default_kws_score())
-                        }
+                        DeviceKwsClass::Android => (
+                            hello_defaults
+                                .0
+                                .unwrap_or_else(default_android_kws_threshold),
+                            hello_defaults.1.unwrap_or_else(default_android_kws_score),
+                        ),
+                        DeviceKwsClass::Standard | DeviceKwsClass::Lx06 => (
+                            hello_defaults.0.unwrap_or_else(default_kws_threshold),
+                            hello_defaults.1.unwrap_or_else(default_kws_score),
+                        ),
                     };
                     eff.wake_words != default_wake_words()
                         || eff.retreat_words != default_retreat_words()

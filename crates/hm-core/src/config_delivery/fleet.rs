@@ -344,9 +344,31 @@ pub async fn accept_invitation(
     }).map_err(DeliveryError::internal)?
 }
 
-fn order_targets(targets: Vec<String>) -> Result<Vec<String>> {
+/// Resolve the optional canary node placed first in fleet rollout ordering
+/// (`P2-4`).
+///
+/// Controlled by `HM_FLEET_CANARY_NODE`:
+/// - Unset: defaults to `"dot2-d"` for backward compatibility.
+/// - `""` or `"none"` (case-insensitive): disables canary pinning and preserves
+///   caller order.
+/// - Any other non-empty node id: pins that node first when present in targets.
+fn fleet_canary_node() -> Option<String> {
+    match std::env::var("HM_FLEET_CANARY_NODE") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Err(_) => Some("dot2-d".to_string()),
+    }
+}
+
+fn order_targets_with_canary(targets: Vec<String>, canary: Option<&str>) -> Result<Vec<String>> {
     let mut seen = BTreeSet::new();
-    let mut has_dot2d = false;
+    let mut has_canary = false;
     let mut rest = Vec::new();
     for raw in targets {
         let id = raw.trim().to_string();
@@ -362,8 +384,8 @@ fn order_targets(targets: Vec<String>) -> Result<Vec<String>> {
                 format!("duplicate fleet target node_id: '{id}'"),
             ));
         }
-        if id == "dot2-d" {
-            has_dot2d = true;
+        if canary.is_some_and(|c| c == id) {
+            has_canary = true;
         } else {
             rest.push(id);
         }
@@ -375,11 +397,18 @@ fn order_targets(targets: Vec<String>) -> Result<Vec<String>> {
         ));
     }
     let mut ordered = Vec::with_capacity(seen.len());
-    if has_dot2d {
-        ordered.push("dot2-d".to_string());
+    if has_canary {
+        if let Some(c) = canary {
+            ordered.push(c.to_string());
+        }
     }
     ordered.extend(rest);
     Ok(ordered)
+}
+
+fn order_targets(targets: Vec<String>) -> Result<Vec<String>> {
+    let canary = fleet_canary_node();
+    order_targets_with_canary(targets, canary.as_deref())
 }
 
 fn resolve_targets(fleet: &FleetService, requested: Option<Vec<String>>) -> Result<Vec<String>> {
@@ -1294,4 +1323,26 @@ pub async fn rollback_fleet_target(
         "commit": commit_resp,
         "readback": rb,
     }))
+}
+
+#[cfg(test)]
+mod canary_tests {
+    use super::order_targets_with_canary;
+
+    #[test]
+    fn fleet_canary_ordering_is_configurable() {
+        let input = vec!["node-b".into(), "node-a".into(), "dot2-d".into()];
+        assert_eq!(
+            order_targets_with_canary(input.clone(), Some("dot2-d")).unwrap(),
+            vec!["dot2-d", "node-b", "node-a"]
+        );
+        assert_eq!(
+            order_targets_with_canary(input.clone(), Some("node-a")).unwrap(),
+            vec!["node-a", "node-b", "dot2-d"]
+        );
+        assert_eq!(
+            order_targets_with_canary(input, None).unwrap(),
+            vec!["node-b", "node-a", "dot2-d"]
+        );
+    }
 }

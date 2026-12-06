@@ -167,8 +167,8 @@ impl VoicePipeline {
         if !self.device_in_household_acoustic_domain(device) {
             return false;
         }
-        // ARB-08: require real measured NearEndPresence SNR (never `None`,
-        // because `DeviceEvent::Keyword` populates `rms_dbfs` with `snr_db=None`)
+        // ARB-08: require real measured SNR (from NearEndPresence or Keyword.snr_db;
+        // never `None` when a legacy gateway omits SNR on `DeviceEvent::Keyword`)
         // AND calibrated speech level above typical cross-room bleed (-32 dBFS).
         const STRONG_NEAR_END_DBFS: f32 = -32.0;
         const STRONG_NEAR_END_SNR_DB: f32 = 10.0;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR Apache-2.0
+
 use serde::{Deserialize, Serialize};
 
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -133,6 +135,14 @@ pub struct HelloDevice {
     /// v0.2.3: associated SSID when the device reports wifi capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wifi_ssid: Option<String>,
+    /// Optional hardware-calibrated KWS sensitivity defaults announced by the
+    /// gateway so new device families never need new `DeviceKwsClass` enum
+    /// variants in Core (`P2-4`). Explicit per-device overrides still take
+    /// precedence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_kws_threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_kws_score: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -472,6 +482,11 @@ pub enum GatewayFrame {
         /// firmware speaks the same protocol.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rms_dbfs: Option<f32>,
+        /// Optional measured speech-to-noise ratio (dB) over the wake phrase
+        /// (e.g. ESP32 AFE `rms_dbfs - noise_floor_dbfs`), used for wake
+        /// arbitration and fleet-bleed gating when `NearEndPresence` is absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snr_db: Option<f32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lag_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1225,6 +1240,7 @@ pub enum DeviceEvent {
         self_heard: bool,
         /// v0.2.9: acoustic evidence for the wake claim (see the frame).
         rms_dbfs: Option<f32>,
+        snr_db: Option<f32>,
         lag_ms: Option<u64>,
         kws_tier: Option<String>,
         wake_dur_ms: Option<u64>,

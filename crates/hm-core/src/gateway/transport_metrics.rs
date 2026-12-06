@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! O(1) lifetime gauges for actual transport tasks/futures and bounded outbound queues.
 
 use std::sync::{

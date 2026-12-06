@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "hm-core"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -800,6 +800,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "futures",
+ "getrandom 0.2.17",
  "libc",
  "md-5",
  "pinyin",
@@ -823,6 +824,7 @@ name = "hm-release"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "getrandom 0.2.17",
  "hm-release",
  "libc",
  "serde",

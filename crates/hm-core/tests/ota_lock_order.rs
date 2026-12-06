@@ -112,6 +112,8 @@ async fn apply_with_progress_echo_and_concurrent_status_polls_never_deadlocks() 
             capabilities: vec!["ota_self_install".into(), "play_stream".into()],
             audio_profile: "default".into(),
             wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
         }],
         aec_tail_ms: None,
         profile_version: None,
