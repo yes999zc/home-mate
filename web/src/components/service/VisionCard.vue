@@ -53,6 +53,7 @@ const { busy, message, tone, run } = useSave()
 const thinkingOptions = computed(() => [
   { value: 'disabled', label: t('thinkingDisabled') },
   { value: '', label: t('thinkingDefault') },
+  { value: 'enabled', label: t('thinkingEnabled') },
 ])
 
 function fromStatus(status: VisionStatus): Draft {

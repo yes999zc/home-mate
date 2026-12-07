@@ -25,10 +25,12 @@ pub(crate) struct PcmBlock {
 pub(crate) const COMPACT_MEDIA_MAX_RATE_HZ: u32 = 24_000;
 
 /// Compute the power-of-two decimation factor (`1`, `2`, `4`, ...) and output
-/// sample rate for a target gateway. Both local loopback speakers and healthy
-/// home LAN gateways pass `compact_link = false` and keep `(1, native_rate)`.
-pub(crate) fn select_media_decimation(native_rate: u32, compact_link: bool) -> (usize, u32) {
-    if !compact_link || native_rate <= COMPACT_MEDIA_MAX_RATE_HZ {
+/// sample rate for a target gateway. Local loopback / healthy LAN VOD playback
+/// passes `compact_media = false` and keeps `(1, native_rate)`, while
+/// constrained WAN/VPN links and live radio streams (`is_live`) pass
+/// `compact_media = true` to decimate `44.1 kHz -> 22.05 kHz` / `48 kHz -> 24 kHz`.
+pub(crate) fn select_media_decimation(native_rate: u32, compact_media: bool) -> (usize, u32) {
+    if !compact_media || native_rate <= COMPACT_MEDIA_MAX_RATE_HZ {
         return (1, native_rate);
     }
     let mut factor: usize = 1;

@@ -1222,8 +1222,19 @@ mod d0_source_tests {
             Some(GATEWAY_REMOTE_NOTSENT_LOWAT_BYTES),
             "configure_gateway_socket must apply 24 KiB TCP_NOTSENT_LOWAT on non-loopback sockets"
         );
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        assert_eq!(
+            crate::net::tcp_keepalive(&server_remote),
+            Some((
+                true,
+                crate::net::GATEWAY_REMOTE_KEEPALIVE_IDLE_SECS,
+                crate::net::GATEWAY_REMOTE_KEEPALIVE_INTERVAL_SECS,
+                crate::net::GATEWAY_REMOTE_KEEPALIVE_RETRIES,
+            )),
+            "configure_gateway_socket must enable SO_KEEPALIVE (30s/10s/3) on non-loopback sockets"
+        );
 
-        // 2. Loopback gateway socket: must enable TCP_NODELAY and leave TCP_NOTSENT_LOWAT at OS default.
+        // 2. Loopback gateway socket: must enable TCP_NODELAY and leave TCP_NOTSENT_LOWAT & SO_KEEPALIVE at OS default.
         let listener_lb = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_lb = listener_lb.local_addr().unwrap();
         let accept_lb = tokio::spawn(async move { listener_lb.accept().await.unwrap().0 });
@@ -1237,6 +1248,11 @@ mod d0_source_tests {
             crate::net::tcp_notsent_lowat(&server_lb),
             Some(GATEWAY_REMOTE_NOTSENT_LOWAT_BYTES),
             "configure_gateway_socket must leave loopback TCP_NOTSENT_LOWAT untouched"
+        );
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        assert!(
+            crate::net::tcp_keepalive(&server_lb).is_some_and(|(enabled, _, _, _)| !enabled),
+            "configure_gateway_socket must leave loopback SO_KEEPALIVE disabled"
         );
     }
 

@@ -34,6 +34,13 @@ pub(crate) const PLAYBACK_GAP_MIN_MS: u64 = 300;
 pub(crate) const PLAYBACK_LOW_LEAD_SHARE: f64 = 0.25;
 /// Per-gap events stop after this many in one session; the counters keep going.
 const PLAYBACK_GAP_EVENTS_MAX: u32 = 5;
+/// Target startup jitter cushion (seconds of output PCM) pre-accumulated
+/// before pushing chunk 0 for live radio streams (`Source::Radio`) so upstream
+/// burst intervals (~490 ms) do not immediately starve playback after start.
+pub(crate) const LIVE_JITTER_PREBUFFER_SECS: f64 = 1.6;
+/// Hard wall-clock cap on live startup jitter pre-buffering so a slow source
+/// never stalls startup or threatens the 8 s device-streaming budget.
+pub(crate) const LIVE_JITTER_PREBUFFER_MAX_WAIT_MS: u64 = 2_000;
 
 /// Contract v0.33: the playback-health counters one pump accumulates over a
 /// media session. They ride on every terminal event of that session, so a later
@@ -260,7 +267,7 @@ impl MusicRuntime {
         let native_rate = first.sample_rate;
         let is_loopback = self.hub.device_is_loopback(&device);
         let compact_link = !is_loopback && self.hub.device_prefers_compact_media(&device);
-        let (decimate_factor, rate) = select_media_decimation(native_rate, compact_link);
+        let (decimate_factor, rate) = select_media_decimation(native_rate, compact_link || is_live);
         // The device's `accepted` stage is an EVENT, not the terminal receipt:
         // the ticket resolves only on device_confirmed/failed/unknown, and a
         // song's device_confirmed arrives when the stream has DRAINED (minutes
@@ -336,8 +343,8 @@ impl MusicRuntime {
             json!({ "device": device, "play_id": play_id, "source": track.source.as_str(),
                     "id": track.id, "title": track.title, "sample_rate": rate,
                     "native_sample_rate": native_rate, "compact_link": compact_link,
-                    "start_ms": start_ms, "index": index, "tracks": tracks.len(),
-                    "repeat": repeat.as_str() }),
+                    "is_live": is_live, "start_ms": start_ms, "index": index,
+                    "tracks": tracks.len(), "repeat": repeat.as_str() }),
         );
 
         // Background: feed the decoder output at a bounded lead, stop when the
@@ -355,6 +362,7 @@ impl MusicRuntime {
                     rate,
                     decimate_factor,
                     is_loopback,
+                    is_live,
                     start_ms,
                     first,
                     rx,
@@ -458,6 +466,7 @@ impl MusicRuntime {
         rate: u32,
         decimate_factor: usize,
         is_loopback: bool,
+        is_live: bool,
         start_ms: u64,
         first: PcmBlock,
         mut rx: tokio::sync::mpsc::Receiver<PcmBlock>,
@@ -467,7 +476,7 @@ impl MusicRuntime {
     ) {
         use std::sync::atomic::Ordering;
         let chunk_samples = ((rate as f64 * PUSH_CHUNK_SECS) as usize).max(320);
-        let started = std::time::Instant::now();
+        let mut started = std::time::Instant::now();
         let mut last_progress = started;
         let mut health = PlayHealth::default();
         let mut gap_events = 0u32;
@@ -497,6 +506,57 @@ impl MusicRuntime {
         let mut ended = false;
         let total_ms = |pushed: u64| start_ms + pushed * 1000 / rate as u64;
 
+        // Live radio startup jitter cushion: accumulate ~1.6 s of decoded PCM
+        // (capped at 2.0 s so slow sources never stall) before releasing chunk 0
+        // and starting the wall-clock play-ahead timer.
+        let mut flush_prebuffered = false;
+        if is_live {
+            let target_samples =
+                ((rate as f64 * LIVE_JITTER_PREBUFFER_SECS) as usize).max(chunk_samples);
+            if let Some(PcmBlock { pcm, .. }) = first_block.take() {
+                decimated.clear();
+                decimator.push_into(&pcm, &mut decimated);
+                if skipped < to_skip {
+                    let drop = (to_skip - skipped).min(decimated.len() as u64) as usize;
+                    decimated.drain(..drop);
+                    skipped += drop as u64;
+                }
+                pending.extend_from_slice(&decimated);
+            }
+            let prebuf_deadline = tokio::time::Instant::now()
+                + Duration::from_millis(LIVE_JITTER_PREBUFFER_MAX_WAIT_MS);
+            while pending.len() < target_samples {
+                if cancel.load(Ordering::SeqCst) || !self.hub.play_active(&play_id) {
+                    break;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= prebuf_deadline {
+                    break;
+                }
+                let wait = (prebuf_deadline - now).min(Duration::from_millis(50));
+                tokio::select! {
+                    biased;
+                    b = rx.recv() => match b {
+                        Some(PcmBlock { pcm, .. }) => {
+                            decimated.clear();
+                            decimator.push_into(&pcm, &mut decimated);
+                            if skipped < to_skip {
+                                let drop = (to_skip - skipped).min(decimated.len() as u64) as usize;
+                                decimated.drain(..drop);
+                                skipped += drop as u64;
+                            }
+                            pending.extend_from_slice(&decimated);
+                        }
+                        None => break,
+                    },
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+            started = std::time::Instant::now();
+            last_progress = started;
+            flush_prebuffered = !pending.is_empty();
+        }
+
         loop {
             let cancelled = cancel.load(Ordering::SeqCst);
             if cancelled || !self.hub.play_active(&play_id) {
@@ -522,21 +582,28 @@ impl MusicRuntime {
             // can be true while decoded blocks are still buffered in `rx`).
             enum Step {
                 Block(PcmBlock),
+                Prebuffered,
                 Idle,
                 Done,
             }
-            let step = match first_block.take() {
-                Some(b) => Step::Block(b),
-                None => tokio::select! {
-                    biased;
-                    b = rx.recv() => match b {
-                        Some(b) => Step::Block(b),
-                        None => Step::Done,
+            let step = if flush_prebuffered {
+                flush_prebuffered = false;
+                Step::Prebuffered
+            } else {
+                match first_block.take() {
+                    Some(b) => Step::Block(b),
+                    None => tokio::select! {
+                        biased;
+                        b = rx.recv() => match b {
+                            Some(b) => Step::Block(b),
+                            None => Step::Done,
+                        },
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => Step::Idle,
                     },
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => Step::Idle,
-                },
+                }
             };
             let pcm = match step {
+                Step::Prebuffered => None,
                 Step::Block(PcmBlock { pcm, .. }) => {
                     // The channel was empty until now, so this is time the
                     // source/decoder delivered nothing (backpressure waits never
@@ -555,7 +622,7 @@ impl MusicRuntime {
                             );
                         }
                     }
-                    pcm
+                    Some(pcm)
                 }
                 Step::Idle => {
                     let idle_ms = last_progress.elapsed().as_millis() as u64;
@@ -700,20 +767,22 @@ impl MusicRuntime {
                     return;
                 }
             };
-            decimated.clear();
-            decimator.push_into(&pcm, &mut decimated);
-            if decimated.is_empty() {
-                continue;
-            }
-            if skipped < to_skip {
-                let drop = (to_skip - skipped).min(decimated.len() as u64) as usize;
-                decimated.drain(..drop);
-                skipped += drop as u64;
+            if let Some(pcm) = pcm {
+                decimated.clear();
+                decimator.push_into(&pcm, &mut decimated);
                 if decimated.is_empty() {
                     continue;
                 }
+                if skipped < to_skip {
+                    let drop = (to_skip - skipped).min(decimated.len() as u64) as usize;
+                    decimated.drain(..drop);
+                    skipped += drop as u64;
+                    if decimated.is_empty() {
+                        continue;
+                    }
+                }
+                pending.extend_from_slice(&decimated);
             }
-            pending.extend_from_slice(&decimated);
             while pending.len() >= chunk_samples {
                 if cancel.load(Ordering::SeqCst) || !self.hub.play_active(&play_id) {
                     break;
@@ -1690,6 +1759,27 @@ impl MusicRuntime {
     /// (`Source::Radio`, C-003) so pause/resume (always re-opening the live
     /// stream from `start_ms = 0`) and `"下一首"` / `"换个台"` across candidate
     /// stations work seamlessly.
+    /// Best-effort append of additional tracks (e.g. background `/v1/stations`
+    /// warm-up after a cold `radio.play`) behind the currently playing session
+    /// identified by `(device, play_id)`.
+    pub(crate) fn append_queue_tracks(&self, device: &str, play_id: &str, extra: Vec<Track>) {
+        if extra.is_empty() {
+            return;
+        }
+        let mut m = crate::lock_or_recover(&self.media, "music.media");
+        let Some(session) = m.get_mut(device) else {
+            return;
+        };
+        if session.play_id.as_deref() != Some(play_id) {
+            return;
+        }
+        for track in extra {
+            if !session.tracks.iter().any(|t| t.id == track.id) {
+                session.tracks.push(track);
+            }
+        }
+    }
+
     pub(crate) async fn start_radio(
         self: &Arc<Self>,
         device: String,

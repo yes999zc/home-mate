@@ -265,7 +265,19 @@ impl VoicePipeline {
     /// peer (via `last_arbitration`, an in-flight `WINDOW_MS` round, or
     /// `Arbiter`'s sliding window of recent peer claims), or if the spotter
     /// (`Keyword` wake) already fired within `REFLEX_DEDUPE_MS`.
+    #[cfg(test)]
     pub(super) async fn admit_asr_wake(&self, device: &str, wake: &str, text: &str) -> bool {
+        self.admit_asr_wake_with_hint(device, wake, text, None)
+            .await
+    }
+
+    pub(super) async fn admit_asr_wake_with_hint(
+        &self,
+        device: &str,
+        wake: &str,
+        text: &str,
+        heard_hint: Option<input::AsrWakeClaimHint>,
+    ) -> bool {
         let arbitration = crate::lock_or_recover(&self.settings, "voice.settings")
             .effective_for(device)
             .wake_arbitration;
@@ -290,13 +302,30 @@ impl VoicePipeline {
                 })
             };
             if !recently_won {
-                let local = self
-                    .arbiter
-                    .passive_presence_for(device)
-                    .unwrap_or_else(|| {
-                        self.build_claim(device, id::now_ms() as i64, None, "")
-                            .with_passive_wake_capable(Some(true))
-                    });
+                let local = match heard_hint {
+                    // KWS hit was captured when `mid_segment_wake_trigger` armed
+                    // `asr_verify`: anchor arbitration on that exact `(heard_ms, rms_dbfs)`
+                    // even when `rms_dbfs == None` (legacy gateway) rather than ASR completion time.
+                    Some(input::AsrWakeClaimHint::Kws { heard_ms, rms_dbfs }) => self
+                        .build_claim(device, heard_ms, rms_dbfs, "")
+                        .with_passive_wake_capable(Some(true)),
+                    // No KWS hit on this segment: prefer fresh passive presence,
+                    // falling back to segment onset `start_ms` (never `id::now_ms()`).
+                    Some(input::AsrWakeClaimHint::SegmentStart(segment_start_ms)) => self
+                        .arbiter
+                        .passive_presence_for(device)
+                        .unwrap_or_else(|| {
+                            self.build_claim(device, segment_start_ms, None, "")
+                                .with_passive_wake_capable(Some(true))
+                        }),
+                    None => self
+                        .arbiter
+                        .passive_presence_for(device)
+                        .unwrap_or_else(|| {
+                            self.build_claim(device, id::now_ms() as i64, None, "")
+                                .with_passive_wake_capable(Some(true))
+                        }),
+                };
                 let all = if self.arbiter.peer_count() > 0
                     || self.online_household_acoustic_device_count() > 1
                 {
@@ -1342,19 +1371,31 @@ impl VoicePipeline {
                                     .effective_for(device)
                                     .proactive_asr_wake;
                             let mut asr_verify_armed = false;
+                            let effective_ts = if ts == 0 { id::now_ms() } else { ts };
+                            let kws_heard_ms =
+                                effective_ts.saturating_sub(lag_ms.unwrap_or(0).min(600)) as i64;
                             if let Some(st) =
                                 crate::lock_or_recover(&self.states, "voice.states").get_mut(device)
                             {
                                 st.keyword_ignored += 1;
                                 st.mic_counters.kws_suspect_dropped += 1;
+                                let valid_input = st
+                                    .input
+                                    .as_ref()
+                                    .is_some_and(|i| i.valid(st) && !i.recognizing);
                                 let can_arm = !proactive
-                                    && st.input.as_ref().is_some_and(|i| {
-                                        i.valid(st) && !i.recognizing && i.eligibility == "pending"
-                                    });
-                                if can_arm {
+                                    && valid_input
+                                    && st
+                                        .input
+                                        .as_ref()
+                                        .is_some_and(|i| i.eligibility == "pending");
+                                if valid_input {
                                     if let Some(i) = st.input.as_mut() {
-                                        i.eligibility = "asr_verify";
-                                        asr_verify_armed = true;
+                                        i.kws_verify_claim = Some((kws_heard_ms, rms_dbfs));
+                                        if can_arm {
+                                            i.eligibility = "asr_verify";
+                                            asr_verify_armed = true;
+                                        }
                                     }
                                 }
                             }

@@ -45,6 +45,7 @@ export default {
   thinkingMode: 'Thinking mode',
   thinkingDisabled: 'off (fast, recommended)',
   thinkingDefault: 'default (adaptive)',
+  thinkingEnabled: 'on (slow, deep thinking)',
   asrLanguage: 'ASR language',
   asrLanguageAuto: 'Auto-detect (recommended)',
   asrLanguageZh: 'Chinese (zh)',

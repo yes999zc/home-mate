@@ -226,11 +226,15 @@ Object.assign(globalThis, {
   assert.ok(text(root).includes(t('searchStateReady')))
   assert.ok(text(root).includes(t('apiKeySet')))
 
-  // Save with blank api_key omits `api_key` from PUT payload and supports switching thinking to '' (default).
+  // Save with blank api_key omits `api_key` from PUT payload and supports switching thinking to '' and 'enabled'.
   calls = []
   const textInputs2 = all(root).filter((n) => n.tag === 'input' && n.type === 'text')
   const thinkingSelect = all(root).find((n) => n.tag === 'select')
   assert.ok(thinkingSelect, 'VisionCard must render thinking mode <select>')
+  const optionValues = all(thinkingSelect)
+    .filter((n) => n.tag === 'option')
+    .map((n) => n.props.value)
+  assert.deepEqual(optionValues, ['disabled', '', 'enabled'])
   edit(textInputs2[1], 'gpt-4o-mini')
   edit(thinkingSelect, '')
   await flush()
@@ -241,6 +245,15 @@ Object.assign(globalThis, {
   assert.equal(Object.hasOwn(put2.body, 'api_key'), false, 'blank apiKey must omit api_key')
   assert.equal(put2.body.model, 'gpt-4o-mini')
   assert.equal(put2.body.thinking, '')
+
+  calls = []
+  edit(thinkingSelect, 'enabled')
+  await flush()
+  await button(root, t('visionSave')).props.onClick()
+  await flush()
+  const put2b = calls.find((c) => c.method === 'PUT')
+  assert.ok(put2b)
+  assert.equal(put2b.body.thinking, 'enabled')
 
   // Dirty draft protection: failed Reload must preserve dirty draft (no stale clobber).
   let failGet = true

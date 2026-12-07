@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.content.res.AssetManager;
+import android.net.wifi.WifiManager;
 import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
@@ -70,6 +71,7 @@ public final class CoreHostService extends Service {
 
     private CoreConfig config;
     private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
     private final Object lifecycleLock = new Object();
     private long supervisorGeneration = 0L;
     private volatile boolean supervisorRunning = false;
@@ -668,6 +670,7 @@ public final class CoreHostService extends Service {
         }
     }
 
+    @SuppressWarnings("deprecation")
     private void acquireWakeLockIfNeeded() {
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -675,6 +678,18 @@ public final class CoreHostService extends Service {
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HomeMateCore::HostLock");
                 wakeLock.setReferenceCounted(false);
                 wakeLock.acquire();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Context appCtx = getApplicationContext();
+            WifiManager wm = appCtx != null
+                    ? (WifiManager) appCtx.getSystemService(Context.WIFI_SERVICE)
+                    : null;
+            if (wm != null && wifiLock == null) {
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "HomeMateCore::WifiLock");
+                wifiLock.setReferenceCounted(false);
+                wifiLock.acquire();
             }
         } catch (Throwable ignored) {
         }
@@ -689,6 +704,15 @@ public final class CoreHostService extends Service {
             } catch (Throwable ignored) {
             }
             wakeLock = null;
+        }
+        if (wifiLock != null) {
+            try {
+                if (wifiLock.isHeld()) {
+                    wifiLock.release();
+                }
+            } catch (Throwable ignored) {
+            }
+            wifiLock = null;
         }
     }
 

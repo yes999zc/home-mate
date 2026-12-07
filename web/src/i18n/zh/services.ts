@@ -45,6 +45,7 @@ export default {
   thinkingMode: '思考模式',
   thinkingDisabled: '关闭（快，推荐）',
   thinkingDefault: '默认（自适应）',
+  thinkingEnabled: '开启（慢，深度思考）',
   asrLanguage: '识别语言',
   asrLanguageAuto: '自动检测（中/英双语推荐）',
   asrLanguageZh: '中文 (zh)',

@@ -847,3 +847,198 @@ async fn remote_pump_bounds_media_queue_under_stall_and_latches_congestion_per_p
         "healthy sibling LAN peer must keep native Hi-Fi untouched"
     );
 }
+
+#[tokio::test]
+async fn live_radio_decimates_on_loopback_and_prebuffers_before_first_chunk() {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // Build a 44.1 kHz 2.5 s WAV body streamed in 400 ms bursts (500 ms interval)
+    // to verify BOTH: (a) Source::Radio decimates 44.1 kHz -> 22.05 kHz on loopback,
+    // and (b) pump pre-buffers ~1.6 s before pushing PlayChunk seq 0.
+    let rate = 44_100u32;
+    let total_samples = (rate as usize) * 5 / 2; // 2.5 s
+    let data_bytes = (total_samples * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    wav.resize(44 + data_bytes as usize, 0);
+
+    let wav_arc = Arc::new(wav);
+    let wav_for_srv = wav_arc.clone();
+    let app = axum::Router::new().route(
+        "/live.wav",
+        axum::routing::get(move || {
+            let data = wav_for_srv.clone();
+            async move {
+                let (tx, rx) =
+                    tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+                tokio::spawn(async move {
+                    // Header + 0.5 s initial chunk immediately, then 0.5 s every 150 ms.
+                    let slice_bytes = (44_100 * 2) / 2; // 0.5 s
+                    let mut off = 0usize;
+                    let first_end = (44 + slice_bytes).min(data.len());
+                    let _ = tx
+                        .send(Ok(bytes::Bytes::copy_from_slice(&data[off..first_end])))
+                        .await;
+                    off = first_end;
+                    while off < data.len() {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let end = (off + slice_bytes).min(data.len());
+                        if tx
+                            .send(Ok(bytes::Bytes::copy_from_slice(&data[off..end])))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        off = end;
+                    }
+                });
+                let body = axum::body::Body::from_stream(futures::stream::unfold(
+                    rx,
+                    |mut rx| async move { rx.recv().await.map(|item| (item, rx)) },
+                ));
+                ([(axum::http::header::CONTENT_TYPE, "audio/wav")], body)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+    let hub = crate::gateway::DeviceHub::new();
+    let rt = MusicRuntime::new(store, hub.clone());
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let srv_hub = hub.clone();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = gw_listener.accept().await {
+            let _ = srv_hub.serve_connection(stream).await;
+        }
+    });
+    let gw = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
+    let (rd, mut wr) = gw.into_split();
+    let hello = crate::gateway::GatewayFrame::Hello {
+        protocol: 2,
+        min_protocol: 0,
+        supported_versions: vec![0, 2],
+        gateway: "r1-loopback".into(),
+        gateway_version: "2.6.3".into(),
+        devices: vec![crate::gateway::HelloDevice {
+            stable_id: "r1-live-test".into(),
+            model: "phicomm-r1".into(),
+            firmware: None,
+            capabilities: vec!["audio_out".into(), "play_stream".into()],
+            audio_profile: String::new(),
+            wifi_ssid: None,
+            default_kws_threshold: None,
+            default_kws_score: None,
+        }],
+        aec_tail_ms: None,
+        profile_version: None,
+        auth_token: None,
+    };
+    let mut line = serde_json::to_string(&hello).unwrap();
+    line.push('\n');
+    wr.write_all(line.as_bytes()).await.unwrap();
+
+    let seen_rate = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen_rate_ref = seen_rate.clone();
+    let begin_at = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    let begin_at_ref = begin_at.clone();
+    let first_chunk_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let first_chunk_delay_ref = first_chunk_delay_ms.clone();
+
+    let _gw_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(rd).lines();
+        while let Ok(Some(l)) = lines.next_line().await {
+            let Ok(frame) = serde_json::from_str::<crate::gateway::CoreFrame>(&l) else {
+                continue;
+            };
+            match frame {
+                crate::gateway::CoreFrame::PlayBegin { task_id, audio, .. } => {
+                    seen_rate_ref.store(audio.sample_rate, Ordering::SeqCst);
+                    *begin_at_ref.lock().unwrap() = Some(std::time::Instant::now());
+                    let ack = crate::gateway::GatewayFrame::PlayReceipt {
+                        task_id,
+                        stage: "accepted".into(),
+                        detail: None,
+                        ts: 1,
+                    };
+                    let mut out = serde_json::to_string(&ack).unwrap();
+                    out.push('\n');
+                    let _ = wr.write_all(out.as_bytes()).await;
+                }
+                crate::gateway::CoreFrame::PlayChunk { task_id, seq, .. } if seq == 0 => {
+                    if let Some(t0) = *begin_at_ref.lock().unwrap() {
+                        first_chunk_delay_ref
+                            .store(t0.elapsed().as_millis() as u64, Ordering::SeqCst);
+                    }
+                    let ack = crate::gateway::GatewayFrame::PlayReceipt {
+                        task_id,
+                        stage: "streaming".into(),
+                        detail: Some("ok".into()),
+                        ts: 2,
+                    };
+                    let mut out = serde_json::to_string(&ack).unwrap();
+                    out.push('\n');
+                    let _ = wr.write_all(out.as_bytes()).await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    for _ in 0..50 {
+        if hub.primary_audio_out().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{addr}/live.wav"))
+        .send()
+        .await
+        .unwrap();
+    let track = Track {
+        source: Source::Radio,
+        id: "live-44k".into(),
+        title: "Live FM".into(),
+        artist: "radio".into(),
+        binding: "test".into(),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let ctx = crate::tool::ToolCtx::new("T-live", "C-live", cancel.clone());
+    let (play_id, _, _) = rt
+        .start("r1-live-test".into(), vec![track], 0, 0, resp, &ctx)
+        .await
+        .unwrap();
+    cancel.store(true, Ordering::SeqCst);
+    let _ = hub.stop(&play_id);
+
+    assert_eq!(
+        seen_rate.load(Ordering::SeqCst),
+        22_050,
+        "live Source::Radio must decimate 44.1 kHz -> 22.05 kHz even on loopback"
+    );
+    // 1.6 s requires 4 bursts (initial 0.5 s + 3 x 150 ms = ~450 ms) before seq=0 is pushed.
+    assert!(
+        first_chunk_delay_ms.load(Ordering::SeqCst) >= 350,
+        "live Source::Radio pump must accumulate startup jitter cushion before pushing chunk 0, observed {} ms",
+        first_chunk_delay_ms.load(Ordering::SeqCst)
+    );
+}

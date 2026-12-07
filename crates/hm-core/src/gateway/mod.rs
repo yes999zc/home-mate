@@ -67,29 +67,15 @@ pub use stop::{StopOutcome, StopSubmission};
 /// packet micro-bursts into high-RTT wireless/cellular queues, while keeping
 /// `Control` / `Voice` preemption granular and memory bounded on 128 MB nodes.
 const OUTBOUND_WRITER_BATCH_BYTES: usize = 16 * 1024;
-/// Kernel unsent-queue low-water mark (`24 KiB`) for non-loopback gateway
-/// sockets (`TCP_NOTSENT_LOWAT`). Keeps bulk `Media` chunks in user space
-/// instead of packing 200 KiB+ into kernel `SO_SNDBUF` ahead of `Voice` TTS
-/// preemption (`#297`), while leaving `SO_SNDBUF` / BDP / LAN Hi-Fi untouched.
-const GATEWAY_REMOTE_NOTSENT_LOWAT_BYTES: u32 = 24 * 1024;
+#[cfg(test)]
+use crate::net::GATEWAY_REMOTE_NOTSENT_LOWAT_BYTES;
 /// Reclaim scratch buffer capacity after an unusually large single frame
 /// (e.g. a one-shot WAV `Play` payload) so embedded nodes do not pin RAM.
 const OUTBOUND_WRITER_MAX_RETAINED_CAP: usize = 64 * 1024;
 
 impl DeviceHub {
-    /// Disable Nagle's algorithm on accepted gateway sockets so 40 ms audio
-    /// chunks and control frames never stall waiting on TCP Delayed ACK over
-    /// Wi-Fi or Tailscale links, and apply `TCP_NOTSENT_LOWAT` on non-loopback
-    /// sockets so kernel send queues never trap `Voice` TTS behind bulk media.
     fn configure_gateway_socket(stream: &TcpStream, peer_addr: Option<std::net::SocketAddr>) {
-        if let Err(err) = stream.set_nodelay(true) {
-            tracing::debug!(error = %err, "failed to enable TCP_NODELAY on gateway socket");
-        }
-        if peer_addr.is_some_and(|p| !crate::net::is_loopback_ip(p.ip()))
-            && !crate::net::set_tcp_notsent_lowat(stream, GATEWAY_REMOTE_NOTSENT_LOWAT_BYTES)
-        {
-            tracing::debug!("TCP_NOTSENT_LOWAT unsupported or declined on remote gateway socket");
-        }
+        crate::net::configure_gateway_socket(stream, peer_addr);
     }
 
     /// Append a single `\n`-terminated JSON frame into `batch`, rolling back any
@@ -1593,15 +1579,13 @@ impl DeviceHub {
         self.retire_camera_waiters(generation);
     }
 
-    /// Route one gateway frame: freshness check on events, receipt matching
-    /// for play/stop/volume, state updates for mode reports.
     fn handle_frame(&self, generation: u64, frame: GatewayFrame) {
-        let mut post = camera::PostFrameAction::None;
+        let mut post = Vec::new();
         {
             let mut st = self.lock_state();
             self.handle_frame_locked(&mut st, generation, frame, &mut post);
         }
-        post.execute(self);
+        camera::PostFrameAction::execute_all(post, self);
     }
 
     fn handle_frame_locked(
@@ -1609,7 +1593,7 @@ impl DeviceHub {
         st: &mut HubState,
         generation: u64,
         frame: GatewayFrame,
-        post: &mut camera::PostFrameAction,
+        post: &mut Vec<camera::PostFrameAction>,
     ) {
         // Monotonic ARRIVAL sequence, not a wall-clock millisecond: a report
         // that arrived before a management command must never be able to
@@ -2366,7 +2350,7 @@ impl DeviceHub {
                                     }
                                     st.cleanup_connection_resources(old_gen);
                                     st.refresh_summary_fields();
-                                    *post = camera::PostFrameAction::RetireCameraConn(old_gen);
+                                    post.push(camera::PostFrameAction::RetireCameraConn(old_gen));
                                 } else {
                                     // Evict active plays / stop waiters belonging to the
                                     // reclaimed `(old_gen, device)` while keeping sibling
@@ -2390,10 +2374,10 @@ impl DeviceHub {
                                         st.active_plays.remove(&pid);
                                         st.retired_plays.insert(pid);
                                     }
-                                    *post = camera::PostFrameAction::RetireCameraDevice {
+                                    post.push(camera::PostFrameAction::RetireCameraDevice {
                                         generation: old_gen,
                                         device: device.clone(),
-                                    };
+                                    });
                                 }
                             }
                         }
@@ -2471,10 +2455,10 @@ impl DeviceHub {
                     }
                 }
                 if !online {
-                    *post = camera::PostFrameAction::RetireCameraDevice {
+                    post.push(camera::PostFrameAction::RetireCameraDevice {
                         generation,
                         device: device.clone(),
-                    };
+                    });
                 }
                 // Existing descriptor-backed hot join is registration on this
                 // connection. Diagnostics attach only after it was accepted.
@@ -2912,9 +2896,11 @@ impl DeviceHub {
                 error,
                 ts_ms,
             } => {
-                *post = Self::on_camera_frame(
+                if let Some(action) = Self::on_camera_frame(
                     st, generation, task_id, device, format, width, height, image_b64, error, ts_ms,
-                );
+                ) {
+                    post.push(action);
+                }
             }
         }
     }

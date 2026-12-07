@@ -723,7 +723,7 @@ impl VoicePipeline {
         if !self.accept_context_transcript(&t.device, t.input_id) {
             return;
         }
-        let (leased_session, mut frozen_context, input_generation) = if t.leased {
+        let (leased_session, mut frozen_context, input_generation, wake_claim_hint) = if t.leased {
             let Some(lease) = self.consume_input(&t.device, t.input_id) else {
                 self.note(
                     "mic_input_result_rejected",
@@ -738,7 +738,13 @@ impl VoicePipeline {
             {
                 st.mic_counters.asr_inflight = st.mic_counters.asr_inflight.saturating_sub(1);
             }
-            (false, None, 0)
+            let fallback_start_ms = id::now_ms().saturating_sub(t.duration_ms) as i64;
+            (
+                false,
+                None,
+                0,
+                input::AsrWakeClaimHint::SegmentStart(fallback_start_ms),
+            )
         };
         let usable = matches!(&t.result, Ok(text) if crate::mic::has_speech_chars(text));
         if !usable {
@@ -1333,7 +1339,10 @@ impl VoicePipeline {
             if let Some(span) = mic::wake_span_near(&text, w) {
                 #[cfg(test)]
                 self.pause_input_handoff("fallback").await;
-                if !self.admit_asr_wake(&t.device, w, &text).await {
+                if !self
+                    .admit_asr_wake_with_hint(&t.device, w, &text, Some(wake_claim_hint))
+                    .await
+                {
                     return;
                 }
                 let prologue = text[..span.0].trim().to_string();

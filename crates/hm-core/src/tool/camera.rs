@@ -106,10 +106,20 @@ fn extract_chat_completion_text(body: &[u8]) -> Result<String, VisionError> {
             false,
         )
     })?;
-    let content = v
+    let choice0 = v
         .get("choices")
         .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
+        .and_then(|arr| arr.first());
+    let finish_length = choice0
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str)
+        == Some("length");
+    let has_reasoning = choice0
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("reasoning_content"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let content = choice0
         .and_then(|c| c.get("message"))
         .and_then(|m| m.get("content"))
         .ok_or_else(|| {
@@ -139,6 +149,12 @@ fn extract_chat_completion_text(body: &[u8]) -> Result<String, VisionError> {
             }
         }
         buf.join(" ")
+    } else if content.is_null() && finish_length && has_reasoning {
+        return Err(VisionError::new(
+            VISION_EMPTY,
+            "视觉模型思考耗尽了输出上限，建议在「视觉模型」设置中关闭思考模式",
+            false,
+        ));
     } else {
         return Err(VisionError::new(
             VISION_PARSE,
@@ -149,19 +165,6 @@ fn extract_chat_completion_text(body: &[u8]) -> Result<String, VisionError> {
 
     let cleaned = truncate_chars(&clean_text(&raw), MAX_VISION_ANSWER_CHARS);
     if cleaned.is_empty() {
-        let choice0 = v
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first());
-        let finish_length = choice0
-            .and_then(|c| c.get("finish_reason"))
-            .and_then(Value::as_str)
-            == Some("length");
-        let has_reasoning = choice0
-            .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("reasoning_content"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
         let detail = if finish_length && has_reasoning {
             "视觉模型思考耗尽了输出上限，建议在「视觉模型」设置中关闭思考模式"
         } else {
@@ -888,11 +891,24 @@ mod tests {
             assert_eq!(err.code, expected_code);
         }
 
-        // Reasoning-exhausted empty content returns VISION_EMPTY with actionable hint.
-        let exhausted = br#"{"choices":[{"finish_reason":"length","message":{"content":"","reasoning_content":"let me think..."}}]}"#;
-        let err_exhausted = extract_chat_completion_text(exhausted).unwrap_err();
-        assert_eq!(err_exhausted.code, VISION_EMPTY);
-        assert!(err_exhausted.detail.contains("思考"));
+        // Reasoning-exhausted empty/null content returns VISION_EMPTY with actionable hint.
+        for exhausted in [
+            br#"{"choices":[{"finish_reason":"length","message":{"content":"","reasoning_content":"let me think..."}}]}"#.as_slice(),
+            br#"{"choices":[{"finish_reason":"length","message":{"content":null,"reasoning_content":"let me think..."}}]}"#.as_slice(),
+        ] {
+            let err_exhausted = extract_chat_completion_text(exhausted).unwrap_err();
+            assert_eq!(err_exhausted.code, VISION_EMPTY);
+            assert!(err_exhausted.detail.contains("思考"));
+        }
+        // Unexpected null content without finish_reason=="length" + reasoning_content stays VISION_PARSE.
+        let unexpected_null =
+            br#"{"choices":[{"finish_reason":"stop","message":{"content":null}}]}"#;
+        assert_eq!(
+            extract_chat_completion_text(unexpected_null)
+                .unwrap_err()
+                .code,
+            VISION_PARSE
+        );
     }
 
     #[tokio::test]

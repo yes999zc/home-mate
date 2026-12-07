@@ -40,6 +40,7 @@ pub struct StoryCandidate {
 
 const STORY_META_CACHE_CAP: usize = 512;
 const RADIO_TITLE_CACHE_CAP: usize = 512;
+const RADIO_STATIONS_CACHE_TTL: Duration = Duration::from_secs(600);
 const RECENT_SCOPE_CACHE_CAP: usize = 32;
 const UNPLAYABLE_CACHE_CAP: usize = 256;
 
@@ -122,6 +123,7 @@ impl BoundedSet {
 }
 
 type EpisodeListCache = Arc<Mutex<BoundedMap<Vec<(String, String)>>>>;
+type RadioStationsCache = Arc<Mutex<Option<(String, std::time::Instant, Vec<(String, String)>)>>>;
 
 #[derive(Clone)]
 pub struct PersonalMediaRuntime {
@@ -132,6 +134,7 @@ pub struct PersonalMediaRuntime {
     /// Bounded FIFO cache of `id -> (title, kind)` so titles and kinds evict in lockstep.
     story_meta: Arc<Mutex<BoundedMap<(String, String)>>>,
     radio_titles: Arc<Mutex<BoundedMap<String>>>,
+    radio_stations_cache: RadioStationsCache,
     recent_search: Arc<Mutex<BoundedMap<Vec<StoryCandidate>>>>,
     recent_episodes: EpisodeListCache,
     unplayable: Arc<Mutex<BoundedSet>>,
@@ -163,10 +166,68 @@ impl PersonalMediaRuntime {
             client,
             story_meta: Arc::new(Mutex::new(BoundedMap::new(STORY_META_CACHE_CAP))),
             radio_titles: Arc::new(Mutex::new(BoundedMap::new(RADIO_TITLE_CACHE_CAP))),
+            radio_stations_cache: Arc::new(Mutex::new(None)),
             recent_search: Arc::new(Mutex::new(BoundedMap::new(RECENT_SCOPE_CACHE_CAP))),
             recent_episodes: Arc::new(Mutex::new(BoundedMap::new(RECENT_SCOPE_CACHE_CAP))),
             unplayable: Arc::new(Mutex::new(BoundedSet::new(UNPLAYABLE_CACHE_CAP))),
         }
+    }
+
+    fn cached_radio_stations(&self, binding: &str) -> Option<Vec<(String, String)>> {
+        let guard = crate::lock_or_recover(&self.radio_stations_cache, "radio.stations_cache");
+        guard
+            .as_ref()
+            .filter(|(b, at, _)| b == binding && at.elapsed() < RADIO_STATIONS_CACHE_TTL)
+            .map(|(_, _, list)| list.clone())
+    }
+
+    fn store_radio_stations(&self, binding: &str, payload: &Value) -> Vec<(String, String)> {
+        let mut parsed: Vec<(String, String)> = Vec::new();
+        if let Some(arr) = payload["stations"].as_array() {
+            let mut rest: Vec<&Value> = arr
+                .iter()
+                .filter(|i| i["enabled"].as_bool().unwrap_or(true))
+                .collect();
+            rest.sort_by_key(|i| !i["favorite"].as_bool().unwrap_or(false));
+            for item in rest {
+                let Some(id) = item["id"].as_str().filter(|s| valid_path_segment(s)) else {
+                    continue;
+                };
+                if parsed.iter().any(|(existing, _)| existing == id) {
+                    continue;
+                }
+                let title = item["title"]
+                    .as_str()
+                    .or_else(|| item["name"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id)
+                    .to_string();
+                parsed.push((id.to_string(), title));
+            }
+        }
+        let mut guard = crate::lock_or_recover(&self.radio_stations_cache, "radio.stations_cache");
+        *guard = Some((
+            binding.to_string(),
+            std::time::Instant::now(),
+            parsed.clone(),
+        ));
+        parsed
+    }
+
+    fn build_radio_tracks_from_list(
+        stations: &[(String, String)],
+        binding: &str,
+    ) -> Vec<crate::tool::music::Track> {
+        stations
+            .iter()
+            .map(|(id, title)| crate::tool::music::Track {
+                source: crate::tool::music::Source::Radio,
+                id: id.clone(),
+                title: title.clone(),
+                artist: "radio".into(),
+                binding: binding.to_string(),
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -1183,41 +1244,47 @@ impl Tool for RadioPlayTool {
             return ToolResult::failed("RADIO_NOT_FOUND", "no matching radio station found", false);
         }
         // "下一首" / "换个台" walks this queue and never re-searches, so a
-        // single chosen station must not be the whole queue: append the other
-        // stations (best effort) behind it.
-        if let Ok(v) = self
-            .rt
-            .get_json(&cfg, tok.as_deref(), "/v1/stations", &[])
-            .await
-        {
-            if let Some(arr) = v["stations"].as_array() {
-                let mut rest: Vec<&Value> = arr
-                    .iter()
-                    .filter(|i| i["enabled"].as_bool().unwrap_or(true))
-                    .collect();
-                rest.sort_by_key(|i| !i["favorite"].as_bool().unwrap_or(false));
-                for item in rest {
-                    let Some(id) = item["id"].as_str().filter(|s| valid_path_segment(s)) else {
-                        continue;
-                    };
-                    if tracks.iter().any(|t| t.id == id) {
-                        continue;
-                    }
-                    let title = item["title"]
-                        .as_str()
-                        .or_else(|| item["name"].as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(id)
-                        .to_string();
-                    tracks.push(crate::tool::music::Track {
-                        source: crate::tool::music::Source::Radio,
-                        id: id.to_string(),
-                        title,
-                        artist: "radio".into(),
-                        binding: binding.clone(),
-                    });
+        // single chosen station must not be the whole queue. Use the 10-minute
+        // in-memory station list cache when warm; on a cold cache, fetch
+        // `/v1/stations` asynchronously in the background so playback never
+        // blocks serially on the station directory before opening the stream.
+        let mut bg_queue_target: Option<Arc<Mutex<Option<(String, String)>>>> = None;
+        if let Some(cached) = self.rt.cached_radio_stations(&binding) {
+            for (id, title) in cached {
+                if tracks.iter().any(|t| t.id == id) {
+                    continue;
                 }
+                tracks.push(crate::tool::music::Track {
+                    source: crate::tool::music::Source::Radio,
+                    id,
+                    title,
+                    artist: "radio".into(),
+                    binding: binding.clone(),
+                });
             }
+        } else if let Some(music_bg) = self.rt.music.clone() {
+            let target_slot: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+            bg_queue_target = Some(target_slot.clone());
+            let rt_bg = self.rt.clone();
+            let cfg_bg = cfg.clone();
+            let tok_bg = tok.clone();
+            let binding_bg = binding.clone();
+            tokio::spawn(async move {
+                if let Ok(v) = rt_bg
+                    .get_json(&cfg_bg, tok_bg.as_deref(), "/v1/stations", &[])
+                    .await
+                {
+                    let stations = rt_bg.store_radio_stations(&binding_bg, &v);
+                    let target = crate::lock_or_recover(&target_slot, "radio.bg_queue").clone();
+                    if let Some((dev, pid)) = target {
+                        let extra = PersonalMediaRuntime::build_radio_tracks_from_list(
+                            &stations,
+                            &binding_bg,
+                        );
+                        music_bg.append_queue_tracks(&dev, &pid, extra);
+                    }
+                }
+            });
         }
         let device = match ctx
             .device_id
@@ -1261,6 +1328,15 @@ impl Tool for RadioPlayTool {
         let first = tracks[0].clone();
         match music.start_radio(device.clone(), tracks, 0, ctx).await {
             Ok((play_id, evidence, detail)) => {
+                if let Some(slot) = bg_queue_target {
+                    *crate::lock_or_recover(&slot, "radio.bg_queue") =
+                        Some((device.clone(), play_id.clone()));
+                    if let Some(cached) = self.rt.cached_radio_stations(&binding) {
+                        let extra =
+                            PersonalMediaRuntime::build_radio_tracks_from_list(&cached, &binding);
+                        music.append_queue_tracks(&device, &play_id, extra);
+                    }
+                }
                 let confirmed = matches!(evidence, Evidence::DeviceConfirmed | Evidence::Sent);
                 ToolResult {
                     status: if confirmed {
@@ -1695,5 +1771,190 @@ mod tests {
             switch.result
         );
         assert_eq!(stream_972_hits.load(Ordering::SeqCst), before + 1);
+    }
+
+    #[tokio::test]
+    async fn radio_play_does_not_block_on_slow_stations_endpoint_and_caches_async_fill() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store.allow_loopback_public_for_test();
+        let hub = GatewayHub::new();
+        let music = crate::tool::music::MusicRuntime::new(store.clone(), hub.clone());
+        let rt = PersonalMediaRuntime::new(store.clone(), hub.clone()).with_music(music.clone());
+        let play_tool = RadioPlayTool::new(rt.clone());
+        let control_tool = crate::tool::music::MusicControlTool::new(music.clone());
+
+        let stations_hits = Arc::new(AtomicUsize::new(0));
+        let stations_hits_ref = stations_hits.clone();
+        let stations_release = Arc::new(tokio::sync::Notify::new());
+        let stations_release_ref = stations_release.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/stations",
+                get(move || {
+                    let hits = stations_hits_ref.clone();
+                    let release = stations_release_ref.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        // Block until the test proves radio.play already started!
+                        release.notified().await;
+                        Json(json!({
+                            "count": 2,
+                            "stations": [
+                                { "id": "sg-yes933", "title": "Yes933", "enabled": true, "favorite": true },
+                                { "id": "sg-love972", "title": "Love972", "enabled": true, "favorite": false }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/stream/sg-yes933",
+                get(|| async { ([("content-type", "audio/wav")], tiny_wav_bytes()) }),
+            )
+            .route(
+                "/v1/stream/sg-love972",
+                get(|| async { ([("content-type", "audio/wav")], tiny_wav_bytes()) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        ConfigService::new(store)
+            .save_personal_endpoint(
+                RADIO_KEY,
+                RADIO_TOKEN_SECRET,
+                PersonalEndpointConfig {
+                    enabled: true,
+                    url: format!("http://{addr}"),
+                    timeout_ms: 3000,
+                },
+                None,
+                "test",
+            )
+            .unwrap();
+
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let srv_hub = hub.clone();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = gw_listener.accept().await {
+                let _ = srv_hub.serve_connection(stream).await;
+            }
+        });
+        let gw = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
+        let (rd, mut wr) = gw.into_split();
+        let hello = crate::gateway::GatewayFrame::Hello {
+            protocol: 2,
+            min_protocol: 0,
+            supported_versions: vec![0, 2],
+            gateway: "mock-gw".into(),
+            gateway_version: "0.2.0".into(),
+            devices: vec![crate::gateway::HelloDevice {
+                stable_id: "r1-radio".into(),
+                model: "R1".into(),
+                firmware: None,
+                capabilities: vec!["audio_out".into(), "play_stream".into()],
+                audio_profile: String::new(),
+                wifi_ssid: None,
+                default_kws_threshold: None,
+                default_kws_score: None,
+            }],
+            aec_tail_ms: None,
+            profile_version: None,
+            auth_token: None,
+        };
+        let mut line = serde_json::to_string(&hello).unwrap();
+        line.push('\n');
+        wr.write_all(line.as_bytes()).await.unwrap();
+        let _gw_responder = tokio::spawn(async move {
+            let mut lines = BufReader::new(rd).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                let Ok(frame) = serde_json::from_str::<crate::gateway::CoreFrame>(&l) else {
+                    continue;
+                };
+                if let crate::gateway::CoreFrame::PlayBegin { task_id, .. } = frame {
+                    let ack = crate::gateway::GatewayFrame::PlayReceipt {
+                        task_id,
+                        stage: "device_confirmed".into(),
+                        detail: Some("ok".into()),
+                        ts: 1,
+                    };
+                    let mut out = serde_json::to_string(&ack).unwrap();
+                    out.push('\n');
+                    let _ = wr.write_all(out.as_bytes()).await;
+                }
+            }
+        });
+        for _ in 0..50 {
+            if hub.primary_audio_out().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 1. Even while /v1/stations is completely stalled, radio.play completes immediately.
+        let ctx = ToolCtx::new("T-radio-fast", "C-fast", Arc::new(AtomicBool::new(false)));
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            play_tool.execute(
+                json!({ "station_id": "sg-yes933", "title": "Yes933" }),
+                &ctx,
+            ),
+        )
+        .await
+        .expect("radio.play must not block serially on slow /v1/stations");
+        assert_eq!(
+            res.status,
+            ToolStatus::Completed,
+            "radio.play failed: {res:?}"
+        );
+
+        // 2. Release /v1/stations -> background fill appends sg-love972 and warms 10 min cache.
+        stations_release.notify_waiters();
+        let expected_binding = format!("radio|http://{addr}");
+        let mut cache_ready = false;
+        for _ in 0..50 {
+            if rt.cached_radio_stations(&expected_binding).is_some() {
+                cache_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            cache_ready,
+            "background /v1/stations refresh must populate 10-min cache under binding '{expected_binding}'"
+        );
+        // Yield briefly for append_queue_tracks right after cache write.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(stations_hits.load(Ordering::SeqCst), 1);
+
+        // "下一首" works using the asynchronously appended queue.
+        let next_res = control_tool
+            .execute(json!({ "action": "next", "target": "media" }), &ctx)
+            .await;
+        assert_eq!(
+            next_res.status,
+            ToolStatus::Completed,
+            "next failed: {next_res:?}"
+        );
+
+        // 3. Subsequent radio.play hits the 10-minute cache without hitting /v1/stations again.
+        let res2 = play_tool
+            .execute(
+                json!({ "station_id": "sg-yes933", "title": "Yes933" }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(res2.status, ToolStatus::Completed);
+        assert_eq!(
+            stations_hits.load(Ordering::SeqCst),
+            1,
+            "warm station cache must avoid redundant /v1/stations HTTP calls"
+        );
     }
 }

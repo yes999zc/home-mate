@@ -809,8 +809,9 @@ fn pick_fixed_order<'a>(tied: &[&'a Claim], preferred: &[String]) -> &'a Claim {
 // hundred milliseconds long, and a node only ever has one wake in flight.
 
 /// Sliding window for retaining recent incoming peer claims even when no local
-/// KWS round is open (`COALESCE_MS * 2` = 4.8 s).
-const RECENT_FOREIGN_TTL_MS: u64 = (COALESCE_MS * 2) as u64;
+/// KWS round is open (12 s covers a long utterance + ASR round-trip while
+/// `COALESCE_MS = 2400 ms` still governs same-utterance clustering).
+const RECENT_FOREIGN_TTL_MS: u64 = 12_000;
 /// How long an RTT-derived peer wall-clock offset estimate remains valid.
 const PEER_CLOCK_TTL: Duration = Duration::from_secs(300);
 /// Minimum scheduling margin added to half-RTT when bounding peer clock error.
@@ -1314,7 +1315,7 @@ impl Arbiter {
     }
 
     /// A peer's claim arrived. Always retains it in the sliding window
-    /// (`COALESCE_MS * 2`), records it in all matching open rounds when it
+    /// (`RECENT_FOREIGN_TTL_MS` = 12 s), records it in all matching open rounds when it
     /// belongs to the same phrase, and returns this node's strongest own claim
     /// (or fresh passive `NearEndPresence` claim) so the peer learns it from
     /// the same round trip.
@@ -1452,7 +1453,8 @@ impl Arbiter {
         })
     }
 
-    /// Recent incoming peer and local-sibling claims within the `COALESCE_MS * 2` sliding window.
+    /// Recent incoming peer claims within `RECENT_FOREIGN_TTL_MS` (12 s) and
+    /// active local-sibling claims.
     pub fn recent_foreign_claims(&self, exclude_device: &str) -> Vec<Claim> {
         let mut st = crate::lock_or_recover(&self.state, "arbitration.state");
         Self::prune_recent_locked(&mut st.recent_foreign);

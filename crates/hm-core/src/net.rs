@@ -1027,6 +1027,156 @@ pub fn tcp_notsent_lowat(stream: &tokio::net::TcpStream) -> Option<u32> {
     }
 }
 
+/// Enable TCP keepalive (`SO_KEEPALIVE` + idle/interval/retry probes) on
+/// non-loopback gateway sockets so power-loss or Core-switch half-open peers
+/// are reaped in ~60 s instead of lingering 30–45 minutes without a FIN.
+/// Best-effort: returns `false` on unsupported OSes/kernels without failing.
+pub fn set_tcp_keepalive(
+    stream: &tokio::net::TcpStream,
+    idle_secs: u32,
+    interval_secs: u32,
+    retries: u32,
+) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let enable: libc::c_int = 1;
+        let rc_ka = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&enable as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc_ka != 0 {
+            return false;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const OPT_TCP_KEEPIDLE: libc::c_int = libc::TCP_KEEPIDLE;
+        #[cfg(target_os = "macos")]
+        const OPT_TCP_KEEPIDLE: libc::c_int = libc::TCP_KEEPALIVE;
+
+        let idle = idle_secs as libc::c_int;
+        let intvl = interval_secs as libc::c_int;
+        let cnt = retries as libc::c_int;
+        let rc_idle = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                OPT_TCP_KEEPIDLE,
+                (&idle as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        let rc_intvl = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                (&intvl as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        let rc_cnt = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                (&cnt as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        rc_idle == 0 && rc_intvl == 0 && rc_cnt == 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let _ = (stream, idle_secs, interval_secs, retries);
+        false
+    }
+}
+
+/// Kernel unsent-queue low-water mark (`24 KiB`) for non-loopback gateway
+/// sockets (`TCP_NOTSENT_LOWAT`). Keeps bulk `Media` chunks in user space
+/// instead of packing 200 KiB+ into kernel `SO_SNDBUF` ahead of `Voice` TTS
+/// preemption (`#297`), while leaving `SO_SNDBUF` / BDP / LAN Hi-Fi untouched.
+pub const GATEWAY_REMOTE_NOTSENT_LOWAT_BYTES: u32 = 24 * 1024;
+/// TCP keepalive idle / interval / probe-count defaults for non-loopback
+/// gateway sockets (`30s + 10s * 3 = 60s` dead-peer reap).
+pub const GATEWAY_REMOTE_KEEPALIVE_IDLE_SECS: u32 = 30;
+pub const GATEWAY_REMOTE_KEEPALIVE_INTERVAL_SECS: u32 = 10;
+pub const GATEWAY_REMOTE_KEEPALIVE_RETRIES: u32 = 3;
+
+/// Apply TCP tuning on an accepted gateway socket: `TCP_NODELAY` everywhere,
+/// plus `TCP_NOTSENT_LOWAT` and `SO_KEEPALIVE` on non-loopback peers only.
+pub fn configure_gateway_socket(
+    stream: &tokio::net::TcpStream,
+    peer_addr: Option<std::net::SocketAddr>,
+) {
+    if let Err(err) = stream.set_nodelay(true) {
+        tracing::debug!(error = %err, "failed to enable TCP_NODELAY on gateway socket");
+    }
+    if peer_addr.is_some_and(|p| !is_loopback_ip(p.ip())) {
+        if !set_tcp_notsent_lowat(stream, GATEWAY_REMOTE_NOTSENT_LOWAT_BYTES) {
+            tracing::debug!("TCP_NOTSENT_LOWAT unsupported or declined on remote gateway socket");
+        }
+        if !set_tcp_keepalive(
+            stream,
+            GATEWAY_REMOTE_KEEPALIVE_IDLE_SECS,
+            GATEWAY_REMOTE_KEEPALIVE_INTERVAL_SECS,
+            GATEWAY_REMOTE_KEEPALIVE_RETRIES,
+        ) {
+            tracing::debug!("TCP keepalive unsupported or declined on remote gateway socket");
+        }
+    }
+}
+
+/// Test-only readback of `SO_KEEPALIVE`, idle, interval, and probe count via
+/// `getsockopt` so gateway socket tests verify actual kernel state.
+#[cfg(test)]
+pub fn tcp_keepalive(stream: &tokio::net::TcpStream) -> Option<(bool, u32, u32, u32)> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let get_opt = |level: libc::c_int, opt: libc::c_int| -> Option<libc::c_int> {
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    level,
+                    opt,
+                    (&mut val as *mut libc::c_int).cast::<libc::c_void>(),
+                    &mut len,
+                )
+            };
+            if rc == 0 && (len as usize) >= std::mem::size_of::<libc::c_int>() {
+                Some(val)
+            } else {
+                None
+            }
+        };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const OPT_TCP_KEEPIDLE: libc::c_int = libc::TCP_KEEPIDLE;
+        #[cfg(target_os = "macos")]
+        const OPT_TCP_KEEPIDLE: libc::c_int = libc::TCP_KEEPALIVE;
+
+        let enabled = get_opt(libc::SOL_SOCKET, libc::SO_KEEPALIVE)? != 0;
+        let idle = get_opt(libc::IPPROTO_TCP, OPT_TCP_KEEPIDLE)? as u32;
+        let intvl = get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL)? as u32;
+        let cnt = get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPCNT)? as u32;
+        Some((enabled, idle, intvl, cnt))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
 /// True iff `ip` is a loopback address (`127.0.0.0/8`, `::1`, or IPv4-mapped
 /// `::ffff:127.x.x.x`).
 pub fn is_loopback_ip(ip: std::net::IpAddr) -> bool {

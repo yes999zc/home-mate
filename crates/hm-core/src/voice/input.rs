@@ -7,6 +7,18 @@ pub(super) const INPUT_LIFETIME: Duration = Duration::from_secs(60);
 pub(super) const ASR_RECOGNITION_TIMEOUT: Duration = Duration::from_secs(12);
 const CAPTURE_LIFETIME: Duration = Duration::from_secs(30);
 
+/// Provenance of the wake timestamp passed into `admit_asr_wake_with_hint`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum AsrWakeClaimHint {
+    /// Real KWS hit intercepted by `mid_segment_wake_trigger` -> `asr_verify`.
+    Kws {
+        heard_ms: i64,
+        rms_dbfs: Option<f32>,
+    },
+    /// No KWS hit on this segment; fall back to captured speech onset `start_ms`.
+    SegmentStart(i64),
+}
+
 pub(super) struct InputLease {
     pub id: u64,
     pub start_ms: u64,
@@ -18,6 +30,10 @@ pub(super) struct InputLease {
     pub context: Option<crate::session::ContextTicket>,
     pub origin: crate::mic::CaptureProvenance,
     pub eligibility: &'static str,
+    /// Real KWS `(heard_ms, rms_dbfs)` captured when `mid_segment_wake_trigger`
+    /// defers a wake hit to `asr_verify` so later `admit_asr_wake()` compares
+    /// against peers using the true wake timestamp instead of ASR completion time.
+    pub kws_verify_claim: Option<(i64, Option<f32>)>,
     pub confirmed: bool,
     pub recognizing: bool,
     pub consumed: bool,
@@ -388,6 +404,7 @@ impl VoicePipeline {
             context: None,
             origin,
             eligibility: "pending",
+            kws_verify_claim: None,
             confirmed,
             recognizing: false,
             consumed: false,
@@ -626,6 +643,7 @@ impl VoicePipeline {
             context,
             origin,
             eligibility,
+            kws_verify_claim: None,
             confirmed,
             recognizing: false,
             consumed: false,
@@ -701,7 +719,12 @@ impl VoicePipeline {
         &self,
         device: &str,
         input_id: u64,
-    ) -> Option<(bool, Option<crate::session::ContextTicket>, u64)> {
+    ) -> Option<(
+        bool,
+        Option<crate::session::ContextTicket>,
+        u64,
+        AsrWakeClaimHint,
+    )> {
         let mut states = crate::lock_or_recover(&self.states, "voice.states");
         let st = states.get_mut(device)?;
         let input = st.input.as_ref()?;
@@ -711,10 +734,15 @@ impl VoicePipeline {
         let input = st.input.as_mut()?;
         input.consumed = true;
         input.abort = None;
+        let wake_claim_hint = match input.kws_verify_claim {
+            Some((heard_ms, rms_dbfs)) => AsrWakeClaimHint::Kws { heard_ms, rms_dbfs },
+            None => AsrWakeClaimHint::SegmentStart(input.start_ms as i64),
+        };
         Some((
             input.eligibility == "session",
             input.context,
             input.generation,
+            wake_claim_hint,
         ))
     }
 

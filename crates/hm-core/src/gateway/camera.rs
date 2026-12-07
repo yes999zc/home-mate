@@ -64,7 +64,6 @@ pub enum CameraCaptureError {
 }
 
 pub(super) enum PostFrameAction {
-    None,
     RetireCameraConn(u64),
     RetireCameraDevice {
         generation: u64,
@@ -84,9 +83,14 @@ pub(super) enum PostFrameAction {
 }
 
 impl PostFrameAction {
+    pub(super) fn execute_all(actions: Vec<Self>, hub: &DeviceHub) {
+        for action in actions {
+            action.execute(hub);
+        }
+    }
+
     pub(super) fn execute(self, hub: &DeviceHub) {
         match self {
-            Self::None => {}
             Self::RetireCameraConn(generation) => hub.retire_camera_waiters(generation),
             Self::RetireCameraDevice { generation, device } => {
                 hub.retire_device_camera_waiters(generation, &device);
@@ -359,13 +363,13 @@ impl DeviceHub {
         image_b64: Option<String>,
         error: Option<String>,
         ts_ms: u64,
-    ) -> PostFrameAction {
+    ) -> Option<PostFrameAction> {
         if st.device_frame_stale(generation, &device) {
             st.record(
                 "stale_event",
                 serde_json::json!({ "device": device, "kind": "camera_frame" }),
             );
-            return PostFrameAction::None;
+            return None;
         }
         st.record(
             "camera_frame",
@@ -379,7 +383,7 @@ impl DeviceHub {
                 "error": error,
             }),
         );
-        PostFrameAction::ResolveCameraFrame {
+        Some(PostFrameAction::ResolveCameraFrame {
             generation,
             task_id,
             device,
@@ -389,7 +393,7 @@ impl DeviceHub {
             image_b64,
             error,
             ts_ms,
-        }
+        })
     }
 }
 
@@ -1188,6 +1192,155 @@ mod tests {
         let res_b = task_b.await.unwrap().unwrap();
         assert_eq!(res_b.device, "cam-b");
         assert_eq!(res_b.jpeg_bytes, jpg);
+        assert_eq!(
+            crate::lock_or_recover(&hub.pending_camera, "hub.pending_camera").len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn device_status_reclaim_and_offline_in_same_frame_retires_both_old_and_new_waiters() {
+        let hub = DeviceHub::new();
+        let (tx1, mut rx1) = outbound_channel();
+        let (tx2, _rx2) = outbound_channel();
+        {
+            let mut st = hub.lock_state();
+            for (dev, gen_id) in [("cam-a", 1u64), ("cam-other", 2u64)] {
+                st.devices.insert(
+                    dev.into(),
+                    crate::gateway::DeviceSlot {
+                        descriptor: descriptor(dev, &[CAMERA_CAPABILITY]),
+                        generation: gen_id,
+                        last_seq: 0,
+                        online: true,
+                        volume: None,
+                        volume_at_ms: None,
+                        volume_seq: 0,
+                        bluetooth: None,
+                        aec_enabled: None,
+                        aec_tail_ms: None,
+                        aec_tail_samples: None,
+                        aec_sample_rate: None,
+                        aec_provenance: None,
+                        profile_version: None,
+                        echo_health: None,
+                        echo_degraded_ms: None,
+                        echo_health_reason: None,
+                        northbound: None,
+                        gateway_boot_id: None,
+                        state_revision: None,
+                        capability_fingerprint: None,
+                        config_blocks: std::collections::HashMap::new(),
+                        active_kws_generation: None,
+                        reserved_loopback: true,
+                        reserved_authenticated: false,
+                        last_unauth_lan: false,
+                    },
+                );
+                st.device_to_conn.insert(dev.into(), gen_id);
+            }
+            for (gen_id, gw_name, dev_name, tx, port) in [
+                (1u64, "gw-1", "cam-a", tx1, 10001u16),
+                (2u64, "gw-2", "cam-other", tx2, 10002u16),
+            ] {
+                let mut owned = std::collections::HashSet::new();
+                owned.insert(dev_name.into());
+                st.connections.insert(
+                    gen_id,
+                    crate::gateway::ConnSlot {
+                        gateway: gw_name.into(),
+                        gateway_version: None,
+                        protocol_operating: 2,
+                        peer_addr: Some(format!("127.0.0.1:{port}").parse().unwrap()),
+                        local_addr: None,
+                        authenticated: false,
+                        devices: owned,
+                        outbound: tx,
+                        retirement: None,
+                    },
+                );
+            }
+        }
+
+        // Start a camera capture on old generation 1 for cam-a.
+        let hub_old = hub.clone();
+        let task_old = tokio::spawn(async move {
+            hub_old
+                .request_camera_capture("cam-a", 640, 12, Duration::from_secs(5))
+                .await
+        });
+        let _frame_old = rx1.recv().await.unwrap();
+
+        // 1. Pre-populate a second waiter on gen 2, verify handle_frame_locked pushes
+        //    onto `post: &mut Vec<PostFrameAction>` (never overwriting earlier actions)
+        //    and `PostFrameAction::execute_all` retires BOTH waiters in order.
+        let (tx_new, rx_new) = tokio::sync::oneshot::channel();
+        {
+            let mut pending = crate::lock_or_recover(&hub.pending_camera, "hub.pending_camera");
+            pending.insert(
+                "cam-new-waiter".to_string(),
+                PendingCameraWaiter {
+                    generation: 2,
+                    device: "cam-a".to_string(),
+                    sender: tx_new,
+                },
+            );
+            assert_eq!(pending.len(), 2);
+        }
+
+        let mut post = Vec::new();
+        {
+            let mut st = hub.lock_state();
+            // First frame: gen 2 reclaims cam-a from gen 1 -> pushes RetireCameraConn(1).
+            hub.handle_frame_locked(
+                &mut st,
+                2,
+                GatewayFrame::DeviceStatus {
+                    device: "cam-a".into(),
+                    online: true,
+                    reason: "reclaimed".into(),
+                    descriptor: Some(descriptor("cam-a", &[CAMERA_CAPABILITY])),
+                    northbound: None,
+                },
+                &mut post,
+            );
+            // Second action in the same Vec queue: gen 2 reports cam-a offline -> pushes
+            // RetireCameraDevice { generation: 2, device: "cam-a" } without overwriting!
+            hub.handle_frame_locked(
+                &mut st,
+                2,
+                GatewayFrame::DeviceStatus {
+                    device: "cam-a".into(),
+                    online: false,
+                    reason: "offline_after_reclaim".into(),
+                    descriptor: None,
+                    northbound: None,
+                },
+                &mut post,
+            );
+        }
+        assert_eq!(
+            post.len(),
+            2,
+            "multi-action PostFrameAction queue must preserve every pushed action without overwrite"
+        );
+        PostFrameAction::execute_all(post, &hub);
+
+        let err_old = tokio::time::timeout(Duration::from_secs(1), task_old)
+            .await
+            .expect("old_gen camera waiter must be retired by queued RetireCameraConn")
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err_old, CameraCaptureError::Transport(_)));
+
+        let res_new = tokio::time::timeout(Duration::from_secs(1), rx_new)
+            .await
+            .expect("new_gen camera waiter must also be retired by queued RetireCameraDevice");
+        assert!(
+            matches!(res_new, Err(_) | Ok(Err(CameraCaptureError::Transport(_)))),
+            "retired waiter channel must close or return Transport error: {res_new:?}"
+        );
+
         assert_eq!(
             crate::lock_or_recover(&hub.pending_camera, "hub.pending_camera").len(),
             0
