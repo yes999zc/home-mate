@@ -276,7 +276,7 @@ const NTP_EPOCH_DELTA_SECS: i64 = 2_208_988_800;
 const DEFAULT_NTP_SERVERS: &str = "ntp.aliyun.com,ntp.tencent.com,203.107.6.88,119.29.26.206";
 const DEFAULT_NTP_INTERVAL_SECS: u64 = 1_800;
 const MIN_NTP_INTERVAL_SECS: u64 = 60;
-const NTP_RETRY_INTERVAL_SECS: u64 = 120;
+const NTP_RETRY_BACKOFF_SECS: &[u64] = &[120, 300, 900, 1_800];
 const NTP_INITIAL_DELAY_SECS: u64 = 10;
 const NTP_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const NTP_ALIGNED_THRESHOLD_US: i64 = 25_000;
@@ -727,7 +727,16 @@ where
         if !confirm_delay.is_zero() {
             tokio::time::sleep(confirm_delay).await;
         }
-        match query_sntp_addr(addr, NTP_QUERY_TIMEOUT).await {
+        let other_servers: Vec<String> = servers.iter().filter(|s| *s != &label).cloned().collect();
+        let confirm_res = if !other_servers.is_empty() {
+            match sample_configured_ntp(&other_servers, doh).await {
+                Ok((_, _, confirm)) => Ok(confirm),
+                Err(_) => query_sntp_addr(addr, NTP_QUERY_TIMEOUT).await,
+            }
+        } else {
+            query_sntp_addr(addr, NTP_QUERY_TIMEOUT).await
+        };
+        match confirm_res {
             Ok(confirm)
                 if (confirm.offset_us - sample.offset_us).abs() <= NTP_STEP_CONSISTENCY_US =>
             {
@@ -812,6 +821,18 @@ where
     }
 }
 
+fn next_sntp_wait_secs(ok: bool, consecutive_failures: &mut usize, interval_secs: u64) -> u64 {
+    if ok {
+        *consecutive_failures = 0;
+        interval_secs
+    } else {
+        let idx = (*consecutive_failures).min(NTP_RETRY_BACKOFF_SECS.len() - 1);
+        let wait = NTP_RETRY_BACKOFF_SECS[idx];
+        *consecutive_failures = consecutive_failures.saturating_add(1);
+        wait
+    }
+}
+
 /// Spawn a lightweight periodic SNTP v4 clock-sync background task on embedded
 /// speaker deployments (`HM_TIME_BOOTSTRAP=1` or `HM_NTP_SYNC=1`).
 ///
@@ -843,16 +864,13 @@ pub fn spawn_ntp_sync_if_enabled() {
     tokio::spawn(async move {
         let doh = use_doh.then(DohResolver::from_env);
         tokio::time::sleep(Duration::from_secs(NTP_INITIAL_DELAY_SECS)).await;
+        let mut consecutive_failures = 0usize;
         loop {
             let outcome = run_sntp_sync_cycle(&servers, doh.as_ref()).await;
             if outcome.disable {
                 break;
             }
-            let wait = if outcome.ok {
-                interval_secs
-            } else {
-                NTP_RETRY_INTERVAL_SECS.min(interval_secs)
-            };
+            let wait = next_sntp_wait_secs(outcome.ok, &mut consecutive_failures, interval_secs);
             tokio::time::sleep(Duration::from_secs(wait)).await;
         }
     });
@@ -1141,6 +1159,11 @@ pub fn ensure_speaker_lan_firewall_ports(ports: &[(&str, u16)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // `run_sntp_sync_cycle_with` updates the process-global `CLOCK_SYNC_STATE`
+    // (`clock_sync_snapshot()`). Serialize tests that invoke it so parallel
+    // `cargo test` runs remain deterministic without altering snapshot semantics.
+    static CLOCK_SYNC_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn input_policy_is_drop_recognizes_both_iptables_formats() {
@@ -1468,6 +1491,7 @@ mod tests {
 
     #[tokio::test]
     async fn sntp_cycle_state_machine_aligned_slew_step_inconsistent_and_eperm() {
+        let _clock_sync_guard = CLOCK_SYNC_TEST_LOCK.lock().await;
         // 1) Aligned (< 25 ms): no clock adjust call, snapshot action == "aligned".
         let addr_aligned = spawn_mock_sntp_server(vec![5_000]).await;
         let mut calls = Vec::new();
@@ -1614,5 +1638,71 @@ mod tests {
 
         let direct = resolve_ntp_addrs("119.29.26.206", Some(&doh)).await;
         assert_eq!(direct, vec!["119.29.26.206:123".parse().unwrap()]);
+    }
+
+    #[test]
+    fn sntp_offline_exponential_backoff_bounds_and_resets() {
+        let mut fails = 0usize;
+        assert_eq!(next_sntp_wait_secs(false, &mut fails, 1_800), 120);
+        assert_eq!(next_sntp_wait_secs(false, &mut fails, 1_800), 300);
+        assert_eq!(next_sntp_wait_secs(false, &mut fails, 1_800), 900);
+        assert_eq!(next_sntp_wait_secs(false, &mut fails, 1_800), 1_800);
+        assert_eq!(next_sntp_wait_secs(false, &mut fails, 1_800), 1_800);
+        assert_eq!(fails, 5);
+        assert_eq!(next_sntp_wait_secs(true, &mut fails, 1_800), 1_800);
+        assert_eq!(fails, 0);
+        assert_eq!(next_sntp_wait_secs(false, &mut fails, 1_800), 120);
+    }
+
+    #[tokio::test]
+    async fn sntp_large_step_prefers_second_configured_server_for_confirmation() {
+        let _clock_sync_guard = CLOCK_SYNC_TEST_LOCK.lock().await;
+        // Consistent pair across srv1 -> srv2: each only answers once, proving
+        // confirmation went to srv2 rather than re-querying srv1.
+        let srv1 = spawn_mock_sntp_server(vec![1_800_000]).await;
+        let srv2 = spawn_mock_sntp_server(vec![1_820_000]).await;
+        let mut step_calls = Vec::new();
+        let out = run_sntp_sync_cycle_with(
+            &[srv1.to_string(), srv2.to_string()],
+            None,
+            Duration::ZERO,
+            |adj| {
+                step_calls.push(adj);
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(
+            out,
+            SntpCycleOutcome {
+                ok: true,
+                disable: false
+            }
+        );
+        assert_eq!(step_calls.len(), 1);
+        assert!(matches!(step_calls[0], ClockAdjust::Step(_)));
+
+        // Disagreement between srv1 (+1800ms) and srv2 (0ms) must refuse to step.
+        let bad1 = spawn_mock_sntp_server(vec![1_800_000]).await;
+        let bad2 = spawn_mock_sntp_server(vec![0]).await;
+        let mut bad_calls = Vec::new();
+        let out = run_sntp_sync_cycle_with(
+            &[bad1.to_string(), bad2.to_string()],
+            None,
+            Duration::ZERO,
+            |adj| {
+                bad_calls.push(adj);
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(
+            out,
+            SntpCycleOutcome {
+                ok: false,
+                disable: false
+            }
+        );
+        assert!(bad_calls.is_empty());
     }
 }

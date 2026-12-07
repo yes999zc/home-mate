@@ -183,6 +183,10 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE shared_profile_cache ADD COLUMN dimension TEXT NOT NULL DEFAULT 'general';",
     // v15 (#110): household invitations and durable sequential fleet rollout runs.
     crate::config_delivery::migration::FLEET_MIGRATION_SQL,
+    // v16: time-window maintenance indexes on high-churn tables.
+    "CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts_ms);
+     CREATE INDEX IF NOT EXISTS idx_traces_created ON traces(created_ms);
+     CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks(updated_ms);",
 ];
 
 /// Thread-safe wrapper over a single connection. M1 traffic is light; a
@@ -201,6 +205,8 @@ pub struct Store {
     allow_loopback_public: std::sync::atomic::AtomicBool,
     /// Active runtime hardware profile (`HM_PROFILE`) associated with this store.
     profile: crate::profile::RuntimeProfile,
+    /// Wakes `ConfigApplyCoordinator` immediately when a configuration apply commits.
+    config_apply_notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Store {
@@ -234,6 +240,7 @@ impl Store {
             vault,
             allow_loopback_public: std::sync::atomic::AtomicBool::new(false),
             profile: profile.clone(),
+            config_apply_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         };
         store.migrate()?;
         Ok(store)
@@ -253,6 +260,7 @@ impl Store {
             vault: Ok(SecretVault::ephemeral()),
             allow_loopback_public: std::sync::atomic::AtomicBool::new(false),
             profile: profile.clone(),
+            config_apply_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         };
         store.migrate()?;
         Ok(store)
@@ -260,6 +268,14 @@ impl Store {
 
     pub fn runtime_profile(&self) -> &crate::profile::RuntimeProfile {
         &self.profile
+    }
+
+    pub fn config_apply_notifier(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.config_apply_notify.clone()
+    }
+
+    pub fn notify_config_apply(&self) {
+        self.config_apply_notify.notify_one();
     }
 
     /// Allow loopback (`127.0.0.1` / `::1`) URLs for public outbound services
@@ -484,30 +500,152 @@ impl Store {
             "ran_ms": now,
             "cutoff_ms": cutoff,
             "messages": 0, "sessions": 0, "tasks": 0, "traces": 0, "trace_events": 0,
+            "reminders": 0, "config_history": 0, "config_plans": 0,
+            "config_applications": 0, "config_application_blocks": 0, "config_outbox": 0,
+            "config_fleet_runs": 0, "config_fleet_targets": 0,
+            "config_household_invitations": 0,
+            "execution_sessions": 0, "user_md_entries": 0,
             "wal_busy": 0, "wal_frames": 0, "wal_checkpointed": 0,
         });
         self.with(|c| {
             if retention_days > 0 {
                 let cutoff_i64 = cutoff as i64;
-                let messages = c.execute("DELETE FROM messages WHERE ts_ms < ?1", [cutoff_i64])?;
-                let trace_events = c.execute(
+                let tx = c.unchecked_transaction()?;
+                let messages = tx.execute("DELETE FROM messages WHERE ts_ms < ?1", [cutoff_i64])?;
+                let trace_events = tx.execute(
                     "DELETE FROM trace_events WHERE trace_id IN (SELECT id FROM traces WHERE created_ms < ?1)",
                     [cutoff_i64],
                 )?;
-                let traces = c.execute("DELETE FROM traces WHERE created_ms < ?1", [cutoff_i64])?;
-                let tasks = c.execute("DELETE FROM tasks WHERE updated_ms < ?1", [cutoff_i64])?;
+                let traces = tx.execute("DELETE FROM traces WHERE created_ms < ?1", [cutoff_i64])?;
+                let tasks = tx.execute("DELETE FROM tasks WHERE updated_ms < ?1", [cutoff_i64])?;
                 // A session goes only when it has no message left inside the
                 // window (deleting the parent first would orphan them).
-                let sessions = c.execute(
+                let sessions = tx.execute(
                     "DELETE FROM sessions WHERE created_ms < ?1
                      AND id NOT IN (SELECT DISTINCT session_id FROM messages)",
                     [cutoff_i64],
                 )?;
+                let reminders = tx.execute(
+                    "DELETE FROM reminders
+                     WHERE (fired_ms IS NOT NULL OR cancelled_ms IS NOT NULL)
+                       AND COALESCE(fired_ms, cancelled_ms) < ?1",
+                    [cutoff_i64],
+                )?;
+                let config_history = tx.execute(
+                    "DELETE FROM config_history
+                     WHERE ts_ms < ?1
+                       AND id NOT IN (SELECT id FROM config_history ORDER BY id DESC LIMIT 50)",
+                    [cutoff_i64],
+                )?;
+                let config_plans =
+                    tx.execute("DELETE FROM config_plans WHERE expires_ms < ?1", [cutoff_i64])?;
+                let config_application_blocks = tx.execute(
+                    "DELETE FROM config_application_blocks
+                     WHERE EXISTS (
+                         SELECT 1 FROM config_applications a
+                         WHERE a.principal = config_application_blocks.principal
+                           AND a.application_id = config_application_blocks.application_id
+                           AND a.created_ms < ?1
+                           AND NOT EXISTS (
+                               SELECT 1 FROM config_application_blocks b2
+                               WHERE b2.principal = a.principal
+                                 AND b2.application_id = a.application_id
+                                 AND b2.state = 'saved_pending'
+                           )
+                           AND NOT EXISTS (
+                               SELECT 1 FROM config_outbox o
+                               WHERE o.principal = a.principal
+                                 AND o.application_id = a.application_id
+                                 AND o.state IN ('saved_pending', 'partial_pending')
+                           )
+                     )",
+                    [cutoff_i64],
+                )?;
+                let config_outbox = tx.execute(
+                    "DELETE FROM config_outbox
+                     WHERE EXISTS (
+                         SELECT 1 FROM config_applications a
+                         WHERE a.principal = config_outbox.principal
+                           AND a.application_id = config_outbox.application_id
+                           AND a.created_ms < ?1
+                           AND NOT EXISTS (
+                               SELECT 1 FROM config_application_blocks b
+                               WHERE b.principal = a.principal
+                                 AND b.application_id = a.application_id
+                                 AND b.state = 'saved_pending'
+                           )
+                           AND NOT EXISTS (
+                               SELECT 1 FROM config_outbox o2
+                               WHERE o2.principal = a.principal
+                                 AND o2.application_id = a.application_id
+                                 AND o2.state IN ('saved_pending', 'partial_pending')
+                           )
+                     )",
+                    [cutoff_i64],
+                )?;
+                let config_applications = tx.execute(
+                    "DELETE FROM config_applications
+                     WHERE created_ms < ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM config_application_blocks b
+                           WHERE b.principal = config_applications.principal
+                             AND b.application_id = config_applications.application_id
+                             AND b.state = 'saved_pending'
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM config_outbox o
+                           WHERE o.principal = config_applications.principal
+                             AND o.application_id = config_applications.application_id
+                             AND o.state IN ('saved_pending', 'partial_pending')
+                       )",
+                    [cutoff_i64],
+                )?;
+                let config_fleet_targets = tx.execute(
+                    "DELETE FROM config_fleet_targets
+                     WHERE run_id IN (
+                         SELECT run_id FROM config_fleet_runs
+                         WHERE state IN ('applied', 'failed') AND updated_ms < ?1
+                     )",
+                    [cutoff_i64],
+                )?;
+                let config_fleet_runs = tx.execute(
+                    "DELETE FROM config_fleet_runs
+                     WHERE state IN ('applied', 'failed') AND updated_ms < ?1",
+                    [cutoff_i64],
+                )?;
+                let config_household_invitations = tx.execute(
+                    "DELETE FROM config_household_invitations
+                     WHERE expires_ms < ?1 OR (consumed_ms IS NOT NULL AND consumed_ms < ?1)",
+                    [cutoff_i64],
+                )?;
+                let execution_sessions = tx.execute(
+                    "DELETE FROM execution_sessions
+                     WHERE session_id NOT IN (SELECT id FROM sessions)
+                       AND session_id NOT IN (SELECT DISTINCT session_id FROM messages)",
+                    [],
+                )?;
+                let user_md_entries = tx.execute(
+                    "DELETE FROM user_md_entries
+                     WHERE status = 'reverted' AND COALESCE(reverted_ms, updated_ms) < ?1",
+                    [cutoff_i64],
+                )?;
+                tx.commit()?;
                 out["messages"] = messages.into();
                 out["sessions"] = sessions.into();
                 out["tasks"] = tasks.into();
                 out["traces"] = traces.into();
                 out["trace_events"] = trace_events.into();
+                out["reminders"] = reminders.into();
+                out["config_history"] = config_history.into();
+                out["config_plans"] = config_plans.into();
+                out["config_applications"] = config_applications.into();
+                out["config_application_blocks"] = config_application_blocks.into();
+                out["config_outbox"] = config_outbox.into();
+                out["config_fleet_runs"] = config_fleet_runs.into();
+                out["config_fleet_targets"] = config_fleet_targets.into();
+                out["config_household_invitations"] = config_household_invitations.into();
+                out["execution_sessions"] = execution_sessions.into();
+                out["user_md_entries"] = user_md_entries.into();
             }
             // (busy, log frames, checkpointed frames). TRUNCATE is what keeps
             // the -wal file from staying at its high-water mark.
@@ -908,6 +1046,190 @@ mod tests {
             assert_eq!(s.vault_status()["ok"], true);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maintain_prunes_terminal_expired_and_orphan_rows_while_preserving_active_and_recent() {
+        let s = Store::open_in_memory().unwrap();
+        let now = crate::id::now_ms() as i64;
+        let old = (crate::id::now_ms().saturating_sub(30 * 86_400_000)) as i64;
+        let recent = (crate::id::now_ms().saturating_sub(2 * 86_400_000)) as i64;
+        let future = (crate::id::now_ms() + 7 * 86_400_000) as i64;
+
+        s.with(|c| {
+            // Verify v16 indexes exist.
+            for idx in ["idx_messages_ts", "idx_traces_created", "idx_tasks_updated"] {
+                let found: i64 = c.query_row(
+                    "SELECT COUNT(1) FROM sqlite_master WHERE type='index' AND name=?1",
+                    [idx],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(found, 1, "missing index {idx}");
+            }
+
+            // 1. reminders: old fired + old cancelled pruned; pending + recent fired kept.
+            c.execute(
+                "INSERT INTO reminders (device, due_ms, note, created_ms, fired_ms, cancelled_ms) VALUES ('d1', ?1, 'old-fired', ?1, ?1, NULL)",
+                [old],
+            )?;
+            c.execute(
+                "INSERT INTO reminders (device, due_ms, note, created_ms, fired_ms, cancelled_ms) VALUES ('d1', ?1, 'old-cancel', ?1, NULL, ?1)",
+                [old],
+            )?;
+            c.execute(
+                "INSERT INTO reminders (device, due_ms, note, created_ms, fired_ms, cancelled_ms) VALUES ('d1', ?1, 'pending', ?1, NULL, NULL)",
+                [old],
+            )?;
+            c.execute(
+                "INSERT INTO reminders (device, due_ms, note, created_ms, fired_ms, cancelled_ms) VALUES ('d1', ?1, 'recent-fired', ?1, ?2, NULL)",
+                [old, recent],
+            )?;
+
+            // 2. config_history: insert 60 old rows -> oldest 10 pruned, latest 50 kept.
+            for i in 0..60 {
+                c.execute(
+                    "INSERT INTO config_history (ts_ms, actor, scope, summary) VALUES (?1, 'a', 's', ?2)",
+                    rusqlite::params![old, format!("h-{i}")],
+                )?;
+            }
+
+            // 3. config_plans: 1 expired, 1 future.
+            c.execute(
+                "INSERT INTO config_plans (plan_id, principal, data_epoch, created_ms, expires_ms, plan_hash, expected_revision, baseline_hash, package_json, before_json, after_json, layers_json, diff_json)
+                 VALUES ('plan-old', 'p', 1, ?1, ?1, 'h', 1, 'b', '{}', '{}', '{}', '{}', '{}')",
+                [old],
+            )?;
+            c.execute(
+                "INSERT INTO config_plans (plan_id, principal, data_epoch, created_ms, expires_ms, plan_hash, expected_revision, baseline_hash, package_json, before_json, after_json, layers_json, diff_json)
+                 VALUES ('plan-live', 'p', 1, ?1, ?2, 'h', 1, 'b', '{}', '{}', '{}', '{}', '{}')",
+                [old, future],
+            )?;
+
+            // 4. config_applications + config_application_blocks + config_outbox:
+            //    - app-term: old + terminal blocks/outbox -> ALL pruned
+            //    - app-pend-block: old + saved_pending block -> KEPT
+            //    - app-pend-outbox: old + partial_pending outbox -> KEPT
+            //    - app-recent: recent + terminal -> KEPT
+            for (aid, ts, bstate, ostate) in [
+                ("app-term", old, "applied", "applied"),
+                ("app-pend-block", old, "saved_pending", "applied"),
+                ("app-pend-outbox", old, "applied", "partial_pending"),
+                ("app-recent", recent, "applied", "applied"),
+            ] {
+                c.execute(
+                    "INSERT INTO config_applications (application_id, principal, data_epoch, plan_hash, revision, created_ms, before_json, after_json, result_json)
+                     VALUES (?1, 'p', 1, 'h', 1, ?2, '{}', '{}', '{}')",
+                    rusqlite::params![aid, ts],
+                )?;
+                c.execute(
+                    "INSERT INTO config_application_blocks (application_id, principal, block, state) VALUES (?1, 'p', 'services', ?2)",
+                    rusqlite::params![aid, bstate],
+                )?;
+                c.execute(
+                    "INSERT INTO config_outbox (application_id, principal, data_epoch, payload_json, state) VALUES (?1, 'p', 1, '{}', ?2)",
+                    rusqlite::params![aid, ostate],
+                )?;
+            }
+
+            // 5. config_fleet_runs + config_fleet_targets
+            for (rid, state, ts) in [
+                ("run-old-applied", "applied", old),
+                ("run-old-failed", "failed", old),
+                ("run-old-running", "running", old),
+                ("run-recent-applied", "applied", recent),
+            ] {
+                c.execute(
+                    "INSERT INTO config_fleet_runs (run_id, principal, data_epoch, household_id, package_json, package_hash, state, created_ms, updated_ms)
+                     VALUES (?1, 'p', 1, 'hh', '{}', 'h', ?2, ?3, ?3)",
+                    rusqlite::params![rid, state, ts],
+                )?;
+                c.execute(
+                    "INSERT INTO config_fleet_targets (run_id, node_id, ord, base_url, state, updated_ms)
+                     VALUES (?1, 'n1', 0, 'http://127.0.0.1:8930', ?2, ?3)",
+                    rusqlite::params![rid, state, ts],
+                )?;
+            }
+
+            // 6. config_household_invitations
+            c.execute(
+                "INSERT INTO config_household_invitations (invitation_id, data_epoch, household_id, expected_node_id, token_hash, membership_generation, created_ms, expires_ms, consumed_ms)
+                 VALUES ('inv-exp', 1, 'hh', 'n1', 'th1', 1, ?1, ?1, NULL)",
+                [old],
+            )?;
+            c.execute(
+                "INSERT INTO config_household_invitations (invitation_id, data_epoch, household_id, expected_node_id, token_hash, membership_generation, created_ms, expires_ms, consumed_ms)
+                 VALUES ('inv-cons-old', 1, 'hh', 'n1', 'th2', 1, ?1, ?2, ?1)",
+                [old, future],
+            )?;
+            c.execute(
+                "INSERT INTO config_household_invitations (invitation_id, data_epoch, household_id, expected_node_id, token_hash, membership_generation, created_ms, expires_ms, consumed_ms)
+                 VALUES ('inv-live', 1, 'hh', 'n1', 'th3', 1, ?1, ?2, NULL)",
+                [old, future],
+            )?;
+
+            // 7. sessions + execution_sessions:
+            //    - s-old-empty -> session pruned -> exec_sessions('s-old-empty') orphaned & pruned
+            //    - exec_sessions('s-orphan') -> no session, no messages -> pruned
+            //    - s-live -> kept -> exec_sessions('s-live') kept
+            c.execute("INSERT INTO sessions (id, created_ms, title) VALUES ('s-old-empty', ?1, 'old')", [old])?;
+            c.execute("INSERT INTO sessions (id, created_ms, title) VALUES ('s-live', ?1, 'live')", [now])?;
+            c.execute("INSERT INTO execution_sessions (session_id, authority, data_epoch) VALUES ('s-old-empty', 'local', 1)", [])?;
+            c.execute("INSERT INTO execution_sessions (session_id, authority, data_epoch) VALUES ('s-orphan', 'local', 1)", [])?;
+            c.execute("INSERT INTO execution_sessions (session_id, authority, data_epoch) VALUES ('s-live', 'local', 1)", [])?;
+
+            // 8. user_md_entries: old reverted pruned; old active + recent reverted kept.
+            c.execute(
+                "INSERT INTO user_md_entries (id, key, content, turn_ts, status, created_ms, updated_ms, reverted_ms)
+                 VALUES ('u-old-rev', 'k1', 'v', 1, 'reverted', ?1, ?1, ?1)",
+                [old],
+            )?;
+            c.execute(
+                "INSERT INTO user_md_entries (id, key, content, turn_ts, status, created_ms, updated_ms, reverted_ms)
+                 VALUES ('u-old-act', 'k2', 'v', 1, 'active', ?1, ?1, NULL)",
+                [old],
+            )?;
+            c.execute(
+                "INSERT INTO user_md_entries (id, key, content, turn_ts, status, created_ms, updated_ms, reverted_ms)
+                 VALUES ('u-rec-rev', 'k3', 'v', 1, 'reverted', ?1, ?2, ?2)",
+                [old, recent],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let report = s.maintain(14).unwrap();
+        assert_eq!(report["reminders"], 2, "{report}");
+        assert_eq!(report["config_history"], 10, "{report}");
+        assert_eq!(report["config_plans"], 1, "{report}");
+        assert_eq!(report["config_applications"], 1, "{report}");
+        assert_eq!(report["config_application_blocks"], 1, "{report}");
+        assert_eq!(report["config_outbox"], 1, "{report}");
+        assert_eq!(report["config_fleet_runs"], 2, "{report}");
+        assert_eq!(report["config_fleet_targets"], 2, "{report}");
+        assert_eq!(report["config_household_invitations"], 2, "{report}");
+        assert_eq!(report["sessions"], 1, "{report}");
+        assert_eq!(report["execution_sessions"], 2, "{report}");
+        assert_eq!(report["user_md_entries"], 1, "{report}");
+
+        s.with(|c| {
+            let count = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+            assert_eq!(count("SELECT COUNT(*) FROM reminders"), 2);
+            assert_eq!(count("SELECT COUNT(*) FROM config_history"), 50);
+            assert_eq!(count("SELECT COUNT(*) FROM config_plans"), 1);
+            assert_eq!(count("SELECT COUNT(*) FROM config_applications"), 3);
+            assert_eq!(count("SELECT COUNT(*) FROM config_application_blocks"), 3);
+            assert_eq!(count("SELECT COUNT(*) FROM config_outbox"), 3);
+            assert_eq!(count("SELECT COUNT(*) FROM config_fleet_runs"), 2);
+            assert_eq!(count("SELECT COUNT(*) FROM config_fleet_targets"), 2);
+            assert_eq!(
+                count("SELECT COUNT(*) FROM config_household_invitations"),
+                1
+            );
+            assert_eq!(count("SELECT COUNT(*) FROM execution_sessions"), 1);
+            assert_eq!(count("SELECT COUNT(*) FROM user_md_entries"), 2);
+            Ok(())
+        })
+        .unwrap();
     }
 }
 

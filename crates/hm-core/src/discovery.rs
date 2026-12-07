@@ -212,6 +212,7 @@ pub async fn run_discovery_loop(
                         }
                         Err(e) => {
                             tracing::debug!(error = %e, "discovery udp recv error");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                     }
                 }
@@ -238,6 +239,7 @@ pub async fn run_discovery_loop(
                 }
                 Err(e) => {
                     tracing::debug!(error = %e, "discovery udp recv error");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
         }

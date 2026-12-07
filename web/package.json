@@ -11,7 +11,8 @@
     "test:confirmations": "node tests/confirmations.mjs",
     "test:ota": "node tests/ota.mjs",
     "test:multigateway": "node tests/multigateway-console.mjs",
-    "test:audit-wave5": "node tests/audit-wave5.mjs"
+    "test:audit-wave5": "node tests/audit-wave5.mjs",
+    "test:camera-vision": "node tests/camera-vision.mjs"
   },
   "dependencies": {
     "lucide-vue-next": "^1.0.0",

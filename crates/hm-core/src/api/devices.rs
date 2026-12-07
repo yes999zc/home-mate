@@ -1220,136 +1220,26 @@ pub(crate) enum DisplayImageError {
 pub(crate) fn validate_display_image(
     bytes: &[u8],
 ) -> Result<ValidatedDisplayImage, DisplayImageError> {
-    if bytes.len() > DISPLAY_IMAGE_MAX_BYTES {
-        return Err(DisplayImageError::TooLarge(format!(
-            "image payload {} bytes exceeds {} byte limit",
-            bytes.len(),
-            DISPLAY_IMAGE_MAX_BYTES
-        )));
-    }
-    if bytes.len() < DISPLAY_IMAGE_MIN_BYTES {
-        return Err(DisplayImageError::Invalid(format!(
-            "image payload {} bytes is smaller than minimum {} bytes",
-            bytes.len(),
-            DISPLAY_IMAGE_MIN_BYTES
-        )));
-    }
-
-    // PNG: 8-byte signature + 4-byte IHDR length (13) + "IHDR" + 4-byte W + 4-byte H
-    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-    if bytes.starts_with(&PNG_SIG) {
-        let ihdr_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        if ihdr_len != 13 || &bytes[12..16] != b"IHDR" {
-            return Err(DisplayImageError::Invalid(
-                "invalid PNG header (missing IHDR chunk)".into(),
-            ));
-        }
-        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-        if width == 0
-            || height == 0
-            || width > DISPLAY_IMAGE_MAX_WIDTH
-            || height > DISPLAY_IMAGE_MAX_HEIGHT
-        {
-            return Err(DisplayImageError::Invalid(format!(
-                "PNG dimensions {width}x{height} out of allowed 1..={DISPLAY_IMAGE_MAX_WIDTH} x 1..={DISPLAY_IMAGE_MAX_HEIGHT} bounds"
-            )));
-        }
-        return Ok(ValidatedDisplayImage {
-            format: "png",
-            width,
-            height,
-        });
-    }
-
-    // JPEG: SOI (FF D8), then parse markers strictly up to SOF0 (0xC0).
-    if bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        let mut i = 2usize;
-        while i + 1 < bytes.len() {
-            if bytes[i] != 0xFF {
-                return Err(DisplayImageError::Invalid(
-                    "malformed JPEG marker stream".into(),
-                ));
+    let limits = crate::image_util::ImageLimits {
+        min_bytes: DISPLAY_IMAGE_MIN_BYTES,
+        max_bytes: DISPLAY_IMAGE_MAX_BYTES,
+        max_width: DISPLAY_IMAGE_MAX_WIDTH,
+        max_height: DISPLAY_IMAGE_MAX_HEIGHT,
+    };
+    crate::image_util::validate_png_or_baseline_jpeg(bytes, limits)
+        .map(|v| ValidatedDisplayImage {
+            format: v.format,
+            width: v.width,
+            height: v.height,
+        })
+        .map_err(|err| match err {
+            crate::image_util::ImageValidationError::TooLarge(msg) => {
+                DisplayImageError::TooLarge(msg)
             }
-            while i < bytes.len() && bytes[i] == 0xFF {
-                i += 1;
+            crate::image_util::ImageValidationError::Invalid(msg) => {
+                DisplayImageError::Invalid(msg)
             }
-            if i >= bytes.len() {
-                break;
-            }
-            let marker = bytes[i];
-            i += 1;
-            if marker == 0x00 {
-                return Err(DisplayImageError::Invalid(
-                    "unexpected stuffed byte 0xFF 0x00 before SOS".into(),
-                ));
-            }
-            // Standalone markers without a length field.
-            if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
-                continue;
-            }
-            // EOI or SOS before any SOF0.
-            if marker == 0xD9 || marker == 0xDA {
-                break;
-            }
-            if i + 2 > bytes.len() {
-                return Err(DisplayImageError::Invalid(
-                    "truncated JPEG marker length".into(),
-                ));
-            }
-            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
-            if seg_len < 2 || i + seg_len > bytes.len() {
-                return Err(DisplayImageError::Invalid(
-                    "invalid or truncated JPEG segment".into(),
-                ));
-            }
-            if marker == 0xC2 {
-                return Err(DisplayImageError::Invalid(
-                    "progressive JPEG (SOF2) is not supported; use baseline JPEG (SOF0) or PNG"
-                        .into(),
-                ));
-            }
-            if matches!(
-                marker,
-                0xC1 | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-            ) {
-                return Err(DisplayImageError::Invalid(format!(
-                    "unsupported JPEG SOF marker 0x{marker:02X}; only baseline JPEG (SOF0) is supported"
-                )));
-            }
-            if marker == 0xC0 {
-                if seg_len < 7 {
-                    return Err(DisplayImageError::Invalid(
-                        "truncated JPEG SOF0 header".into(),
-                    ));
-                }
-                let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
-                let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
-                if width == 0
-                    || height == 0
-                    || width > DISPLAY_IMAGE_MAX_WIDTH
-                    || height > DISPLAY_IMAGE_MAX_HEIGHT
-                {
-                    return Err(DisplayImageError::Invalid(format!(
-                        "JPEG dimensions {width}x{height} out of allowed 1..={DISPLAY_IMAGE_MAX_WIDTH} x 1..={DISPLAY_IMAGE_MAX_HEIGHT} bounds"
-                    )));
-                }
-                return Ok(ValidatedDisplayImage {
-                    format: "jpeg",
-                    width,
-                    height,
-                });
-            }
-            i += seg_len;
-        }
-        return Err(DisplayImageError::Invalid(
-            "JPEG missing baseline SOF0 header".into(),
-        ));
-    }
-
-    Err(DisplayImageError::Invalid(
-        "unsupported image format; expected PNG or baseline JPEG (SOF0)".into(),
-    ))
+        })
 }
 
 #[derive(Default, Deserialize)]
@@ -1516,6 +1406,137 @@ pub(super) async fn device_dismiss_image(
         "ok": true,
         "task_id": task_id,
         "device": id,
+    })))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CameraSnapshotBody {
+    #[serde(default)]
+    max_width: Option<u32>,
+    #[serde(default)]
+    quality: Option<u8>,
+}
+
+/// Request an on-demand JPEG snapshot from a connected camera-capable device.
+/// Captured image bytes and Base64 stay strictly in memory and are never
+/// written to SQLite or disk.
+pub(super) async fn device_camera_snapshot(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    lan_exempt: Option<axum::Extension<super::LanExemptUnauthenticated>>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    super::reject_lan_exempt_loopback_device(&state, lan_exempt.as_ref(), &id)?;
+    let req: CameraSnapshotBody = if body.is_empty() {
+        CameraSnapshotBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid camera snapshot JSON: {e}") })),
+            )
+        })?
+    };
+    let max_width = req
+        .max_width
+        .map(|w| w.clamp(160, 1280))
+        .unwrap_or(crate::gateway::DEFAULT_CAMERA_MAX_WIDTH);
+    let quality = req
+        .quality
+        .map(|q| q.clamp(4, 63))
+        .unwrap_or(crate::gateway::DEFAULT_CAMERA_QUALITY);
+
+    if !state.hub.device_exists(&id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": format!("unknown device '{id}'"),
+                "code": crate::tool::camera::VISION_NO_DEVICE,
+            })),
+        ));
+    }
+    if !state
+        .hub
+        .device_supports(&id, crate::gateway::CAMERA_CAPABILITY)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("device '{id}' has no camera capability"),
+                "code": crate::tool::camera::VISION_CAPABILITY_MISSING,
+            })),
+        ));
+    }
+    if !state
+        .hub
+        .device_online_with_cap(&id, crate::gateway::CAMERA_CAPABILITY)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("device '{id}' is offline"),
+                "code": crate::tool::camera::VISION_OFFLINE,
+            })),
+        ));
+    }
+
+    let snap = state
+        .hub
+        .request_camera_capture(
+            &id,
+            max_width,
+            quality,
+            crate::gateway::DEFAULT_CAMERA_CAPTURE_TIMEOUT,
+        )
+        .await
+        .map_err(|err| {
+            use crate::gateway::CameraCaptureError;
+            let (status, code) = match &err {
+                CameraCaptureError::UnknownDevice(_) => {
+                    (StatusCode::NOT_FOUND, crate::tool::camera::VISION_NO_DEVICE)
+                }
+                CameraCaptureError::Unsupported(_) => (
+                    StatusCode::CONFLICT,
+                    crate::tool::camera::VISION_CAPABILITY_MISSING,
+                ),
+                CameraCaptureError::Offline(_) => {
+                    (StatusCode::CONFLICT, crate::tool::camera::VISION_OFFLINE)
+                }
+                CameraCaptureError::Timeout(_) => (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    crate::tool::camera::VISION_TIMEOUT,
+                ),
+                CameraCaptureError::TooManyPending => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    crate::tool::camera::VISION_CAPTURE_FAILED,
+                ),
+                CameraCaptureError::Transport(_)
+                | CameraCaptureError::DeviceFailed(_)
+                | CameraCaptureError::InvalidFrame(_) => (
+                    StatusCode::BAD_GATEWAY,
+                    crate::tool::camera::VISION_CAPTURE_FAILED,
+                ),
+            };
+            (
+                status,
+                Json(json!({
+                    "error": err.to_string(),
+                    "code": code,
+                })),
+            )
+        })?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "task_id": snap.task_id,
+        "device": snap.device,
+        "format": snap.format,
+        "width": snap.width,
+        "height": snap.height,
+        "bytes": snap.jpeg_bytes.len(),
+        "image_b64": snap.image_b64,
+        "ts_ms": snap.ts_ms,
     })))
 }
 

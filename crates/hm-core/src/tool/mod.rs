@@ -5,6 +5,7 @@
 //! success are separate; unknown stays unknown (never "success").
 
 mod argument_schema;
+pub mod camera;
 pub mod catalog;
 pub mod home;
 pub mod http;

@@ -92,6 +92,34 @@ export const dismissDeviceImage = (id: string, opts?: RequestOptions) =>
     opts,
   )
 
+export interface CameraSnapshotRequest {
+  max_width?: number
+  quality?: number
+}
+
+export interface CameraSnapshotResult {
+  ok: boolean
+  task_id?: string
+  device: string
+  format: string
+  width: number
+  height: number
+  bytes: number
+  image_b64: string
+  ts_ms: number
+}
+
+export const snapshotDeviceCamera = (
+  id: string,
+  body: CameraSnapshotRequest = {},
+  opts?: RequestOptions,
+) =>
+  request<CameraSnapshotResult>(
+    `/api/v0/devices/${encodeURIComponent(id)}/camera/snapshot`,
+    { method: 'POST', body: JSON.stringify(body) },
+    { timeoutMs: 15000, ...opts },
+  )
+
 export interface DeviceMeta {
   name: string
   room: string

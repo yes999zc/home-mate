@@ -297,7 +297,7 @@ async fn context_ttl_schema11_upgrade_restart_reset_and_actual_prompt() {
             session
         };
         let store = Arc::new(hm_core::store::Store::open(&path).unwrap());
-        assert_eq!(store.schema_version().unwrap(), 15);
+        assert_eq!(store.schema_version().unwrap(), 16);
         let llm = FakeLlm::new(vec![Scripted::Text {
             chunks: vec!["迁移后的回答。".into()],
         }]);

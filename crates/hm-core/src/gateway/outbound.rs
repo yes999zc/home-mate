@@ -210,7 +210,7 @@ impl OutboundSender {
     /// Classify a frame when the caller does not specify an explicit audio
     /// channel tier (`PlayChunk`/`PlayEnd` callers that know the active play's
     /// channel route directly through [`Self::send_tier`]).
-    fn default_tier_for(frame: &CoreFrame) -> OutboundTier {
+    pub(super) fn default_tier_for(frame: &CoreFrame) -> OutboundTier {
         match frame {
             CoreFrame::HelloAck { .. }
             | CoreFrame::HelloReject { .. }
@@ -229,7 +229,8 @@ impl OutboundSender {
             | CoreFrame::ConfigValidate { .. }
             | CoreFrame::ConfigApply { .. }
             | CoreFrame::OtaUpgrade { .. }
-            | CoreFrame::DismissImage { .. } => OutboundTier::Control,
+            | CoreFrame::DismissImage { .. }
+            | CoreFrame::CameraCapture { .. } => OutboundTier::Control,
             CoreFrame::DisplayImage { .. } => OutboundTier::Media,
             CoreFrame::Play { channel, .. } | CoreFrame::PlayBegin { channel, .. }
                 if channel.as_deref() == Some("media") =>
@@ -520,7 +521,7 @@ impl OutboundReceiver {
 impl DeviceHub {
     // --- outbound API used by the pipeline and tools ---------------------------
 
-    fn resolve_device_outbound(
+    pub(super) fn resolve_device_outbound(
         st: &HubState,
         device: &str,
     ) -> Result<(u64, OutboundSender), String> {
@@ -560,7 +561,7 @@ impl DeviceHub {
         self.send_via_outbound_tier(tx, tier, frame)
     }
 
-    fn send_via_outbound_tier(
+    pub(super) fn send_via_outbound_tier(
         &self,
         tx: &OutboundSender,
         tier: OutboundTier,

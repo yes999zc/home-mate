@@ -29,6 +29,7 @@ import LoadingBlock from '../components/LoadingBlock.vue'
 import DeviceFreshnessNotice from '../components/DeviceFreshnessNotice.vue'
 import EmptyState from '../components/EmptyState.vue'
 import AppIcon from '../components/AppIcon.vue'
+import Pill from '../components/Pill.vue'
 import DeviceListCard from '../components/device/DeviceListCard.vue'
 import DeviceMetaCard from '../components/device/DeviceMetaCard.vue'
 import AudioGateCard from '../components/device/AudioGateCard.vue'
@@ -38,6 +39,7 @@ import LedCard from '../components/device/LedCard.vue'
 import MuteCard from '../components/device/MuteCard.vue'
 import BluetoothCard from '../components/device/BluetoothCard.vue'
 import DisplayImageCard from '../components/device/DisplayImageCard.vue'
+import CameraSnapshotCard from '../components/device/CameraSnapshotCard.vue'
 import MicCard from '../components/device/MicCard.vue'
 import AcousticsCard from '../components/device/AcousticsCard.vue'
 import ReminderCard from '../components/device/ReminderCard.vue'
@@ -92,6 +94,9 @@ const toneCapable = computed(() => supportsCoreTone(selectedGateway.value?.capab
         <section :key="selected.device" class="device">
           <header class="device__head">
             <h2 class="device__name">{{ deviceName(selected.device) }}</h2>
+            <Pill v-if="selectedGateway?.capabilities?.includes('camera')" tone="info" size="sm">
+              <AppIcon name="camera" :size="12" /> {{ t('cameraReadyBadge') }}
+            </Pill>
             <span class="device__meta mono">
               {{ selected.device }}
               <template v-if="deviceRoom(selected.device)"> · {{ deviceRoom(selected.device) }}</template>
@@ -124,6 +129,12 @@ const toneCapable = computed(() => supportsCoreTone(selectedGateway.value?.capab
           <DisplayImageCard
             v-if="selectedGateway?.capabilities?.includes('display_image')"
             :key="`dimg-${selected.device}`"
+            :device="selected"
+            :gateway-device="selectedGateway"
+          />
+          <CameraSnapshotCard
+            v-if="selectedGateway?.capabilities?.includes('camera')"
+            :key="`cam-${selected.device}`"
             :device="selected"
             :gateway-device="selectedGateway"
           />

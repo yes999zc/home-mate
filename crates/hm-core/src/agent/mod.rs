@@ -446,6 +446,8 @@ pub struct AgentEnv {
     pub user_md: Option<std::sync::Arc<crate::user_md::UserMdService>>,
     /// W3 (#78): explicit default scope context when callers do not pass one per-turn.
     pub scope: crate::working_memory::ScopeContext,
+    /// Optional device hub for per-device capability gating (e.g. `"camera"`).
+    pub hub: Option<std::sync::Arc<crate::gateway::DeviceHub>>,
     pub assistant_name: String,
     /// Give up on a stream that produced no event within this budget —
     /// guards against the observed "200 then silence" provider failure.
@@ -769,10 +771,24 @@ async fn turn_body(
     // The capability block is rendered from the registry (R1h/RH-3): adding or
     // removing a service changes this line's output, never prompt.rs's text.
     let mut messages: Vec<WireMessage> = Vec::new();
+    // Camera exposure requires a trusted physical device origin; a text
+    // ScopeBinding clears `physical_device_id()` and must not expose `camera_look`.
+    let camera_device_id = authority.physical_device_id();
+    let device_has_camera = camera_device_id
+        .zip(env.hub.as_ref())
+        .is_some_and(|(dev, hub)| {
+            hub.device_online_with_cap(dev, crate::gateway::CAMERA_CAPABILITY)
+        });
+    let mut ready_caps = env.registry.ready_capabilities();
+    let mut unavail_caps = env.registry.unavailable_services();
+    if !device_has_camera {
+        ready_caps.retain(|s| s.service != "vision");
+        unavail_caps.retain(|s| s.service != "vision");
+    }
     let mut system = prompt::system_prompt_with_preferences(
         &env.assistant_name,
-        &env.registry.ready_capabilities(),
-        &env.registry.unavailable_services(),
+        &ready_caps,
+        &unavail_caps,
         delivery,
         &env.prompt_preferences,
     );
@@ -883,7 +899,22 @@ async fn turn_body(
         }
 
         // One model call with bounded retry on transient provider failures.
-        let catalog = env.registry.catalog().map_err(|e| e.to_string())?;
+        let raw_catalog = env.registry.catalog().map_err(|e| e.to_string())?;
+        let device_has_camera_now =
+            camera_device_id
+                .zip(env.hub.as_ref())
+                .is_some_and(|(dev, hub)| {
+                    hub.device_online_with_cap(dev, crate::gateway::CAMERA_CAPABILITY)
+                });
+        let allow_camera_look = device_has_camera_now
+            && raw_catalog
+                .tool("camera_look")
+                .is_some_and(|t| t.availability() == crate::tool::Availability::Ready);
+        let catalog = if allow_camera_look {
+            raw_catalog
+        } else {
+            raw_catalog.without_canonical_names(&["camera_look"])
+        };
         let tool_specs = catalog.specs();
         let mut call_outcome: Option<CallOutcome> = None;
         let mut llm_gave_up: Option<String> = None;

@@ -8,7 +8,7 @@
 export default {
   // ── Services page ──
   servicesTitle: '服务',
-  servicesSub: '外部服务：对话模型、备用模型、语音识别、语音合成，以及全双工实时语音引擎。音乐、天气、新闻与 Home Assistant 在「工具」页。',
+  servicesSub: '外部服务：对话模型、备用模型、语音识别、语音合成、全双工实时语音引擎与视觉模型（Vision）。音乐、天气、新闻与 Home Assistant 在「工具」页。',
   serviceLlm: '对话模型（LLM）',
   serviceLlmHint: '助手日常对话使用的模型。',
   serviceLlmFallback: '对话模型兜底',
@@ -290,4 +290,19 @@ export default {
   realtimeSave: '保存 S2S 配置',
   realtimeTest: '测试 S2S 连通性',
   realtimeTestOk: 'S2S 连通正常（{ms}ms）',
+  visionTitle: '视觉模型（Vision）',
+  visionHint: 'OpenAI 兼容多模态接口；仅对声明 camera 能力的设备开放「看一看」工具，抓拍图片仅驻内存不落盘。',
+  visionEnabled: '启用视觉模型',
+  visionBaseUrl: '接口地址',
+  visionBaseUrlHint: '填写根地址（通常以 /v1 结尾），支持公网 HTTPS 或局域网自建 VLM（如 Ollama/oMLX）；禁用重定向与私密元信息地址。',
+  visionModel: '视觉模型名',
+  visionModelHint: '例如 gpt-4o-mini、qwen2.5-vl 或本地多模态模型 ID',
+  visionTimeout: '请求超时（2–60 秒）',
+  visionApiKey: 'Vision API 密钥',
+  visionApiKeyHint: 'Vault 加密存储，只写不回显；留空保留已存密钥，局域网免鉴权服务可不填。',
+  visionApiKeyClear: '清除已保存密钥',
+  visionSave: '保存视觉配置',
+  visionTest: '测试视觉连接',
+  visionTestOk: '✓ {model} 可用：{sample}（{ms}ms）',
+  visionTestFail: '✗ {detail}',
 } as const

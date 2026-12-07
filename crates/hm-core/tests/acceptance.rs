@@ -87,6 +87,7 @@ fn make_env_fast_timeout(
         shared_memory: None,
         user_md: None,
         scope: Default::default(),
+        hub: None,
         assistant_name: "高达".into(),
         llm_fallback: None,
         llm_first_event_timeout: timeout,

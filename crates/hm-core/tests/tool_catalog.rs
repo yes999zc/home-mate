@@ -125,6 +125,7 @@ fn env(registry: Arc<Registry>, model: Arc<dyn LlmClient>) -> Arc<AgentEnv> {
         shared_memory: None,
         user_md: None,
         scope: Default::default(),
+        hub: None,
         assistant_name: "fixture".into(),
         llm_first_event_timeout: std::time::Duration::from_secs(2),
     })

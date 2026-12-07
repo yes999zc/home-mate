@@ -1093,6 +1093,59 @@ async fn transient_reconnect_during_preparing_and_pushing_does_not_fail_ota() {
     cleanup(&env);
 }
 
+#[tokio::test]
+async fn ota_service_new_cleans_orphaned_staging_files() {
+    let data_dir = std::env::temp_dir().join(format!(
+        "hm-ota-staging-clean-{}-{}",
+        std::process::id(),
+        crate::id::now_ms()
+    ));
+    let cache_dir = data_dir.join(OTA_CACHE_DIR);
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let orphan1 = cache_dir.join(".staging-ota-orphan-1");
+    let orphan2 = cache_dir.join(".staging-ota-orphan-2");
+    let keep = cache_dir.join("keep-file.txt");
+    std::fs::write(&orphan1, b"partial").unwrap();
+    std::fs::write(&orphan2, b"partial2").unwrap();
+    std::fs::write(&keep, b"keep").unwrap();
+
+    let hub = DeviceHub::new();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let _service = OtaService::new(hub, store, &data_dir);
+
+    assert!(!orphan1.exists(), "orphan staging file 1 must be removed");
+    assert!(!orphan2.exists(), "orphan staging file 2 must be removed");
+    assert!(keep.exists(), "non-staging cache files must remain intact");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn sweep_timeout_purges_device_download_tokens() {
+    let env = env_with("r1-sweep-tok", &[OTA_SELF_INSTALL_CAPABILITY], true);
+    let artifact = put_artifact(&env, b"sweep-token-apk");
+    let receipt = env
+        .service
+        .apply("r1-sweep-tok", &artifact.artifact_id, Some(462))
+        .unwrap();
+    assert_eq!(env.service.status("r1-sweep-tok").state, OtaState::Pushing);
+
+    env.service.set_stage_timeout_ms(0);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    env.service.sweep();
+
+    assert_eq!(env.service.status("r1-sweep-tok").state, OtaState::Failed);
+    assert_eq!(env.service.outstanding_tokens("r1-sweep-tok"), 0);
+    let err = env
+        .service
+        .consume_token(&receipt.token, None)
+        .expect_err("timed-out sweep must purge download token");
+    assert!(
+        err.contains("unknown or expired token"),
+        "expected unknown or expired token after token purge, got {err:?}"
+    );
+    cleanup(&env);
+}
+
 fn cleanup(env: &TestEnv) {
     let _ = std::fs::remove_dir_all(&env.data_dir);
 }

@@ -307,8 +307,8 @@ esac
 MANIFEST="$APP_DIR/src/main/AndroidManifest.xml"
 VERSION_NAME="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' "$MANIFEST" | head -n 1)"
 VERSION_CODE="$(sed -n 's/.*android:versionCode="\([0-9]*\)".*/\1/p' "$MANIFEST" | head -n 1)"
-VERSION_NAME="${VERSION_NAME:-0.6.2}"
-VERSION_CODE="${VERSION_CODE:-456}"
+VERSION_NAME="${VERSION_NAME:-0.7.0}"
+VERSION_CODE="${VERSION_CODE:-457}"
 
 RES_ZIP="$OUT_BASE/intermediates/res.zip"
 GEN_DIR="$OUT_BASE/generated/r"

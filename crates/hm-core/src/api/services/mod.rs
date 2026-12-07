@@ -4,6 +4,7 @@ mod personal;
 mod sockets;
 pub(crate) mod system;
 mod tools;
+mod vision;
 
 pub(super) use diag::*;
 pub(super) use persona::*;
@@ -19,6 +20,7 @@ pub(super) use system::{
     fleet_self_put, fleet_wake,
 };
 pub(super) use tools::*;
+pub(super) use vision::*;
 
 use super::*;
 use axum::extract::{Path, Query, State};

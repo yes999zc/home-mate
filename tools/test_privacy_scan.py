@@ -52,7 +52,7 @@ class PatternBoundaryTest(unittest.TestCase):
         self.assertIsNone(kinds["lan-ip"].search("core at 10.0.0.5:8930"))
         self.assertIsNotNone(kinds["tailscale-ip"].search("ts http://100.67.1.2/"))
         self.assertIsNone(kinds["tailscale-ip"].search("ts http://100.68.1.2/"))
-        self.assertIsNotNone(kinds["local-user-path"].search("log in /Users/alice/x"))
+        self.assertIsNotNone(kinds["local-user-path"].search("log in /Users/bakeyzhang/x"))
         self.assertIsNone(kinds["local-user-path"].search("log in /home/runner/work"))
         self.assertIsNotNone(kinds["private-doc-path"].search("see docs/MILESTONES.md"))
         self.assertIsNotNone(kinds["private-doc-path"].search("see docs/d/plan.md"))

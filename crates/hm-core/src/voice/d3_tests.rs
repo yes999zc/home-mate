@@ -660,6 +660,7 @@ async fn home_action_turn_auto_exits_followup_window_and_drops_trailing_model_qu
         shared_memory: None,
         user_md: None,
         scope: Default::default(),
+        hub: None,
         prompt_preferences: Default::default(),
         assistant_name: crate::ASSISTANT_NAME.into(),
         llm_first_event_timeout: std::time::Duration::from_secs(5),

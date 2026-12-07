@@ -255,6 +255,7 @@ async fn multi_tool_batch_stops_before_second_tool_when_cancelled() {
         shared_memory: None,
         user_md: None,
         scope: Default::default(),
+        hub: None,
         assistant_name: "高达".into(),
         llm_first_event_timeout: std::time::Duration::from_secs(2),
     });

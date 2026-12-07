@@ -39,12 +39,12 @@
 
 | Device / Form Factor | Deployment Mode | NAS Required? | Difficulty | Repository |
 | :--- | :--- | :--- | :--- | :--- |
-| **NAS / Linux / macOS / Windows Docker** | Full Docker Hub (`hm-core` + Silero VAD + Web Console `:8930`) | Self-hosted Hub | Beginner | [home-mate (v0.6.2)](https://github.com/yes999zc/home-mate/releases/latest) |
-| **Phicomm R1** | Zero-compile one-click installer (`HomeMate-R1-Installer` + signed Core & Gateway APKs; or NAS split) | **No** (Zero NAS) | Beginner | [home-mate-gateway-android (v2.6.2)](https://github.com/yes999zc/home-mate-gateway-android/releases/latest) |
-| **Android Phone / Tablet / 86 Wall Panel** | Zero-dependency signed APK (Android 5–16) with Pixel Pet & offline KWS | **Yes** *(or Zero-NAS dual-APK via 3.3)* | Beginner | [home-mate-gateway-android (v2.6.2)](https://github.com/yes999zc/home-mate-gateway-android/releases/latest) |
-| **ESP32-S3 Displays & Headless** | CHD 3.5" / CubeBox 1.54" / Headless (`ESP-IDF 6.1`, **16 MB Flash + 8 MB OPI PSRAM**) | **Yes** | Moderate (USB flash) | [home-mate-gateway-esp32 (v0.1.2)](https://github.com/yes999zc/home-mate-gateway-esp32/releases/latest) |
-| **Xiaomi AI Speaker Pro (LX06)** | **256 MB**: On-speaker dual-wake standalone<br/>**128 MB**: Experimental `--thin` gateway | 256 MB: **No**<br/>128 MB: **Yes** | Moderate (SSH unlock) | [home-mate-gateway-linux (v0.3.1)](https://github.com/yes999zc/home-mate-gateway-linux/releases/latest) |
-| **Amazon Echo Dot 2 (RS03QR)** | On-speaker 512 MB standalone (`emOS` + 7-mic HW-ref AEC + A/B OTA) | **No** | Advanced (Bootrom + build) | [home-mate-gateway-linux (v0.3.1)](https://github.com/yes999zc/home-mate-gateway-linux/releases/latest) |
+| **NAS / Linux / macOS / Windows Docker** | Full Docker Hub (`hm-core` + Silero VAD + Web Console `:8930`) | Self-hosted Hub | Beginner | [home-mate (v0.7.0)](https://github.com/yes999zc/home-mate/releases/latest) |
+| **Phicomm R1** | Zero-compile one-click installer (`HomeMate-R1-Installer` + signed Core & Gateway APKs; or NAS split) | **No** (Zero NAS) | Beginner | [home-mate-gateway-android (v2.6.3)](https://github.com/yes999zc/home-mate-gateway-android/releases/latest) |
+| **Android Phone / Tablet / 86 Wall Panel** | Zero-dependency signed APK (Android 5–16) with Pixel Pet & offline KWS | **Yes** *(or Zero-NAS dual-APK via 3.3)* | Beginner | [home-mate-gateway-android (v2.6.3)](https://github.com/yes999zc/home-mate-gateway-android/releases/latest) |
+| **ESP32-S3 Displays & Headless** | CHD 3.5" / CubeBox 1.54" / Headless (`ESP-IDF 6.1`, **16 MB Flash + 8 MB OPI PSRAM**) | **Yes** | Moderate (USB flash) | [home-mate-gateway-esp32 (v0.2.0)](https://github.com/yes999zc/home-mate-gateway-esp32/releases/latest) |
+| **Xiaomi AI Speaker Pro (LX06)** | **256 MB**: On-speaker dual-wake standalone<br/>**128 MB**: Experimental `--thin` gateway | 256 MB: **No**<br/>128 MB: **Yes** | Moderate (SSH unlock) | [home-mate-gateway-linux (v0.3.2)](https://github.com/yes999zc/home-mate-gateway-linux/releases/latest) |
+| **Amazon Echo Dot 2 (RS03QR)** | On-speaker 512 MB standalone (`emOS` + 7-mic HW-ref AEC + A/B OTA) | **No** | Advanced (Bootrom + build) | [home-mate-gateway-linux (v0.3.2)](https://github.com/yes999zc/home-mate-gateway-linux/releases/latest) |
 
 > Legacy single-board repos (`home-mate-gateway-dot2` and `home-mate-gateway-lx06`) have been unified into **[yes999zc/home-mate-gateway-linux](https://github.com/yes999zc/home-mate-gateway-linux)**.
 
@@ -56,7 +56,7 @@
 > **Before You Start (3 Prerequisites for All Devices)**
 > 1. **Same 2.4 GHz Home Wi-Fi**: Phicomm R1, Xiaomi LX06, and ESP32-S3 only connect to **2.4 GHz Wi-Fi** (keep PC, phone, and speakers on the same router with AP isolation disabled).
 > 2. **3 Cloud API Keys Ready (or local OpenAI-compatible services)**: After installing, you will enter **LLM** (e.g. DeepSeek / OpenAI) + **ASR** (e.g. SiliconFlow / OpenAI) + **TTS** (e.g. Volcengine / SiliconFlow) in `http://<CORE_IP>:8930` (see **Section 3.9** below).
-> 3. **Pick a Zero-Compile Track First**: For the smoothest start, use **Android App**, **Phicomm R1 One-Click Installer (`HomeMate-R1-Installer-v2.6.2.zip`)**, **Spare Android Dual-APK**, or **NAS Docker**.
+> 3. **Pick a Zero-Compile Track First**: For the smoothest start, use **Android App**, **Phicomm R1 One-Click Installer (`HomeMate-R1-Installer-v2.6.3.zip`)**, **Spare Android Dual-APK**, or **NAS Docker**.
 
 Every supported device below includes prerequisites, step-by-step instructions, and a collapsible copy-paste guide for AI coding assistants.
 
@@ -92,7 +92,7 @@ docker run -d --name hm-core --restart unless-stopped \
 <summary><strong>AI Coding Assistant Guide — NAS / Computer Full Docker Hub</strong></summary>
 
 ```text
-Help me deploy the standard FULL Docker hm-core (v0.6.2) from yes999zc/home-mate on my LAN NAS/computer (<NAS_IP>):
+Help me deploy the standard FULL Docker hm-core (v0.7.0) from yes999zc/home-mate on my LAN NAS/computer (<NAS_IP>):
 1. Match host OS: on Linux NAS use --network host after mkdir -p ./data && sudo chown -R 1000:1001 ./data (non-root UID/GID 1000:1001); on macOS/Windows Docker Desktop use -p 8930:8930 -p 8932:8932 -p 8933:8933/udp instead of --network host.
 2. Run ghcr.io/yes999zc/home-mate:latest (NEVER --slim) with HM_GATEWAY_ALLOW_LAN=1 and ./data:/data volume.
 3. Verify container health and http://<NAS_IP>:8930/ returns HTTP 200.
@@ -112,7 +112,7 @@ Zero compile, zero root, zero disassembly: unzip the R1 Installer, double-click 
 
 ```bash
 # Beginner zero-compile flow:
-# 1. Download & extract HomeMate-R1-Installer-v2.6.2.zip from yes999zc/home-mate-gateway-android Release v2.6.2
+# 1. Download & extract HomeMate-R1-Installer-v2.6.3.zip from yes999zc/home-mate-gateway-android Release v2.6.3
 # 2. Windows: double-click install_r1_windows.bat (Allow Firewall); macOS: right-click -> Open install_r1_macos.command
 
 # Or run directly via CLI (auto-downloads signed Core + Gateway APKs, zero NAS):
@@ -127,9 +127,9 @@ python3 provision_r1.py --ip <R1_IP> --device-id r1-study --core-host <NAS_IP> -
 
 ```text
 Help me deploy Home Mate onto my Phicomm R1 speaker (<R1_IP>, stock 3448 unrooted firmware already on 2.4 GHz Wi-Fi):
-1. Download and extract HomeMate-R1-Installer-v2.6.2.zip from yes999zc/home-mate-gateway-android Release v2.6.2 (keep provision_r1.py together with firstinstall/hm-dl.dex).
+1. Download and extract HomeMate-R1-Installer-v2.6.3.zip from yes999zc/home-mate-gateway-android Release v2.6.3 (keep provision_r1.py together with firstinstall/hm-dl.dex).
 2. Verify Python 3 and adb are installed (on Windows remind me to allow Python through Windows Defender Firewall; if --discover misses due to cold ARP cache, guide me to check the router client list).
-3. Run the wizard (or python3 provision_r1.py --ip <R1_IP> --device-id r1-study --core-host 127.0.0.1 --room "Study" --auto-download): it auto-downloads signed HomeMate-Core-v0.6.2-android-armeabi-v7a.apk from yes999zc/home-mate v0.6.2 plus the v2.6.2 universal gateway APK, verifies SHA256SUMS.txt, pushes 25 KB hm-dl.dex, disconnects ADB on HTTP hello, and finishes over pure HTTP (never run foreground adb install -r on stock R1). For NAS split mode, pass --core-host <NAS_IP> instead.
+3. Run the wizard (or python3 provision_r1.py --ip <R1_IP> --device-id r1-study --core-host 127.0.0.1 --room "Study" --auto-download): it auto-downloads signed HomeMate-Core-v0.7.0-android-armeabi-v7a.apk from yes999zc/home-mate v0.7.0 plus the v2.6.3 universal gateway APK, verifies SHA256SUMS.txt, pushes 25 KB hm-dl.dex, disconnects ADB on HTTP hello, and finishes over pure HTTP (never run foreground adb install -r on stock R1). For NAS split mode, pass --core-host <NAS_IP> instead.
 4. Confirm exit 0 and empty adb devices; open http://<R1_IP>:8930 to set the admin password, configure LLM/ASR/TTS, and test wake-up. Never disable loopback lock or commit real tokens.
 ```
 
@@ -140,15 +140,15 @@ Help me deploy Home Mate onto my Phicomm R1 speaker (<R1_IP>, stock 3448 unroote
 Zero compile, zero NAS, zero root: install two prebuilt signed APKs (Companion Core + Gateway) right on a spare Android phone or tablet.
 
 - A spare Android device (Android 5–16, unrooted, 64-bit or 32-bit) plugged in on Wi-Fi.
-- Download two prebuilt signed APKs directly (no compiling): (1) HomeMate-Core-v0.6.2-android-universal.apk from yes999zc/home-mate v0.6.2; (2) HomeMate-Gateway-v2.6.2-universal.apk (or full-arm64.apk) from yes999zc/home-mate-gateway-android v2.6.2.
+- Download two prebuilt signed APKs directly (no compiling): (1) HomeMate-Core-v0.7.0-android-universal.apk from yes999zc/home-mate v0.7.0; (2) HomeMate-Gateway-v2.6.3-universal.apk (or full-arm64.apk) from yes999zc/home-mate-gateway-android v2.6.3.
 - Whitelist both apps from Android Battery Optimization so the OS does not sleep the local voice brain.
 
 ```bash
 # Zero-compile 4-step setup (directly on your spare Android device):
-# 1. Download Companion Core APK from https://github.com/yes999zc/home-mate/releases/tag/v0.6.2
-#    -> HomeMate-Core-v0.6.2-android-universal.apk (or armeabi-v7a.apk for 32-bit)
-# 2. Download Gateway APK from https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.2
-#    -> HomeMate-Gateway-v2.6.2-full-arm64.apk (or universal.apk if unsure)
+# 1. Download Companion Core APK from https://github.com/yes999zc/home-mate/releases/tag/v0.7.0
+#    -> HomeMate-Core-v0.7.0-android-universal.apk (or armeabi-v7a.apk for 32-bit)
+# 2. Download Gateway APK from https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.3
+#    -> HomeMate-Gateway-v2.6.3-full-arm64.apk (or universal.apk if unsure)
 # 3. Install both APKs & whitelist from battery optimization; open Core first, then Gateway -> 127.0.0.1:8932
 # 4. Browse http://<DEVICE_IP>:8930 to configure LLM / ASR / TTS and test wake-up
 # (Developers building from source: ./tools/build_android_core_apk.sh --abi universal)
@@ -160,8 +160,8 @@ Zero compile, zero NAS, zero root: install two prebuilt signed APKs (Companion C
 ```text
 Help me turn my spare Android device (Android 5-16, unrooted) into a zero-compile, No-NAS Home Mate all-in-one node:
 1. Download both prebuilt signed APKs and verify SHA256SUMS.txt:
-   - Companion Core: HomeMate-Core-v0.6.2-android-universal.apk (or compact armeabi-v7a.apk for 32-bit) from yes999zc/home-mate Release v0.6.2
-   - Gateway App: HomeMate-Gateway-v2.6.2-full-arm64.apk (or universal.apk for 32-bit / unsure) from yes999zc/home-mate-gateway-android Release v2.6.2
+   - Companion Core: HomeMate-Core-v0.7.0-android-universal.apk (or compact armeabi-v7a.apk for 32-bit) from yes999zc/home-mate Release v0.7.0
+   - Gateway App: HomeMate-Gateway-v2.6.3-full-arm64.apk (or universal.apk for 32-bit / unsure) from yes999zc/home-mate-gateway-android Release v2.6.3
 2. Install BOTH APKs on the device (allow unknown sources and disable Battery Optimization for both). Launch Home Mate Core first (binds 127.0.0.1:8932 + Console :8930, loopback-locked by default).
 3. Launch Home Mate Gateway, grant Microphone permission, and point Core address to 127.0.0.1:8932.
 4. Browse http://<DEVICE_IP>:8930 to set the admin password, configure LLM / ASR / TTS, and test wake-up. Never commit real tokens or IPs.
@@ -277,13 +277,13 @@ Help me deploy Home Mate onto my Amazon Echo Dot 2 (RS03QR / AEOBC, node id dot2
 
 - Hardware minimum: ESP32-S3 with 16 MB QIO Flash + 8 MB OPI (Octal) PSRAM (4 MB/8 MB Flash boards will boot-loop) and a USB-C data cable (not charge-only).
 - Zero-CLI recommended: open https://harness.fan/en/flash/ in Chrome or Edge to flash any of the 3 boards in one click (preserves 0x9000 NVS & 0x800000 assets); offline CLI fallback uses esptool.
-- LAN Core v0.6.2+ running with HM_GATEWAY_ALLOW_LAN=1 (8932/tcp + 8933/udp open; or a standalone Android Core with Allow-LAN enabled).
+- LAN Core v0.7.0+ running with HM_GATEWAY_ALLOW_LAN=1 (8932/tcp + 8933/udp open; or a standalone Android Core with Allow-LAN enabled).
 - Built-in SoftAP setup & wake word: a fresh board opens Wi-Fi hotspot HomeMate-Setup-XXXX -> browse http://192.168.4.1/ to enter Wi-Fi & Core IP. Default WakeNet9 wake word on ESP32 is "Ni Hao Xiao Zhi" (different from "Ni Hao Xiao Rui" on Android/Linux).
 
 ```bash
 # Option A (Recommended, Zero CLI): open https://harness.fan/en/flash/ in Chrome / Edge and flash in one click
 
-# Option B (Offline CLI): install esptool and extract your board package from Release v0.1.2 (never erase entire flash)
+# Option B (Offline CLI): install esptool and extract your board package from Release v0.2.0 (never erase entire flash)
 pip install esptool
 
 # Windows (replace COM3 with your Device Manager port; hold BOOT + tap RST if needed)
@@ -299,9 +299,9 @@ esptool.py --chip esp32s3 -p /dev/cu.usbmodem* write_flash @flash_args
 <summary><strong>AI Coding Assistant Guide — ESP32-S3 Smart Display & Headless Terminal</strong></summary>
 
 ```text
-Help me flash my ESP32-S3 board (16 MB QIO Flash + 8 MB OPI PSRAM; CHD 3.5" / CubeBox 1.54" / Headless) from yes999zc/home-mate-gateway-esp32 (v0.1.2) and pair with Home Mate Core v0.6.2 at <NAS_IP>:
-1. Verify <NAS_IP>:8930/api/v0/status reports hm-core v0.6.2+ with HM_GATEWAY_ALLOW_LAN=1.
-2. First guide me to the zero-CLI Chrome/Edge Web Flasher at https://harness.fan/en/flash/ (same-origin manifests, preserves 0x9000 NVS & 0x800000 assets); for offline CLI, download the matching board tarball from Release v0.1.2, verify SHA256SUMS.txt, and run esptool.py --chip esp32s3 -p <PORT> write_flash @flash_args.
+Help me flash my ESP32-S3 board (16 MB QIO Flash + 8 MB OPI PSRAM; CHD 3.5" / CubeBox 1.54" / Headless) from yes999zc/home-mate-gateway-esp32 (v0.2.0) and pair with Home Mate Core v0.7.0 at <NAS_IP>:
+1. Verify <NAS_IP>:8930/api/v0/status reports hm-core v0.7.0+ with HM_GATEWAY_ALLOW_LAN=1.
+2. First guide me to the zero-CLI Chrome/Edge Web Flasher at https://harness.fan/en/flash/ (same-origin manifests, preserves 0x9000 NVS & 0x800000 assets); for offline CLI, download the matching board tarball from Release v0.2.0, verify SHA256SUMS.txt, and run esptool.py --chip esp32s3 -p <PORT> write_flash @flash_args.
 3. For a fresh board, walk me through connecting to hotspot HomeMate-Setup-XXXX -> http://192.168.4.1/ for 2.4 GHz Wi-Fi & Core setup.
 4. Verify :8932 connection, test the default WakeNet9 wake word ("Ni Hao Xiao Zhi"), and test DisplayImage.
 ```
@@ -312,14 +312,14 @@ Help me flash my ESP32-S3 board (16 MB QIO Flash + 8 MB OPI PSRAM; CHD 3.5" / Cu
 
 Download & install one signed APK directly on your Android device, auto-discover LAN Core via UDP :8933, with offline KWS, Silero VAD & Xiao Rui Pixel Pet.
 
-- Full Docker Core v0.6.2+ running on LAN (HM_GATEWAY_ALLOW_LAN=1) on the same Wi-Fi.
+- Full Docker Core v0.7.0+ running on LAN (HM_GATEWAY_ALLOW_LAN=1) on the same Wi-Fi.
 - Which APK? Pick full-arm64.apk for modern 64-bit phones/tablets, universal.apk for 32-bit 86 wall panels/older tablets (or if unsure), or slim.apk for remote-only control.
 - Grant Microphone permission on first launch; allow Overlay and disable Battery Optimization for Xiao Rui pet & background wake.
 
 ```bash
 # 5-step phone/tablet setup (no PC terminal needed):
 # 1. On your Android device, open https://github.com/yes999zc/home-mate-gateway-android/releases/latest
-#    Download HomeMate-Gateway-v2.6.2-full-arm64.apk (or universal.apk for 32-bit / 86 wall panels)
+#    Download HomeMate-Gateway-v2.6.3-full-arm64.apk (or universal.apk for 32-bit / 86 wall panels)
 # 2. Install the APK (enable "Install unknown apps" when prompted)
 # 3. Launch the App and grant Microphone permission (+ Overlay & disable Battery Optimization for background wake)
 # 4. Tap "Scan LAN Core" (or enter <NAS_IP>:8932) and paste the token from http://<NAS_IP>:8930
@@ -330,9 +330,9 @@ Download & install one signed APK directly on your Android device, auto-discover
 <summary><strong>AI Coding Assistant Guide — Android Phone / Tablet / 86 Wall Panel (with NAS Core)</strong></summary>
 
 ```text
-Help me connect Home Mate Android Gateway v2.6.2 (yes999zc/home-mate-gateway-android) to my LAN Home Mate Core at <NAS_IP>:
+Help me connect Home Mate Android Gateway v2.6.3 (yes999zc/home-mate-gateway-android) to my LAN Home Mate Core at <NAS_IP>:
 1. Check <NAS_IP>:8930/api/v0/status to verify Core is online with HM_GATEWAY_ALLOW_LAN=1 and UDP :8933 discovery.
-2. Help me pick the right Release v2.6.2 APK (full-arm64, universal, or slim).
+2. Help me pick the right Release v2.6.3 APK (full-arm64, universal, or slim).
 3. Guide me through Android permissions (unknown sources, Microphone, Overlay, battery whitelist), UDP scan in the App, copying the Bearer token from http://<NAS_IP>:8930 (or enabling lan_gateway_exempt), and testing wake-up.
 ```
 

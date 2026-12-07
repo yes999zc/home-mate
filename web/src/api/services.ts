@@ -807,3 +807,52 @@ export const stopS2sChat = (device: string, opts?: RequestOptions) =>
     { method: 'POST' },
     opts,
   )
+
+// ── Vision (Multimodal VLM for camera_look) ─────────────────────────────
+
+export interface VisionStatus {
+  enabled: boolean
+  base_url: string
+  model: string
+  timeout_secs: number
+  api_key_set: boolean
+  ready: boolean
+  state: 'ready' | 'disabled' | 'unconfigured' | string
+}
+
+export interface VisionPatch {
+  enabled: boolean
+  base_url?: string
+  model?: string
+  timeout_secs?: number
+  /** Write-only: omit to keep stored Vault secret, '' to clear, non-empty to replace. */
+  api_key?: string
+}
+
+export interface VisionProbe {
+  ok: boolean
+  state: string
+  code?: string
+  detail?: string
+  model?: string
+  sample?: string
+  http_requests: number
+  latency_ms: number
+}
+
+export const getVisionConfig = (opts?: RequestOptions) =>
+  request<VisionStatus>('/api/v0/config/services/vision', {}, opts)
+
+export const putVisionConfig = (patch: VisionPatch, opts?: RequestOptions) =>
+  request<VisionStatus>(
+    '/api/v0/config/services/vision',
+    { method: 'PUT', body: JSON.stringify(patch) },
+    { timeoutMs: 10000, ...opts },
+  )
+
+export const testVisionConfig = (opts?: RequestOptions) =>
+  request<VisionProbe>(
+    '/api/v0/config/services/vision/test',
+    { method: 'POST' },
+    { timeoutMs: 65000, ...opts },
+  )

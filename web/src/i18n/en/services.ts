@@ -8,7 +8,7 @@
 export default {
   // ── Services page ──
   servicesTitle: 'Services',
-  servicesSub: 'External services: the conversation model, its fallback, speech recognition, speech synthesis, and the full-duplex realtime voice engine. Music, weather, news and Home Assistant are on the Tools page.',
+  servicesSub: 'External services: the conversation model, its fallback, speech recognition, speech synthesis, full-duplex realtime voice engine, and vision model (VLM). Music, weather, news and Home Assistant are on the Tools page.',
   serviceLlm: 'Conversation model (LLM)',
   serviceLlmHint: 'The model the assistant uses for everyday conversation.',
   serviceLlmFallback: 'Conversation model fallback',
@@ -290,4 +290,19 @@ export default {
   realtimeSave: 'Save S2S config',
   realtimeTest: 'Test S2S connection',
   realtimeTestOk: 'S2S reachable ({ms}ms)',
+  visionTitle: 'Vision model (VLM)',
+  visionHint: 'OpenAI-compatible multimodal endpoint; exposes camera_look only on devices declaring camera, keeping snapshots memory-only.',
+  visionEnabled: 'Enable Vision model',
+  visionBaseUrl: 'Base URL',
+  visionBaseUrlHint: 'Root URL (usually ending with /v1) for cloud HTTPS or LAN VLM (e.g. Ollama/oMLX); redirects and metadata hosts are blocked.',
+  visionModel: 'Vision model',
+  visionModelHint: 'e.g. gpt-4o-mini, qwen2.5-vl, or local VLM model ID',
+  visionTimeout: 'Request timeout (2–60 s)',
+  visionApiKey: 'Vision API key',
+  visionApiKeyHint: 'Sealed in Vault, write-only; leave blank to keep stored key (optional for keyless LAN VLMs).',
+  visionApiKeyClear: 'Clear stored key',
+  visionSave: 'Save Vision config',
+  visionTest: 'Test Vision connection',
+  visionTestOk: '✓ {model} reachable: {sample} ({ms}ms)',
+  visionTestFail: '✗ {detail}',
 } as const

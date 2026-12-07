@@ -37,6 +37,9 @@ pub(super) async fn mode_get(
             "search".into(),
             crate::tool::search::status_json(&state.search),
         );
+        if let Ok(vision) = state.config.vision_status() {
+            obj.insert("vision".into(), vision);
+        }
         // #267: provider-agnostic Master Brain status & recent delegated tasks.
         obj.insert("master_brain".into(), state.master_brain.status_json());
         // M3: the live media sessions (queue + position), per device. The

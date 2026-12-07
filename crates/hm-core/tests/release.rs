@@ -99,7 +99,7 @@ async fn status_reports_the_build_identity_and_db_schema() {
     assert_eq!(v["build"]["id"], hm_core::BUILD_ID);
     assert_eq!(v["build"]["version"], hm_core::CORE_VERSION);
     // The in-memory store applied every migration.
-    assert_eq!(v["db"]["schema"], 15, "{v}");
+    assert_eq!(v["db"]["schema"], 16, "{v}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -111,7 +111,7 @@ async fn the_release_view_is_honest_before_anything_is_installed() {
     assert_eq!(v["installer"]["present"], false, "{v}");
     assert_eq!(v["state"], Value::Null);
     assert_eq!(v["live"]["build"]["id"], hm_core::BUILD_ID);
-    assert_eq!(v["live"]["schema"], 15);
+    assert_eq!(v["live"]["schema"], 16);
     assert!(v["releases_dir"].as_str().unwrap().ends_with("releases"));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -129,7 +129,7 @@ async fn a_snapshot_is_a_real_file_and_keeps_two() {
         )
         .await;
         assert_eq!(status, 200, "{v}");
-        assert_eq!(v["schema"], 15, "{v}");
+        assert_eq!(v["schema"], 16, "{v}");
         let p = PathBuf::from(v["path"].as_str().unwrap());
         assert!(p.is_file(), "{}", p.display());
         assert!(std::fs::metadata(&p).unwrap().len() > 0);

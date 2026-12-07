@@ -441,6 +441,7 @@ async fn w2_88_first_packet_timeout_emits_user_visible_notice() {
             shared_memory: None,
             user_md: None,
             scope: Default::default(),
+            hub: None,
             prompt_preferences: Default::default(),
             assistant_name: crate::ASSISTANT_NAME.into(),
             llm_first_event_timeout: std::time::Duration::from_secs(5),

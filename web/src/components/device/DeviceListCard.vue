@@ -48,6 +48,10 @@ function name(id: string): string {
 function gatewayFor(id: string): GatewayDevice | null {
   return props.gatewayDevices.find((device) => device.stable_id === id) ?? null
 }
+
+function hasCamera(id: string): boolean {
+  return Boolean(gatewayFor(id)?.capabilities?.includes('camera'))
+}
 </script>
 
 <template>
@@ -79,12 +83,17 @@ function gatewayFor(id: string): GatewayDevice | null {
               · {{ t('firmware') }}: {{ gatewayFor(device.device)?.firmware }}
             </template>
           </span>
-          <Pill :tone="gatewayFor(device.device)?.online ? 'ok' : 'warn'" size="sm">
-            {{ gatewayFor(device.device)?.online ? t('online') : t('offline') }}
-          </Pill>
-          <Pill size="sm" mono>
-            {{ t('deviceCapabilities') }} {{ gatewayFor(device.device)?.capabilities.length ?? 0 }}
-          </Pill>
+          <span class="devlist__pills">
+            <Pill :tone="gatewayFor(device.device)?.online ? 'ok' : 'warn'" size="sm">
+              {{ gatewayFor(device.device)?.online ? t('online') : t('offline') }}
+            </Pill>
+            <Pill v-if="hasCamera(device.device)" tone="info" size="sm">
+              <AppIcon name="camera" :size="12" /> {{ t('cameraReadyBadge') }}
+            </Pill>
+            <Pill size="sm" mono>
+              {{ t('deviceCapabilities') }} {{ gatewayFor(device.device)?.capabilities.length ?? 0 }}
+            </Pill>
+          </span>
           <span class="devlist__state" :class="{ 'devlist__state--on': device.device === selectedId }">
             <AppIcon v-if="device.device === selectedId" name="check" :size="14" />
             <span>{{ device.device === selectedId ? t('deviceSelected') : t('deviceSelect') }}</span>
@@ -115,7 +124,7 @@ function gatewayFor(id: string): GatewayDevice | null {
 
 .devlist__row {
   display: grid;
-  grid-template-columns: auto minmax(9rem, 0.9fr) minmax(12rem, 1.5fr) auto auto auto;
+  grid-template-columns: auto minmax(9rem, 0.9fr) minmax(12rem, 1.5fr) auto auto;
   align-items: center;
   gap: var(--sp-2);
   width: 100%;
@@ -159,6 +168,13 @@ function gatewayFor(id: string): GatewayDevice | null {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.devlist__pills {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex-wrap: wrap;
 }
 
 .devlist__state {

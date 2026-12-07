@@ -25,8 +25,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -36,18 +36,33 @@ jobs:
           toolchain: 1.100.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Gate checks
+      - name: Gate, privacy & tool checks
         run: |
           python3 tools/line_gate.py --self-test
           python3 tools/line_gate.py
           python3 tools/size_gate.py --self-test
+          python3 -I tools/test_privacy_scan.py
+          python3 tools/privacy_scan.py crates
+          python3 tools/privacy_scan.py web
+          python3 tools/privacy_scan.py companion
+          bash tools/test_android_core_companion.sh
+          python3 tools/test_dot2_provisioning.py
+          python3 -I tools/test_fleet_wake_probe.py
+          python3 -I tools/test_config_diff.py
           python3 -m unittest discover -s tools -p 'test_calibrate_mic_offset.py' -v
-      - name: Rust format, slim check, clippy & tests
+          python3 -m unittest discover -s skills/home-mate-fleet -p 'test_*.py' -v
+          python3 -m unittest discover -s tools -p 'test_luna_transport_system.py'
+          python3 -m unittest discover -s tools -p 'test_luna_voice_system.py'
+      - name: Rust format, slim check, clippy, tests & smoke
         run: |
           cargo fmt --all -- --check
           cargo check -p hm-core --no-default-features --locked --all-targets
           cargo clippy --workspace --locked --all-targets -- -W clippy::all
           cargo test --workspace --locked
+          cargo test -p hm-core --no-default-features --locked
+          cargo test -p hm-release --locked
+          cargo build --bin hm-core --locked
+          python3 tools/system_smoke.py --core target/debug/hm-core --output-dir "${RUNNER_TEMP:-/tmp}/luna-system-smoke" --timeout 60
       - name: Web console build & regression suites
         run: |
           cd web

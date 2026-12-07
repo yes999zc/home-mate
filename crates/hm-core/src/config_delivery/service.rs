@@ -785,6 +785,7 @@ impl ConfigDelivery {
             tx.commit()?;
             Ok(result)
         })?;
+        self.store.notify_config_apply();
         // C2 slice 2: a fleet/config-apply commit records a config_history
         // row like every other config change (scope `fleet`), with the
         // committed state as the snapshot. Best-effort: the receipt above is

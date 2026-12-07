@@ -3,7 +3,7 @@
 # =============================================================================
 # Stage 1: Build Vue 3 + TypeScript Web Console (web/dist)
 # =============================================================================
-FROM node:20-bookworm-slim AS web-builder
+FROM node:22-bookworm-slim AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -38,9 +38,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=core-builder /src/target/release/hm-core /usr/local/bin/hm-core
+COPY --from=core-builder --chmod=0755 /src/target/release/hm-core /usr/local/bin/hm-core
 COPY --from=web-builder /src/web/dist /app/web/dist
-COPY LICENSE LICENSE-PROTOCOL-APACHE-2.0 LICENSING.md THIRD_PARTY_NOTICES.md /usr/share/doc/home-mate/
+COPY --chmod=0644 LICENSE LICENSE-PROTOCOL-APACHE-2.0 LICENSING.md THIRD_PARTY_NOTICES.md /usr/share/doc/home-mate/
 
 # Bundle the audited MIT-licensed Silero VAD v4 model (643,854 B) at
 # /app/models/silero_vad.onnx so fresh NAS Docker deployments immediately use
@@ -57,8 +57,7 @@ RUN mkdir -p /app/models \
 # and lock /data to 0750 rather than world-writable 0777.
 RUN groupadd -g 1001 -f hm \
     && useradd -u 1000 -g 1001 -M -s /usr/sbin/nologin hm \
-    && chmod 0755 /usr/local/bin/hm-core \
-    && chmod -R a+rX /app/web/dist /app/models /usr/share/doc/home-mate \
+    && chmod -R a+rX /app/web/dist /app/models \
     && mkdir -p /data/models \
     && chown -R 1000:1001 /data \
     && chmod 0750 /data /data/models

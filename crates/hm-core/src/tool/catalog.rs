@@ -47,12 +47,14 @@ fn wire_id(canonical: &str) -> String {
     format!("{prefix}{}", &hash[..(63 - prefix.len())])
 }
 
+#[derive(Clone)]
 struct Entry {
     tool: Arc<dyn Tool>,
     revision: String,
     spec: ToolSpec,
 }
 
+#[derive(Clone)]
 pub struct CatalogSnapshot {
     entries: BTreeMap<String, Entry>,
     inverse: BTreeMap<String, String>,
@@ -151,6 +153,29 @@ impl CatalogSnapshot {
             .get(canonical)
             .zip(other.entries.get(canonical))
             .is_some_and(|(a, b)| a.revision == b.revision)
+    }
+
+    pub fn without_canonical_names(&self, excluded: &[&str]) -> Self {
+        if excluded.is_empty() {
+            return self.clone();
+        }
+        let entries: BTreeMap<String, Entry> = self
+            .entries
+            .iter()
+            .filter(|(name, _)| !excluded.contains(&name.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let inverse: BTreeMap<String, String> = self
+            .inverse
+            .iter()
+            .filter(|(_, canonical)| !excluded.contains(&canonical.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Self {
+            entries,
+            inverse,
+            revision: self.revision.clone(),
+        }
     }
 }
 

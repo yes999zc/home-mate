@@ -110,6 +110,25 @@ pub(in crate::api) async fn config_history_restore(
                 Err(e) => Err((StatusCode::BAD_REQUEST, Json(json!({ "error": e })))),
             }
         }
+        "vision" => {
+            let cfg: crate::config::VisionConfig =
+                serde_json::from_value(payload).map_err(|e| {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "error": format!("vision 快照无法解析：{e}") })),
+                    )
+                })?;
+            match state.config.save_vision(cfg, None, "restore") {
+                Ok(st) => Ok(Json(json!({
+                    "state": "applied", "scope": "vision", "restored": st,
+                    "note": "api_key 未随恢复变更（密钥不进历史；如需更换请在服务页设置）",
+                }))),
+                Err(e) => Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": e.to_string() })),
+                )),
+            }
+        }
         other => Err((
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("scope '{other}' 不支持恢复") })),
@@ -245,6 +264,7 @@ pub fn build_config_document(state: &AppState, include_secrets: bool) -> Result<
             "bearer_token_set": state.master_brain.config().1.is_some(),
         },
         "realtime": state.config.realtime_status().map_err(|e| e.to_string())?,
+        "vision": state.config.vision_status().map_err(|e| e.to_string())?,
         "story": personal_doc(crate::config::STORY_KEY, crate::config::STORY_TOKEN_SECRET),
         "joke": personal_doc(crate::config::JOKE_KEY, crate::config::JOKE_TOKEN_SECRET),
         "radio": personal_doc(crate::config::RADIO_KEY, crate::config::RADIO_TOKEN_SECRET),
@@ -295,7 +315,7 @@ pub fn build_config_document(state: &AppState, include_secrets: bool) -> Result<
                 crate::config::OPENAPI_TOKEN_SECRET => openapi_token.take(),
                 _ => state.store.secret_get(name).ok().flatten(),
             };
-            if let Some(value) = value {
+            if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
                 map.insert(name.to_string(), Value::String(value));
             }
         }
@@ -380,6 +400,10 @@ pub struct ConfigImportBody {
     /// Dedicated API key travels in `secrets["realtime.api_key"]` only (`?secrets=1` backups).
     #[serde(default)]
     pub realtime: Option<Value>,
+    /// Multimodal Vision (VLM) service config.
+    /// API key travels in `secrets["vision.api_key"]` only (`?secrets=1` backups).
+    #[serde(default)]
+    pub vision: Option<Value>,
     /// Personal media & learning endpoints (`story`, `joke`, `radio`, `learning`).
     #[serde(default)]
     pub story: Option<Value>,
@@ -709,6 +733,14 @@ fn prevalidate_config_import(
                 .normalized();
         cfg.validate(allow_loopback)
             .map_err(|e| bad_section("realtime", e))?;
+    }
+    if let Some(vis) = &body.vision {
+        let cfg: crate::config::VisionConfig =
+            serde_json::from_value::<crate::config::VisionConfig>(vis.clone())
+                .map_err(|e| bad_section("vision", e))?
+                .normalized();
+        cfg.validate(allow_loopback)
+            .map_err(|e| bad_section("vision", e))?;
     }
     for (name, val_opt) in [
         (crate::config::STORY_KEY, &body.story),
@@ -1131,6 +1163,23 @@ pub async fn apply_config_import(
                 .save_realtime(cfg, key.as_deref(), actor)
                 .map_err(|e| bad_section("realtime", e))?;
             applied.push("realtime".into());
+        }
+
+        if let Some(vis) = &body.vision {
+            let cfg: crate::config::VisionConfig = serde_json::from_value(vis.clone())
+                .map_err(|e| bad_section("vision", e))?;
+            let key = secret(crate::config::VISION_API_KEY_SECRET);
+            if key.is_none() && vis["api_key_set"].as_bool().unwrap_or(false) {
+                warnings.push(
+                    "vision: backup had a stored api_key but no secret value; the current stored api_key was kept"
+                        .into(),
+                );
+            }
+            state
+                .config
+                .save_vision(cfg, key.as_deref(), actor)
+                .map_err(|e| bad_section("vision", e))?;
+            applied.push("vision".into());
         }
 
         for (key, secret_key, val_opt) in [

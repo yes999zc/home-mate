@@ -30,8 +30,13 @@ pub(crate) fn resolve_remote_vad(vad_speech: Option<bool>, vad_prob: Option<f32>
 
 mod audio_pump;
 mod bluetooth;
+mod camera;
 mod config;
 pub use bluetooth::BluetoothSlot;
+pub use camera::{
+    CameraCaptureError, CameraCaptureResult, CAMERA_MAX_B64_BYTES, DEFAULT_CAMERA_CAPTURE_TIMEOUT,
+    DEFAULT_CAMERA_MAX_WIDTH, DEFAULT_CAMERA_QUALITY,
+};
 #[cfg(test)]
 mod config_tests;
 mod frames;
@@ -101,11 +106,30 @@ impl DeviceHub {
     }
 
     async fn run_outbound_writer<W: tokio::io::AsyncWrite + Unpin>(
+        rx: outbound::OutboundReceiver,
+        wr: W,
+    ) {
+        Self::run_outbound_writer_with_time_sync(rx, wr, std::time::Duration::from_secs(30 * 60))
+            .await;
+    }
+
+    async fn run_outbound_writer_with_time_sync<W: tokio::io::AsyncWrite + Unpin>(
         mut rx: outbound::OutboundReceiver,
         mut wr: W,
+        time_sync_period: std::time::Duration,
     ) {
+        let mut time_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + time_sync_period,
+            time_sync_period,
+        );
+        time_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut batch: Vec<u8> = Vec::with_capacity(OUTBOUND_WRITER_BATCH_BYTES);
-        while let Some(first) = rx.recv().await {
+        loop {
+            let first = tokio::select! {
+                biased;
+                maybe = rx.recv() => match maybe { Some(f) => f, None => break },
+                _ = time_tick.tick() => CoreFrame::TimeSet { ts_ms: crate::id::now_ms() },
+            };
             batch.clear();
             if !Self::append_ndjson_frame(&mut batch, &first) {
                 break;
@@ -621,6 +645,8 @@ pub struct DeviceHub {
     media_trim_db: Mutex<f64>,
     /// Per-device media-channel trim overrides (multi-gateway isolation).
     media_trim_by_device: Mutex<HashMap<String, f64>>,
+    /// In-flight `camera_capture` waiters (never locked together with `state`).
+    pending_camera: Mutex<HashMap<String, camera::PendingCameraWaiter>>,
 }
 
 impl DeviceHub {
@@ -667,6 +693,7 @@ impl DeviceHub {
             bind_addr: Mutex::new(String::new()),
             media_trim_db: Mutex::new(crate::voice::default_media_trim_db()),
             media_trim_by_device: Mutex::new(HashMap::new()),
+            pending_camera: Mutex::new(HashMap::new()),
         })
     }
 
@@ -723,6 +750,22 @@ impl DeviceHub {
         crate::lock_or_recover(&self.state, "hub.state")
     }
 
+    async fn accept_with_retry<T, F, Fut>(mut accept_fn: F) -> T
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<T>>,
+    {
+        loop {
+            match accept_fn().await {
+                Ok(accepted) => return accepted,
+                Err(e) => {
+                    tracing::warn!(error = %e, "gateway accept error; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
     /// Accept loop (#271: concurrent multi-gateway connections). Each incoming
     /// gateway connection runs independently; supersession is strictly
     /// per-device so a phone/display gateway never disconnects a local speaker.
@@ -736,7 +779,7 @@ impl DeviceHub {
         self.set_voice_gateway_open(!addr.ip().is_loopback());
         tracing::info!(%addr, voice_gateway_open = !addr.ip().is_loopback(), "gateway listener up");
         loop {
-            let (stream, peer) = listener.accept().await?;
+            let (stream, peer) = Self::accept_with_retry(|| listener.accept()).await;
             let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
                 tracing::warn!(%peer, max = MAX_CONCURRENT_GATEWAY_CONNS, "rejected gateway connection: max concurrent connections reached");
                 drop(stream);
@@ -1398,6 +1441,9 @@ impl DeviceHub {
                 generation,
                 "gateway connection superseded prior connection(s) owning the same device"
             );
+            for &old_gen in &superseded_conns {
+                self.retire_camera_waiters(old_gen);
+            }
         }
         for dev in dropped_devices {
             self.audio_pump.remove_device(&dev);
@@ -1498,56 +1544,73 @@ impl DeviceHub {
     }
 
     fn retire_connection(&self, generation: u64) {
-        let mut st = self.lock_state();
-        let was_live = st.connections.remove(&generation).is_some();
-        // #271: Only mark offline and release devices still owned by THIS
-        // connection. Sibling connections and devices already handed off to a
-        // superseding connection remain untouched.
-        let left: Vec<String> = st
-            .device_to_conn
-            .iter()
-            .filter(|(_, &owner)| owner == generation)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &left {
-            st.device_to_conn.remove(id);
-            let prune_slot = if let Some(dev) = st.devices.get_mut(id) {
-                if dev.generation == generation {
-                    dev.online = false;
-                    !dev.reserved_loopback && !dev.reserved_authenticated
+        {
+            let mut st = self.lock_state();
+            let was_live = st.connections.remove(&generation).is_some();
+            // #271: Only mark offline and release devices still owned by THIS
+            // connection. Sibling connections and devices already handed off to a
+            // superseding connection remain untouched.
+            let left: Vec<String> = st
+                .device_to_conn
+                .iter()
+                .filter(|(_, &owner)| owner == generation)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &left {
+                st.device_to_conn.remove(id);
+                let prune_slot = if let Some(dev) = st.devices.get_mut(id) {
+                    if dev.generation == generation {
+                        dev.online = false;
+                        !dev.reserved_loopback && !dev.reserved_authenticated
+                    } else {
+                        false
+                    }
                 } else {
                     false
+                };
+                if prune_slot {
+                    st.devices.remove(id);
                 }
-            } else {
-                false
-            };
-            if prune_slot {
-                st.devices.remove(id);
+                st.record(
+                    "device_left",
+                    json!({ "device": id, "generation": generation }),
+                );
+                self.audio_pump.remove_device(id);
+                self.emit_control(DeviceEvent::DeviceLeft { device: id.clone() });
             }
-            st.record(
-                "device_left",
-                json!({ "device": id, "generation": generation }),
-            );
-            self.audio_pump.remove_device(id);
-            self.emit_control(DeviceEvent::DeviceLeft { device: id.clone() });
+            st.cleanup_connection_resources(generation);
+            st.refresh_summary_fields();
+            if was_live {
+                st.record("gateway_disconnected", json!({ "generation": generation }));
+                self.emit_control(DeviceEvent::GatewayDisconnected { generation });
+            } else {
+                st.record(
+                    "gateway_connection_superseded_teardown",
+                    json!({ "generation": generation }),
+                );
+            }
         }
-        st.cleanup_connection_resources(generation);
-        st.refresh_summary_fields();
-        if was_live {
-            st.record("gateway_disconnected", json!({ "generation": generation }));
-            self.emit_control(DeviceEvent::GatewayDisconnected { generation });
-        } else {
-            st.record(
-                "gateway_connection_superseded_teardown",
-                json!({ "generation": generation }),
-            );
-        }
+        self.retire_camera_waiters(generation);
     }
 
     /// Route one gateway frame: freshness check on events, receipt matching
     /// for play/stop/volume, state updates for mode reports.
     fn handle_frame(&self, generation: u64, frame: GatewayFrame) {
-        let mut st = self.lock_state();
+        let mut post = camera::PostFrameAction::None;
+        {
+            let mut st = self.lock_state();
+            self.handle_frame_locked(&mut st, generation, frame, &mut post);
+        }
+        post.execute(self);
+    }
+
+    fn handle_frame_locked(
+        &self,
+        st: &mut HubState,
+        generation: u64,
+        frame: GatewayFrame,
+        post: &mut camera::PostFrameAction,
+    ) {
         // Monotonic ARRIVAL sequence, not a wall-clock millisecond: a report
         // that arrived before a management command must never be able to
         // confirm it, even when both happen in the same millisecond or the
@@ -1598,7 +1661,7 @@ impl DeviceHub {
                     origin,
                     transport: Some(transport),
                 };
-                if st.device_frame_stale(generation, &device) || !seq_fresh(&mut st, &device, seq) {
+                if st.device_frame_stale(generation, &device) || !seq_fresh(st, &device, seq) {
                     st.record(
                         "stale_event",
                         json!({ "device": device, "seq": seq, "kind": "wake" }),
@@ -1628,7 +1691,7 @@ impl DeviceHub {
                     origin,
                     transport: Some(transport),
                 };
-                if st.device_frame_stale(generation, &device) || !seq_fresh(&mut st, &device, seq) {
+                if st.device_frame_stale(generation, &device) || !seq_fresh(st, &device, seq) {
                     st.record(
                         "stale_event",
                         json!({ "device": device, "seq": seq, "kind": "utterance" }),
@@ -1651,7 +1714,7 @@ impl DeviceHub {
                 seq,
                 action,
             } => {
-                if st.device_frame_stale(generation, &device) || !seq_fresh(&mut st, &device, seq) {
+                if st.device_frame_stale(generation, &device) || !seq_fresh(st, &device, seq) {
                     st.record(
                         "stale_event",
                         json!({ "device": device, "seq": seq, "kind": "button" }),
@@ -1677,7 +1740,7 @@ impl DeviceHub {
                 source,
                 task_id,
             } => {
-                if st.device_frame_stale(generation, &device) || !seq_fresh(&mut st, &device, seq) {
+                if st.device_frame_stale(generation, &device) || !seq_fresh(st, &device, seq) {
                     // If this stale/mismatched MuteState directly answers a pending
                     // `mute_set` issued on this same connection generation, deliver it
                     // only to that waiter so `device_mute` fails fast with `mismatch`
@@ -1749,7 +1812,7 @@ impl DeviceHub {
                 task_id,
             } => {
                 self.handle_bluetooth_state(
-                    &mut st,
+                    st,
                     generation,
                     device,
                     ts,
@@ -1769,7 +1832,7 @@ impl DeviceHub {
                 ts,
             } => {
                 if Self::receipt_is_stale(
-                    &mut st,
+                    st,
                     &play_id,
                     generation,
                     json!({ "frame": "play_receipt", "stage": stage, "detail": detail }),
@@ -1802,7 +1865,7 @@ impl DeviceHub {
                     st.active_plays.remove(&play_id);
                     st.stop_sent.remove(&play_id);
                     Self::resolve_stop_waiters(
-                        &mut st,
+                        st,
                         &play_id,
                         if stage == "failed" {
                             StopOutcome::Failed {
@@ -1828,7 +1891,7 @@ impl DeviceHub {
                 detail,
             } => {
                 if Self::receipt_is_stale(
-                    &mut st,
+                    st,
                     &play_id,
                     generation,
                     json!({ "frame": "stop_receipt", "stage": stage, "played_ms": played_ms, "detail": detail }),
@@ -1867,7 +1930,7 @@ impl DeviceHub {
                     consumed_ms,
                     progress_basis.clone(),
                 );
-                Self::resolve_stop_waiters(&mut st, &play_id, outcome.clone());
+                Self::resolve_stop_waiters(st, &play_id, outcome.clone());
                 st.record("stop_outcome", json!({"play_id":play_id,"outcome":outcome}));
                 self.emit_control(DeviceEvent::StopStage {
                     outcome,
@@ -1897,7 +1960,7 @@ impl DeviceHub {
                     return;
                 }
                 let device = record_volume_on(
-                    &mut st,
+                    st,
                     Some(generation),
                     &play_id,
                     effective,
@@ -1926,7 +1989,7 @@ impl DeviceHub {
             } => {
                 if st.device_frame_stale(generation, &device)
                     || Self::receipt_is_stale(
-                        &mut st,
+                        st,
                         &task_id,
                         generation,
                         json!({ "frame": "play_rejected", "reason": reason }),
@@ -1940,11 +2003,7 @@ impl DeviceHub {
                 }
                 st.active_plays.remove(&task_id);
                 st.stop_sent.remove(&task_id);
-                Self::resolve_stop_waiters(
-                    &mut st,
-                    &task_id,
-                    StopOutcome::unknown("play_rejected"),
-                );
+                Self::resolve_stop_waiters(st, &task_id, StopOutcome::unknown("play_rejected"));
                 if let Some(waiter) = st.pending.remove(&task_id) {
                     let _ = waiter.sender.send(GatewayFrame::PlayRejected {
                         task_id: task_id.clone(),
@@ -1965,13 +2024,13 @@ impl DeviceHub {
                 });
             }
             f @ GatewayFrame::ConfigState { .. } => {
-                self.handle_config_state(&mut st, generation, f);
+                self.handle_config_state(st, generation, f);
             }
             f @ GatewayFrame::ConfigValidated { .. } => {
-                self.handle_config_validated(&mut st, generation, f);
+                self.handle_config_validated(st, generation, f);
             }
             f @ GatewayFrame::ConfigReceipt { .. } => {
-                self.handle_config_receipt(&mut st, generation, f);
+                self.handle_config_receipt(st, generation, f);
             }
             GatewayFrame::ModeReport {
                 device,
@@ -2043,7 +2102,7 @@ impl DeviceHub {
             } => {
                 if st.device_frame_stale(generation, &device)
                     || Self::receipt_is_stale(
-                        &mut st,
+                        st,
                         &play_id,
                         generation,
                         json!({ "frame": "play_finished", "played_ms": played_ms, "consumed_ms": consumed_ms }),
@@ -2078,7 +2137,7 @@ impl DeviceHub {
                     });
                 }
                 Self::resolve_stop_waiters(
-                    &mut st,
+                    st,
                     &play_id,
                     StopOutcome::unknown("play_finished_without_flush"),
                 );
@@ -2307,6 +2366,7 @@ impl DeviceHub {
                                     }
                                     st.cleanup_connection_resources(old_gen);
                                     st.refresh_summary_fields();
+                                    *post = camera::PostFrameAction::RetireCameraConn(old_gen);
                                 } else {
                                     // Evict active plays / stop waiters belonging to the
                                     // reclaimed `(old_gen, device)` while keeping sibling
@@ -2321,7 +2381,7 @@ impl DeviceHub {
                                         .collect();
                                     for pid in reclaimed_plays {
                                         DeviceHub::resolve_stop_waiters(
-                                            &mut st,
+                                            st,
                                             &pid,
                                             StopOutcome::unknown("device_reclaimed"),
                                         );
@@ -2330,6 +2390,10 @@ impl DeviceHub {
                                         st.active_plays.remove(&pid);
                                         st.retired_plays.insert(pid);
                                     }
+                                    *post = camera::PostFrameAction::RetireCameraDevice {
+                                        generation: old_gen,
+                                        device: device.clone(),
+                                    };
                                 }
                             }
                         }
@@ -2405,6 +2469,12 @@ impl DeviceHub {
                         );
                         return;
                     }
+                }
+                if !online {
+                    *post = camera::PostFrameAction::RetireCameraDevice {
+                        generation,
+                        device: device.clone(),
+                    };
                 }
                 // Existing descriptor-backed hot join is registration on this
                 // connection. Diagnostics attach only after it was accepted.
@@ -2824,12 +2894,26 @@ impl DeviceHub {
             } => {
                 ota::handle_progress_frame(
                     self,
-                    &mut st,
+                    st,
                     generation,
                     stage,
                     percent,
                     error,
                     version_code,
+                );
+            }
+            GatewayFrame::CameraFrame {
+                task_id,
+                device,
+                format,
+                width,
+                height,
+                image_b64,
+                error,
+                ts_ms,
+            } => {
+                *post = Self::on_camera_frame(
+                    st, generation, task_id, device, format, width, height, image_b64, error, ts_ms,
                 );
             }
         }

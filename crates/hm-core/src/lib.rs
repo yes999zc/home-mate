@@ -16,6 +16,7 @@ pub mod fleet;
 pub mod fwupdate;
 pub mod gateway;
 pub mod id;
+pub mod image_util;
 pub mod interaction;
 pub mod llm;
 pub mod logging;

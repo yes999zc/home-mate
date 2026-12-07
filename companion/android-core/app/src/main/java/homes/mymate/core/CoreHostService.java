@@ -526,7 +526,7 @@ public final class CoreHostService extends Service {
                     appendLog("ERR: launch/supervise failed: " + t.getMessage());
                 }
             } finally {
-                if (pidFile.exists()) {
+                if (isCurrentGeneration(myGen) && pidFile.exists()) {
                     pidFile.delete();
                 }
                 boolean notify = false;

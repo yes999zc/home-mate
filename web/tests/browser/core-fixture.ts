@@ -16,7 +16,7 @@ const root = resolve(import.meta.dirname, '../..')
 const hash = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
 const sourceInputs = ['package.json', 'package-lock.json', 'playwright.config.ts',
   'tests/browser/core-fixture.ts', 'tests/browser/config-plan.spec.ts', 'tests/browser/ui-lifecycle.spec.ts',
-  '../.github/workflows/ci.yml', '../docs/commercial-licensing.md']
+  'tests/browser/camera-vision.spec.ts', '../.github/workflows/ci.yml', '../docs/commercial-licensing.md']
 async function sourceHashes() {
   return Object.fromEntries(await Promise.all(sourceInputs.map(async path => [path, hash(await readFile(join(root, path)))])))
 }
@@ -80,7 +80,10 @@ export class RealCore {
     while (Date.now() < until) {
       if (this.child.exitCode !== null) throw new Error('Actual Core exited during startup')
       try {
-        const response = await fetch(this.origin + '/api/v0/status', { signal: AbortSignal.timeout(1000) })
+        const response = await fetch(this.origin + '/api/v0/status', {
+          headers: this.token ? { Authorization: 'Bearer ' + this.token } : undefined,
+          signal: AbortSignal.timeout(1000),
+        })
         if (response.ok) { status = await response.json(); break }
       } catch { /* Bounded readiness while the actual listener starts. */ }
       await pause(50)
@@ -211,7 +214,13 @@ export class RealCore {
       mask: [page.locator('.token__value'), page.locator('input[type=password]')] })
   }
 
-  async attachMockGateway(deviceId = 'fixture-gw-v2') {
+  async attachMockGateway(
+    deviceId = 'fixture-gw-v2',
+    opts?: {
+      capabilities?: string[]
+      onFrame?: (frame: any, send: (frame: Record<string, unknown>) => void) => void
+    },
+  ) {
     if (!this.gatewayPort) throw new Error('Mock gateway requires started Core with gatewayPort')
     const socket = await new Promise<Socket>((resolveSocket, rejectSocket) => {
       const s = connect({ host: '127.0.0.1', port: this.gatewayPort })
@@ -238,6 +247,7 @@ export class RealCore {
         if (!line) continue
         let frame: any
         try { frame = JSON.parse(line) } catch { continue }
+        opts?.onFrame?.(frame, send)
         if (frame.type === 'config_state_get') {
           send({
             type: 'config_state',
@@ -307,7 +317,7 @@ export class RealCore {
         stable_id: deviceId,
         model: 'AEOBC',
         firmware: null,
-        capabilities: [
+        capabilities: opts?.capabilities ?? [
           'audio_out',
           'config_apply_v2',
           'config_block_kws',
@@ -323,7 +333,10 @@ export class RealCore {
     let lastGateway: unknown
     while (Date.now() < until) {
       try {
-        const response = await fetch(this.origin + '/api/v0/status', { signal: AbortSignal.timeout(1000) })
+        const response = await fetch(this.origin + '/api/v0/status', {
+          headers: this.token ? { Authorization: 'Bearer ' + this.token } : undefined,
+          signal: AbortSignal.timeout(1000),
+        })
         if (response.ok) {
           const status: any = await response.json()
           lastGateway = status?.gateway

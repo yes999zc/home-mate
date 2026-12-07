@@ -1,7 +1,7 @@
 //! SHA-256 and Ed25519. The public key is compiled into this binary; the
 //! private key never is (keygen/sign read it from an operator-supplied path).
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
@@ -102,7 +102,7 @@ pub fn verify(manifest_bytes: &[u8], sig_hex: &str, pubkey_hex: &str) -> Result<
         .try_into()
         .map_err(|_| format!("signature is not 64 bytes ({} given)", sig_hex.len() / 2))?;
     let sig = Signature::from_bytes(&sig_arr);
-    key.verify(manifest_bytes, &sig).map_err(|_| {
+    key.verify_strict(manifest_bytes, &sig).map_err(|_| {
         "manifest signature does not verify against the built-in public key".to_string()
     })
 }
@@ -168,6 +168,29 @@ mod tests {
             .contains("64 bytes"));
         // Malformed key hex is named too.
         assert!(verify(msg, &sig, "zz").unwrap_err().contains("public key"));
+    }
+
+    #[test]
+    fn verify_strict_rejects_small_order_malleable_signature() {
+        // Identity / torsion point key + R=(1,0..0), S=0 passes non-strict cofactored
+        // verification (8*0*B == 8*R + 8*k*A) but MUST be rejected by verify_strict().
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let pub_hex = to_hex(&identity);
+        let mut sig_bytes = [0u8; 64];
+        sig_bytes[0] = 1; // R = identity, S = 0
+        let sig_hex = to_hex(&sig_bytes);
+        assert!(verify(b"anything", &sig_hex, &pub_hex).is_err());
+
+        // Non-canonical S >= L (malleable signature) against a real signing key is also rejected.
+        let seed = [7u8; 32];
+        let key = SigningKey::from_bytes(&seed);
+        let real_pub_hex = to_hex(key.verifying_key().as_bytes());
+        let valid_sig = sign(b"hello", &to_hex(&seed)).unwrap();
+        let mut malleable = from_hex(&valid_sig).unwrap();
+        // Flip high bits of S so S >= L (curve order ~ 2^252 + ...)
+        malleable[63] |= 0xf0;
+        assert!(verify(b"hello", &to_hex(&malleable), &real_pub_hex).is_err());
     }
 
     #[test]

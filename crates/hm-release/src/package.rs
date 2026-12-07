@@ -250,6 +250,9 @@ pub fn verify_reader_with_key<R: Read>(
                 signature_hex = Some(buf);
             }
             _ => {
+                if !seen.insert(path.clone()) {
+                    return Err(format!("duplicate tar entry: {path}"));
+                }
                 let m = manifest.as_ref().ok_or("payload before the manifest")?;
                 let (want_size, want_sha) = expected_for(m, &path)
                     .ok_or_else(|| format!("{path}: not declared by the manifest"))?;
@@ -324,7 +327,6 @@ pub fn verify_reader_with_key<R: Read>(
                     f.sync_all()
                         .map_err(|e| format!("sync {}: {e}", target.display()))?;
                 }
-                seen.insert(path);
             }
         }
         index += 1;
@@ -732,6 +734,77 @@ mod tests {
         assert!(
             err.contains("package is missing components/kws/run.sh"),
             "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_tar_entry_is_rejected_before_overwrite() {
+        let dir = std::env::temp_dir().join(format!("hm-rel-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut entries = vec![
+            PackEntry {
+                name: "components/core-aarch64".into(),
+                source: dir.join("core"),
+                mode: 0o755,
+            },
+            PackEntry {
+                name: "components/firmware-armv7".into(),
+                source: dir.join("fw"),
+                mode: 0o755,
+            },
+            PackEntry {
+                name: "components/web/index.html".into(),
+                source: dir.join("web/index.html"),
+                mode: 0o644,
+            },
+            PackEntry {
+                name: "components/web/index-x.js".into(),
+                source: dir.join("web/index-x.js"),
+                mode: 0o644,
+            },
+            PackEntry {
+                name: "components/model/silero_vad.onnx".into(),
+                source: dir.join("model.onnx"),
+                mode: 0o644,
+            },
+        ];
+        std::fs::create_dir_all(dir.join("web")).unwrap();
+        std::fs::write(dir.join("core"), b"corebin").unwrap();
+        std::fs::write(dir.join("fw"), b"fwbin").unwrap();
+        std::fs::write(dir.join("web/index.html"), b"html").unwrap();
+        std::fs::write(dir.join("web/index-x.js"), b"js").unwrap();
+        std::fs::write(dir.join("model.onnx"), b"mdl").unwrap();
+        // Inject a duplicate payload entry (same declared size/hash or even a tampered one).
+        std::fs::write(dir.join("core_dup"), b"evilbin").unwrap();
+        entries.push(PackEntry {
+            name: "components/core-aarch64".into(),
+            source: dir.join("core_dup"),
+            mode: 0o755,
+        });
+        let sig = crypto::sign(&manifest_bytes(), &test_seed_hex()).unwrap();
+        let tar_path = dir.join("pkg-dup.tar");
+        write_package(&tar_path, &manifest_bytes(), &sig, &entries).unwrap();
+
+        let staging = dir.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let f = std::fs::File::open(&tar_path).unwrap();
+        let err = verify_reader_with_key(
+            std::io::BufReader::new(f),
+            Some(&staging),
+            |_| Ok(()),
+            &test_pubkey_hex(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("duplicate tar entry: components/core-aarch64"),
+            "{err}"
+        );
+        // The original extracted file must not have been overwritten by the duplicate entry.
+        assert_eq!(
+            std::fs::read(staging.join("components/core-aarch64")).unwrap(),
+            b"corebin"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

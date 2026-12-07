@@ -98,7 +98,7 @@ fn main() {
         let _ = std::fs::write(&pid_path, format!("{}\n", std::process::id()));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if std::env::var("HM_PARENT_DEATH_SIG").ok().is_some_and(|v| {
         let t = v.trim();
         !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
@@ -225,24 +225,34 @@ async fn async_main(data_dir: PathBuf, profile: hm_core::profile::RuntimeProfile
         .unwrap_or(14)
         .min(3650);
     {
-        let store = store.clone();
-        match store.maintain(retention_days) {
-            Ok(report) => {
-                let _ = record_maintenance(&store, &report);
-                tracing::info!("db maintenance: {report}");
-            }
-            Err(e) => tracing::warn!("db maintenance failed: {e}"),
+        let store_startup = store.clone();
+        match tokio::task::spawn_blocking(move || {
+            let report = store_startup.maintain(retention_days)?;
+            let _ = record_maintenance(&store_startup, &report);
+            Ok::<_, hm_core::store::StoreError>(report)
+        })
+        .await
+        {
+            Ok(Ok(report)) => tracing::info!("db maintenance: {report}"),
+            Ok(Err(e)) => tracing::warn!("db maintenance failed: {e}"),
+            Err(e) => tracing::warn!("db maintenance task failed: {e}"),
         }
         // Every six hours: bounded growth without a cron/daemon dependency.
+        let store_periodic = store.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
-                match store.maintain(retention_days) {
-                    Ok(report) => {
-                        let _ = record_maintenance(&store, &report);
-                        tracing::info!("db maintenance: {report}");
-                    }
-                    Err(e) => tracing::warn!("db maintenance failed: {e}"),
+                let store_run = store_periodic.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let report = store_run.maintain(retention_days)?;
+                    let _ = record_maintenance(&store_run, &report);
+                    Ok::<_, hm_core::store::StoreError>(report)
+                })
+                .await
+                {
+                    Ok(Ok(report)) => tracing::info!("db maintenance: {report}"),
+                    Ok(Err(e)) => tracing::warn!("db maintenance failed: {e}"),
+                    Err(e) => tracing::warn!("db maintenance task failed: {e}"),
                 }
             }
         });
@@ -387,10 +397,32 @@ async fn async_main(data_dir: PathBuf, profile: hm_core::profile::RuntimeProfile
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("shutting down");
-    })
+    .with_graceful_shutdown(shutdown_signal())
     .await
     .expect("server error");
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("failed to install SIGTERM handler: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("received SIGINT; shutting down"),
+        _ = terminate => tracing::info!("received SIGTERM; shutting down"),
+    }
 }

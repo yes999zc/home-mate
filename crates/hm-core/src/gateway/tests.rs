@@ -2076,4 +2076,110 @@ mod d0_source_tests {
             "connected Bluetooth with empty peer_name must report connected: {answer}"
         );
     }
+
+    #[tokio::test]
+    async fn accept_with_retry_survives_transient_errors_and_listener_stays_up() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_c = attempts.clone();
+        let accepted = DeviceHub::accept_with_retry(move || {
+            let n = attempts_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if n < 2 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "simulated transient accept error",
+                    ))
+                } else {
+                    Ok("recovered-stream")
+                }
+            }
+        })
+        .await;
+        assert_eq!(accepted, "recovered-stream");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // Real listener continues serving subsequent connections after an abrupt peer reset.
+        let hub = DeviceHub::new();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let hub_task = hub.clone();
+        let server = tokio::spawn(async move {
+            let _ = hub_task.listen(addr).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // First client drops immediately; second client completes Hello -> HelloAck.
+        let drop_conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        drop(drop_conn);
+
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (rd, mut wr) = client.into_split();
+        let hello = serde_json::json!({
+            "type": "hello",
+            "gateway": "test-accept-recover",
+            "protocol": crate::DEVICE_PROTOCOL_VERSION,
+            "min_protocol": 0,
+            "devices": [{
+                "stable_id": "dot2-accept-recover",
+                "model": "dot2",
+                "capabilities": ["audio_out", "stop"],
+                "audio_profile": "dot2_farfield_v1"
+            }]
+        });
+        wr.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+        let mut lines = tokio::io::BufReader::new(rd).lines();
+        let ack_line = tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+            .await
+            .expect("hello_ack timeout")
+            .unwrap()
+            .expect("hello_ack eof");
+        let ack: serde_json::Value = serde_json::from_str(&ack_line).unwrap();
+        assert_eq!(ack["type"], "hello_ack");
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_writer_emits_periodic_timeset_every_30_minutes_without_initial_duplicate() {
+        use tokio::io::AsyncBufReadExt;
+        let (tx, rx) = outbound::outbound_channel();
+        let (client_rd, server_wr) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(DeviceHub::run_outbound_writer(rx, server_wr));
+
+        // Initial post-HelloAck TimeSet is NOT duplicated at t=0.
+        let mut lines = tokio::io::BufReader::new(client_rd).lines();
+        tokio::task::yield_now().await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), lines.next_line())
+                .await
+                .is_err(),
+            "periodic TimeSet must not fire immediately at t=0"
+        );
+
+        // Advance 30 minutes (1800s) -> one TimeSet emitted.
+        tokio::time::advance(std::time::Duration::from_secs(30 * 60)).await;
+        let line1 = lines
+            .next_line()
+            .await
+            .unwrap()
+            .expect("first periodic TimeSet");
+        let f1: serde_json::Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(f1["type"], "time_set");
+        assert!(f1["ts_ms"].as_u64().is_some());
+
+        // Advance another 30 minutes -> second TimeSet emitted.
+        tokio::time::advance(std::time::Duration::from_secs(30 * 60)).await;
+        let line2 = lines
+            .next_line()
+            .await
+            .unwrap()
+            .expect("second periodic TimeSet");
+        let f2: serde_json::Value = serde_json::from_str(&line2).unwrap();
+        assert_eq!(f2["type"], "time_set");
+        assert!(f2["ts_ms"].as_u64().is_some());
+
+        drop(tx);
+        writer.await.unwrap();
+    }
 }

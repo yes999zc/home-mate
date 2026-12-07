@@ -790,6 +790,7 @@ async fn a_silent_model_still_says_the_weather_is_unavailable() {
         shared_memory: None,
         user_md: None,
         scope: Default::default(),
+        hub: None,
         assistant_name: "高达".into(),
         llm_fallback: None,
         llm_first_event_timeout: std::time::Duration::from_secs(2),

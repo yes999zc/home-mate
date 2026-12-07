@@ -13,6 +13,7 @@ import LoadingBlock from '../components/LoadingBlock.vue'
 import ErrorNotice from '../components/ErrorNotice.vue'
 import ProviderCard from '../components/service/ProviderCard.vue'
 import RealtimeCard from '../components/service/RealtimeCard.vue'
+import VisionCard from '../components/service/VisionCard.vue'
 
 const services = useResource((signal) => getServices({ signal }), { timeoutMs: 6000, retries: 1 })
 const refresh = () => services.load()
@@ -57,6 +58,7 @@ const providers = computed(() => [
         :refresh="refresh"
       />
       <RealtimeCard />
+      <VisionCard />
     </div>
   </section>
 </template>

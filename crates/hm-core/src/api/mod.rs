@@ -69,6 +69,8 @@ pub struct AppState {
     /// General web information search (M2.5): registered, unconfigured until
     /// a household stores an endpoint and a key — zero HTTP before that.
     pub search: Arc<crate::tool::search::SearchRuntime>,
+    /// Multimodal Vision (VLM) runtime for camera-capable devices.
+    pub vision: Arc<crate::tool::camera::VisionRuntime>,
     /// Phase C: NAS `story-svc` (:18083) and `joke-svc` (:18081) runtime.
     pub personal_media: crate::tool::personal_media::PersonalMediaRuntime,
     /// Phase C: NAS `learning-svc` (#119-#123) runtime.
@@ -109,6 +111,7 @@ pub struct AppState {
 
 /// Build an AgentEnv from live components (shared by the HTTP chat path and
 /// the voice pipeline's device turns — one brain, both entry points).
+#[allow(clippy::too_many_arguments)]
 pub fn build_agent_env(
     config: &ConfigService,
     registry: Arc<Registry>,
@@ -119,6 +122,7 @@ pub fn build_agent_env(
     working_memory: Arc<crate::working_memory::WorkingMemoryStore>,
     shared_memory: Option<Arc<crate::shared_memory::SharedMemoryService>>,
     user_md: Option<Arc<crate::user_md::UserMdService>>,
+    hub: Option<Arc<crate::gateway::DeviceHub>>,
     assistant_name: &str,
     llm_override: Option<Arc<dyn LlmClient>>,
 ) -> Result<Arc<AgentEnv>, String> {
@@ -166,6 +170,7 @@ pub fn build_agent_env(
         shared_memory,
         user_md,
         scope: crate::working_memory::ScopeContext::default(),
+        hub,
         assistant_name: effective_assistant_name,
         llm_first_event_timeout: std::time::Duration::from_secs(35),
     }))
@@ -222,6 +227,7 @@ impl AppState {
         let openapi = crate::tool::openapi::OpenApiRuntime::new(store.clone());
         let open_sockets = crate::tool::open_socket::OpenSocketRuntime::new(store.clone());
         let search = crate::tool::search::SearchRuntime::new(store.clone());
+        let vision = crate::tool::camera::VisionRuntime::new(store.clone(), Some(hub.clone()));
         // R2-BM6: management tools share the live VoicePipeline; the Weak
         // handle is attached right after `voice.start()`.
         let management =
@@ -287,6 +293,10 @@ impl AppState {
         // SEARCH_UNCONFIGURED and the prompt names it as not ready.
         reg.register(Arc::new(crate::tool::search::WebSearchTool::new(
             search.clone(),
+        )))
+        .expect("valid unique tool registration");
+        reg.register(Arc::new(crate::tool::camera::CameraLookTool::new(
+            vision.clone(),
         )))
         .expect("valid unique tool registration");
         reg.register(Arc::new(crate::tool::personal_media::JokeGetTool::new(
@@ -369,6 +379,7 @@ impl AppState {
             let working_memory = working_memory.clone();
             let shared_memory = shared_memory.clone();
             let user_md = user_md.clone();
+            let hub = hub.clone();
             Arc::new(move || {
                 let config = ConfigService::new(store.clone());
                 build_agent_env(
@@ -381,6 +392,7 @@ impl AppState {
                     working_memory.clone(),
                     Some(shared_memory.clone()),
                     Some(user_md.clone()),
+                    Some(hub.clone()),
                     crate::ASSISTANT_NAME,
                     llm_override.clone(),
                 )
@@ -500,6 +512,7 @@ impl AppState {
             openapi,
             open_sockets,
             search,
+            vision,
             management,
             memory: memory.clone(),
             working_memory: working_memory.clone(),
@@ -537,6 +550,7 @@ impl AppState {
             self.working_memory.clone(),
             Some(self.shared_memory.clone()),
             Some(self.user_md.clone()),
+            Some(self.hub.clone()),
             &self.assistant_name,
             self.llm_override.clone(),
         )
@@ -676,6 +690,19 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v0/config/services/search/test",
             post(config_search_test),
         )
+        .route(
+            "/api/v0/config/services/vision",
+            get(config_vision_get).put(config_vision_put),
+        )
+        .route(
+            "/api/v0/config/services/vision/test",
+            post(config_vision_test),
+        )
+        .route(
+            "/api/v0/services/vision",
+            get(config_vision_get).put(config_vision_put),
+        )
+        .route("/api/v0/services/vision/test", post(config_vision_test))
         .route(
             "/api/v0/config/services/openapi",
             get(config_openapi_get).put(config_openapi_put),
@@ -821,6 +848,10 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(
                     DISPLAY_IMAGE_MAX_BODY_BYTES,
                 )),
+        )
+        .route(
+            "/api/v0/devices/{id}/camera/snapshot",
+            post(device_camera_snapshot),
         )
         .route(
             "/api/v0/devices/{id}/profile",
@@ -1149,6 +1180,7 @@ fn is_unpaired_lan_blocked_route(method: &axum::http::Method, path: &str) -> boo
             | ("POST", ["api", "v0", "config", "import"])
             | ("POST", ["api", "v0", "system", "factory-reset" | "restart"])
             | (_, ["api", "v0", "devices", _, "mic", ..])
+            | ("POST", ["api", "v0", "devices", _, "camera", "snapshot"])
             | ("POST", ["api", "v0", "devices", _, "wifi"])
             | (_, ["api", "v0", "release", ..])
             | (_, ["api", "v0", "firmware", ..])

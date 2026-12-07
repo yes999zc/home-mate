@@ -1482,3 +1482,52 @@ fn independent_block_terminal_metadata_survives_later_failure_and_reopen() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn coordinator_wakes_immediately_on_commit_notify_before_slow_poll() {
+    let (store, service) = fixture();
+    let _worker = ConfigApplyCoordinator::start(store.clone());
+    // Let the coordinator enter its idle `select!` wait (2000ms slow poll).
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let request = commit(&services_plan(&service, "notify-fast-model"));
+    let start = std::time::Instant::now();
+    service.commit_at("actor-a", &request, 1001, None).unwrap();
+
+    // Must publish well before the 2000ms slow poll fallback.
+    let deadline = start + std::time::Duration::from_millis(600);
+    loop {
+        let proof = service
+            .readback("actor-a", &request.application_id)
+            .unwrap();
+        if proof["publication"]["state"] == "applied" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "coordinator took too long to wake via Notify: {proof}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        super::worker::next_error_backoff(0),
+        std::time::Duration::from_millis(250)
+    );
+    assert_eq!(
+        super::worker::next_error_backoff(1),
+        std::time::Duration::from_secs(1)
+    );
+    assert_eq!(
+        super::worker::next_error_backoff(2),
+        std::time::Duration::from_secs(5)
+    );
+    assert_eq!(
+        super::worker::next_error_backoff(3),
+        std::time::Duration::from_secs(30)
+    );
+    assert_eq!(
+        super::worker::next_error_backoff(10),
+        std::time::Duration::from_secs(30)
+    );
+}

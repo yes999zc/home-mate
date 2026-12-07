@@ -44,6 +44,7 @@ fn make_env(llm: FakeLlm) -> Arc<AgentEnv> {
         shared_memory: None,
         user_md: None,
         scope: Default::default(),
+        hub: None,
         assistant_name: "高达".into(),
         llm_first_event_timeout: std::time::Duration::from_secs(5),
     })

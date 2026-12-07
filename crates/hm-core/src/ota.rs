@@ -263,6 +263,14 @@ impl OtaService {
         if let Ok(entries) = std::fs::read_dir(&cache_dir) {
             for e in entries.flatten() {
                 let path = e.path();
+                if path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|name| name.starts_with(".staging-"))
+                {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
                 if path.extension().and_then(|s| s.to_str()) != Some("json") {
                     continue;
                 }
@@ -417,6 +425,7 @@ impl OtaService {
         let mut inner = lock(&self.inner);
         let stage_timeout = inner.stage_timeout_ms;
         let install_timeout = inner.install_stage_timeout_ms;
+        let mut timed_out_devices = Vec::new();
         for (device, ota) in inner.devices.iter_mut() {
             if !ota.state.is_in_flight() {
                 continue;
@@ -443,7 +452,11 @@ impl OtaService {
                 ));
                 ota.updated_at = now;
                 ota.updated_instant = now_instant;
+                timed_out_devices.push(device.clone());
             }
+        }
+        for device in timed_out_devices {
+            inner.tokens.retain(|_, t| t.device != device);
         }
     }
 

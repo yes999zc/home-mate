@@ -21,6 +21,26 @@ pub const KWS_INTENTS_CAPABILITY: &str = "kws_intents";
 /// and-skipped runtime rule), which must never read as success.
 pub const OTA_SELF_INSTALL_CAPABILITY: &str = "ota_self_install";
 
+/// Northbound v2 camera capture capability. Advertised by devices with a
+/// probed camera sensor; Core never sends `camera_capture` without it.
+pub const CAMERA_CAPABILITY: &str = "camera";
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
+fn default_camera_max_width() -> u32 {
+    640
+}
+
+fn default_camera_quality() -> u8 {
+    12
+}
+
 /// Contract v0.33: the KWS input gain the LOADED spotter says it applies, read
 /// off the ready line a gateway forwards in `kws_report.detail`
 /// (`ready in 1200ms (threshold=0.20 score=2.50 kws_gain=2.50)`); `None` when
@@ -813,6 +833,25 @@ pub enum GatewayFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version_code: Option<u32>,
     },
+    /// Northbound v2 camera snapshot result from a gateway declaring
+    /// `"camera"`. Correlated to an in-flight `CoreFrame::CameraCapture`
+    /// by `task_id` and connection generation.
+    CameraFrame {
+        task_id: String,
+        device: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        format: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        width: u32,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        ts_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1093,6 +1132,16 @@ pub enum CoreFrame {
         url: String,
         sha256: String,
         version_code: u32,
+    },
+    /// Northbound v2 camera snapshot request. Sent ONLY to online devices
+    /// declaring `"camera"`; routed on `OutboundTier::Control`.
+    CameraCapture {
+        task_id: String,
+        device: String,
+        #[serde(default = "default_camera_max_width")]
+        max_width: u32,
+        #[serde(default = "default_camera_quality")]
+        quality: u8,
     },
 }
 
@@ -1402,4 +1451,86 @@ pub enum DeviceEvent {
         error: Option<String>,
         version_code: Option<u32>,
     },
+}
+
+#[cfg(test)]
+mod camera_frame_tests {
+    use super::*;
+
+    #[test]
+    fn camera_capture_roundtrip_and_defaults() {
+        let frame = CoreFrame::CameraCapture {
+            task_id: "cam-1".into(),
+            device: "esp32-box".into(),
+            max_width: 640,
+            quality: 12,
+        };
+        let wire = serde_json::to_string(&frame).unwrap();
+        let parsed: CoreFrame = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed, frame);
+
+        let minimal = r#"{"type":"camera_capture","task_id":"cam-2","device":"esp32-box"}"#;
+        let parsed: CoreFrame = serde_json::from_str(minimal).unwrap();
+        assert_eq!(
+            parsed,
+            CoreFrame::CameraCapture {
+                task_id: "cam-2".into(),
+                device: "esp32-box".into(),
+                max_width: 640,
+                quality: 12,
+            }
+        );
+    }
+
+    #[test]
+    fn camera_frame_roundtrip_null_tolerant_and_omitted_fields() {
+        let ok_wire = r#"{"type":"camera_frame","task_id":"cam-1","device":"esp32-box","format":"jpeg","width":640,"height":480,"image_b64":"AAAA","error":null,"ts_ms":1700000000000}"#;
+        let parsed: GatewayFrame = serde_json::from_str(ok_wire).unwrap();
+        assert_eq!(
+            parsed,
+            GatewayFrame::CameraFrame {
+                task_id: "cam-1".into(),
+                device: "esp32-box".into(),
+                format: "jpeg".into(),
+                width: 640,
+                height: 480,
+                image_b64: Some("AAAA".into()),
+                error: None,
+                ts_ms: 1_700_000_000_000,
+            }
+        );
+
+        let err_null_wire = r#"{"type":"camera_frame","task_id":"cam-2","device":"esp32-box","format":null,"width":null,"height":null,"image_b64":null,"error":"sensor busy","ts_ms":null}"#;
+        let parsed: GatewayFrame = serde_json::from_str(err_null_wire).unwrap();
+        assert_eq!(
+            parsed,
+            GatewayFrame::CameraFrame {
+                task_id: "cam-2".into(),
+                device: "esp32-box".into(),
+                format: String::new(),
+                width: 0,
+                height: 0,
+                image_b64: None,
+                error: Some("sensor busy".into()),
+                ts_ms: 0,
+            }
+        );
+
+        let err_omitted_wire =
+            r#"{"type":"camera_frame","task_id":"cam-3","device":"esp32-box","error":"timeout"}"#;
+        let parsed: GatewayFrame = serde_json::from_str(err_omitted_wire).unwrap();
+        assert_eq!(
+            parsed,
+            GatewayFrame::CameraFrame {
+                task_id: "cam-3".into(),
+                device: "esp32-box".into(),
+                format: String::new(),
+                width: 0,
+                height: 0,
+                image_b64: None,
+                error: Some("timeout".into()),
+                ts_ms: 0,
+            }
+        );
+    }
 }

@@ -14,6 +14,7 @@ import {
   AudioWaveform,
   Bluetooth,
   BluetoothOff,
+  Camera,
   Check,
   ChevronDown,
   CircleCheck,
@@ -23,6 +24,7 @@ import {
   Database,
   Download,
   ExternalLink,
+  Eye,
   FileJson,
   Gauge,
   History,
@@ -146,6 +148,8 @@ export const ICONS = {
   terminal: Terminal,
   json: FileJson,
   radio: Radio,
+  camera: Camera,
+  vision: Eye,
 } as const
 
 export type IconName = keyof typeof ICONS

@@ -41,6 +41,7 @@ const CORE_ID_KEY: &str = "core_id";
 const LAN_GATEWAY_EXEMPT_KEY: &str = "auth.lan_gateway_exempt";
 /// Sliding window and threshold for per-source failed bearer auth throttling.
 pub const AUTH_FAIL_WINDOW_MS: u64 = 60_000;
+const AUTH_FAIL_WINDOW: std::time::Duration = std::time::Duration::from_millis(AUTH_FAIL_WINDOW_MS);
 pub const AUTH_FAIL_THRESHOLD: usize = 20;
 /// A token's `last_used_ms` is refreshed at most this often (one SQLite write
 /// per minute instead of one per console poll).
@@ -95,8 +96,8 @@ pub struct AuthStore {
     lan_gateway_exempt: AtomicBool,
     /// Serializes read-modify-write of the list (rotation vs `last_used`).
     write: Mutex<()>,
-    /// Per-source-IP sliding window of failed auth timestamps (ms).
-    failures: Mutex<HashMap<IpAddr, VecDeque<u64>>>,
+    /// Per-source-IP sliding window of failed auth instants (monotonic).
+    failures: Mutex<HashMap<IpAddr, VecDeque<std::time::Instant>>>,
 }
 
 impl AuthStore {
@@ -153,22 +154,23 @@ impl AuthStore {
     /// Check whether `ip` has exceeded [`AUTH_FAIL_THRESHOLD`] failures within
     /// [`AUTH_FAIL_WINDOW_MS`]. Loopback is never rate-limited.
     pub fn is_rate_limited(&self, ip: IpAddr) -> Option<u64> {
-        if ip.is_loopback() {
+        let ip = ip.to_canonical();
+        if crate::net::is_loopback_ip(ip) {
             return None;
         }
-        let now = crate::id::now_ms();
-        let cutoff = now.saturating_sub(AUTH_FAIL_WINDOW_MS);
+        let now = std::time::Instant::now();
         let mut map = crate::lock_or_recover(&self.failures, "auth.failures");
         let queue = map.get_mut(&ip)?;
-        while queue.front().is_some_and(|&ts| ts < cutoff) {
+        while queue
+            .front()
+            .is_some_and(|&ts| now.saturating_duration_since(ts) >= AUTH_FAIL_WINDOW)
+        {
             queue.pop_front();
         }
         if queue.len() >= AUTH_FAIL_THRESHOLD {
             let oldest = *queue.front().unwrap_or(&now);
-            let remaining_ms = oldest
-                .saturating_add(AUTH_FAIL_WINDOW_MS)
-                .saturating_sub(now);
-            Some((remaining_ms / 1000).max(1))
+            let remaining = AUTH_FAIL_WINDOW.saturating_sub(now.saturating_duration_since(oldest));
+            Some(remaining.as_secs().max(1))
         } else {
             if queue.is_empty() {
                 map.remove(&ip);
@@ -180,22 +182,28 @@ impl AuthStore {
     /// Record a failed auth attempt for `ip` and return the current failure
     /// count in the sliding window. Loopback is never tracked.
     pub fn record_auth_failure(&self, ip: IpAddr) -> usize {
-        if ip.is_loopback() {
+        let ip = ip.to_canonical();
+        if crate::net::is_loopback_ip(ip) {
             return 0;
         }
-        let now = crate::id::now_ms();
-        let cutoff = now.saturating_sub(AUTH_FAIL_WINDOW_MS);
+        let now = std::time::Instant::now();
         let mut map = crate::lock_or_recover(&self.failures, "auth.failures");
         if map.len() > 256 {
             map.retain(|_, q| {
-                while q.front().is_some_and(|&ts| ts < cutoff) {
+                while q
+                    .front()
+                    .is_some_and(|&ts| now.saturating_duration_since(ts) >= AUTH_FAIL_WINDOW)
+                {
                     q.pop_front();
                 }
                 !q.is_empty()
             });
         }
         let queue = map.entry(ip).or_default();
-        while queue.front().is_some_and(|&ts| ts < cutoff) {
+        while queue
+            .front()
+            .is_some_and(|&ts| now.saturating_duration_since(ts) >= AUTH_FAIL_WINDOW)
+        {
             queue.pop_front();
         }
         queue.push_back(now);
@@ -204,7 +212,8 @@ impl AuthStore {
 
     /// Clear tracked failures for `ip` after a successful authentication.
     pub fn clear_auth_failures(&self, ip: IpAddr) {
-        if ip.is_loopback() {
+        let ip = ip.to_canonical();
+        if crate::net::is_loopback_ip(ip) {
             return;
         }
         let mut map = crate::lock_or_recover(&self.failures, "auth.failures");
@@ -563,5 +572,44 @@ mod tests {
         // Toggle off again.
         assert!(!auth3.set_lan_gateway_exempt(false).unwrap());
         assert!(!AuthStore::new(s).lan_gateway_exempt());
+    }
+
+    #[test]
+    fn auth_rate_limit_canonicalizes_ipv4_mapped_and_uses_monotonic_window() {
+        let auth = AuthStore::new(store());
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        for _ in 0..(AUTH_FAIL_THRESHOLD + 5) {
+            assert_eq!(auth.record_auth_failure(mapped_loopback), 0);
+        }
+        assert!(auth.is_rate_limited(mapped_loopback).is_none());
+
+        // IPv4 and IPv4-mapped IPv6 for the same peer share one bucket.
+        let v4: IpAddr = "192.168.1.50".parse().unwrap();
+        let v6_mapped: IpAddr = "::ffff:192.168.1.50".parse().unwrap();
+        for i in 1..=10 {
+            assert_eq!(auth.record_auth_failure(v4), i);
+        }
+        for i in 11..=AUTH_FAIL_THRESHOLD {
+            assert_eq!(auth.record_auth_failure(v6_mapped), i);
+        }
+        assert!(auth.is_rate_limited(v4).is_some());
+        assert!(auth.is_rate_limited(v6_mapped).is_some());
+
+        // Clearing via either form removes the canonical bucket.
+        auth.clear_auth_failures(v4);
+        assert!(auth.is_rate_limited(v6_mapped).is_none());
+
+        // Expired monotonic Instant entries are evicted cleanly.
+        if let Some(expired) = std::time::Instant::now()
+            .checked_sub(AUTH_FAIL_WINDOW + std::time::Duration::from_millis(50))
+        {
+            let mut map = crate::lock_or_recover(&auth.failures, "auth.failures");
+            let q = map.entry(v4).or_default();
+            for _ in 0..AUTH_FAIL_THRESHOLD {
+                q.push_back(expired);
+            }
+        }
+        assert!(auth.is_rate_limited(v6_mapped).is_none());
+        assert_eq!(auth.record_auth_failure(v6_mapped), 1);
     }
 }

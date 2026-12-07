@@ -26,6 +26,7 @@ mod runtime;
 mod search;
 mod services;
 mod shared_memory;
+mod vision;
 mod weather;
 
 pub use audio::{AudioEqConfig, AudioEqSource, EqBandCfg, AUDIO_CURVES, AUDIO_EQ_KEY, VOICING_REF};
@@ -82,6 +83,10 @@ pub use search::{
 };
 pub use services::{DeviceMeta, ServiceConfig, ServiceStatus, ServicesConfig, DEVICE_META_KEY};
 pub use shared_memory::{SharedMemoryConfig, SHARED_MEMORY_KEY, SHARED_MEMORY_TOKEN_SECRET};
+pub use vision::{
+    VisionConfig, DEFAULT_VISION_TIMEOUT_SECS, MAX_VISION_TIMEOUT_SECS, MIN_VISION_TIMEOUT_SECS,
+    VISION_API_KEY_SECRET, VISION_KEY,
+};
 pub use weather::{
     WeatherConfig, WeatherPlace, WeatherStatus, MAX_WEATHER_PLACES, WEATHER_KEY, WEATHER_SECRET,
 };
@@ -100,7 +105,7 @@ pub const CONFIG_KEY: &str = "services";
 /// They are credentials for THIS node's wiring, not household configuration —
 /// exporting them would spread one node's access around the household, and
 /// importing them would silently point a device at a peer it cannot reach.
-pub const CONFIG_SECRETS: [&str; 16] = [
+pub const CONFIG_SECRETS: [&str; 17] = [
     "llm.api_key",
     "llm_fallback.api_key",
     "asr.api_key",
@@ -117,6 +122,7 @@ pub const CONFIG_SECRETS: [&str; 16] = [
     JOKE_TOKEN_SECRET,
     RADIO_TOKEN_SECRET,
     LEARNING_TOKEN_SECRET,
+    VISION_API_KEY_SECRET,
 ];
 
 /// FNV-1a 64 (hex) — the same hash the gateway reports, so "did the device
@@ -201,6 +207,8 @@ pub enum ConfigError {
     BadSharedMemory(String),
     #[error("openapi: {0}")]
     BadOpenApi(String),
+    #[error("vision: {0}")]
+    BadVision(String),
 }
 
 impl ConfigService {
@@ -374,6 +382,7 @@ impl ConfigService {
         push(JOKE_TOKEN_SECRET, "");
         push(RADIO_TOKEN_SECRET, "");
         push(LEARNING_TOKEN_SECRET, "");
+        push(VISION_API_KEY_SECRET, "");
         debug_assert_eq!(out.len(), CONFIG_SECRETS.len());
         Ok(out)
     }
@@ -748,6 +757,85 @@ impl ConfigService {
             &payload,
         );
         self.realtime_status().map_err(ConfigError::Store)
+    }
+
+    pub fn vision(&self) -> Result<VisionConfig> {
+        let raw = self.store.config_get(VISION_KEY)?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str::<VisionConfig>(&s).ok())
+            .unwrap_or_default()
+            .normalized())
+    }
+
+    pub fn vision_api_key(&self) -> Result<Option<String>> {
+        let env_val = std::env::var("VISION_API_KEY").ok();
+        self.vision_api_key_with_env(env_val.as_deref())
+    }
+
+    fn vision_api_key_with_env(&self, env_val: Option<&str>) -> Result<Option<String>> {
+        if let Some(stored) = self.store.secret_get(VISION_API_KEY_SECRET)? {
+            let trimmed = stored.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(trimmed.to_string()));
+        }
+        if let Some(v) = env_val {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn vision_status(&self) -> Result<serde_json::Value> {
+        let cfg = self.vision()?;
+        let key = self.vision_api_key()?;
+        Ok(serde_json::json!({
+            "enabled": cfg.enabled,
+            "base_url": cfg.base_url,
+            "model": cfg.model,
+            "timeout_secs": cfg.timeout_secs,
+            "api_key_set": key.is_some(),
+            "ready": cfg.is_ready(),
+            "state": cfg.state_word(),
+        }))
+    }
+
+    pub fn save_vision(
+        &self,
+        cfg: VisionConfig,
+        api_key: Option<&str>,
+        actor: &str,
+    ) -> std::result::Result<serde_json::Value, ConfigError> {
+        let cfg = cfg.normalized();
+        cfg.validate(self.store.allows_loopback_public())?;
+        let json = serde_json::to_string(&cfg).map_err(ConfigError::Json)?;
+        self.store
+            .config_set(VISION_KEY, &json)
+            .map_err(ConfigError::Store)?;
+        if let Some(k) = api_key {
+            let trimmed = k.trim();
+            // Store an empty sealed sentinel on explicit clear (matching `key_set()`'s
+            // shadow rule) so `VISION_API_KEY` env fallback and `backfill_env_secrets()`
+            // do not resurrect a key the user explicitly cleared.
+            self.store
+                .secret_set(VISION_API_KEY_SECRET, trimmed)
+                .map_err(ConfigError::Store)?;
+        }
+        let payload = serde_json::to_value(&cfg).map_err(ConfigError::Json)?;
+        let _ = append_history(
+            &self.store,
+            actor,
+            VISION_KEY,
+            &format!(
+                "vision updated (enabled={}, model={})",
+                cfg.enabled, cfg.model
+            ),
+            &payload,
+        );
+        self.vision_status().map_err(ConfigError::Store)
     }
 
     pub fn search_status(&self) -> Result<SearchStatus> {
@@ -1793,5 +1881,115 @@ mod token_tests {
             })
             .unwrap();
         assert_eq!(rows, 2, "one save and one clear must be recorded: {rows}");
+    }
+
+    #[test]
+    fn vision_config_vault_secret_and_history_never_leak_key() {
+        let store = std::sync::Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let cfg_svc = super::ConfigService::new(store.clone());
+
+        let env_names = cfg_svc.secret_env_names().unwrap();
+        assert_eq!(env_names.len(), super::CONFIG_SECRETS.len());
+        assert!(env_names
+            .iter()
+            .any(|(s, e)| s == super::VISION_API_KEY_SECRET && e == "VISION_API_KEY"));
+
+        let cfg = super::VisionConfig {
+            enabled: true,
+            base_url: "https://api.openai.com/v1/".into(),
+            model: "gpt-4o-mini".into(),
+            timeout_secs: 25,
+        };
+        let status = cfg_svc
+            .save_vision(cfg.clone(), Some("sk-vision-secret-123"), "console")
+            .unwrap();
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["ready"], true);
+        assert_eq!(status["state"], "ready");
+        assert_eq!(status["api_key_set"], true);
+        assert_eq!(status["base_url"], "https://api.openai.com/v1");
+        assert!(!status.to_string().contains("sk-vision-secret-123"));
+
+        // Raw Vault row must be sealed (not plaintext) and history must not contain the key.
+        let raw_secret_row: String = store
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT value FROM secrets WHERE name=?1",
+                    [super::VISION_API_KEY_SECRET],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(raw_secret_row.starts_with("enc:v1:"));
+        assert!(!raw_secret_row.contains("sk-vision-secret-123"));
+        assert_eq!(
+            cfg_svc.vision_api_key().unwrap().as_deref(),
+            Some("sk-vision-secret-123")
+        );
+
+        let history = cfg_svc.history(10).unwrap();
+        assert!(!serde_json::to_string(&history)
+            .unwrap()
+            .contains("sk-vision-secret-123"));
+
+        // None preserves existing key.
+        let status2 = cfg_svc
+            .save_vision(
+                super::VisionConfig {
+                    enabled: false,
+                    ..cfg.clone()
+                },
+                None,
+                "console",
+            )
+            .unwrap();
+        assert_eq!(status2["api_key_set"], true);
+        assert_eq!(status2["state"], "disabled");
+        assert_eq!(
+            cfg_svc.vision_api_key().unwrap().as_deref(),
+            Some("sk-vision-secret-123")
+        );
+
+        // Some("") clears key by storing a sealed empty sentinel that shadows env fallback.
+        let status3 = cfg_svc
+            .save_vision(cfg.clone(), Some(""), "console")
+            .unwrap();
+        assert_eq!(status3["api_key_set"], false);
+        assert_eq!(cfg_svc.vision_api_key().unwrap(), None);
+        assert_eq!(
+            cfg_svc
+                .vision_api_key_with_env(Some("sk-env-should-stay-shadowed"))
+                .unwrap(),
+            None
+        );
+        let cleared_raw: String = store
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT value FROM secrets WHERE name=?1",
+                    [super::VISION_API_KEY_SECRET],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(cleared_raw.starts_with("enc:v1:"));
+        assert_eq!(
+            store
+                .secret_get(super::VISION_API_KEY_SECRET)
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+
+        // Fresh store without a stored row still falls back to env when present.
+        let fresh_svc = super::ConfigService::new(std::sync::Arc::new(
+            crate::store::Store::open_in_memory().unwrap(),
+        ));
+        assert_eq!(
+            fresh_svc
+                .vision_api_key_with_env(Some("sk-env-vision"))
+                .unwrap()
+                .as_deref(),
+            Some("sk-env-vision")
+        );
     }
 }

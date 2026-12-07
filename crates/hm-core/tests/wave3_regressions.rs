@@ -109,6 +109,7 @@ fn make_agent_env(state: &Arc<AppState>, llm: Arc<dyn hm_core::llm::LlmClient>) 
         shared_memory: None,
         user_md: None,
         scope: Default::default(),
+        hub: Some(state.hub.clone()),
         assistant_name: hm_core::ASSISTANT_NAME.into(),
         llm_first_event_timeout: Duration::from_secs(5),
     })

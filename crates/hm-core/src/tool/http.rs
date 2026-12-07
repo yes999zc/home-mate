@@ -394,6 +394,40 @@ fn validate_ipv6(v6: Ipv6Addr, policy: OutboundPolicy) -> Result<(), UrlPolicyEr
             } => Err(UrlPolicyError::LoopbackForbidden),
         };
     }
+    // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, RFC 4291) checked AFTER
+    // `is_unspecified` (`::`) and `is_loopback` (`::1`) so those retain their
+    // exact classifications.
+    if let Some(v4) = v6.to_ipv4() {
+        return validate_ipv4(v4, policy);
+    }
+    let seg = v6.segments();
+    // SIIT IPv4-translated (`::ffff:0:0/96`, RFC 2765 / RFC 7915): delegate embedded IPv4.
+    if seg[0..5] == [0, 0, 0, 0, 0xffff] && seg[5] == 0 {
+        let v4 = Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
+        return validate_ipv4(v4, policy);
+    }
+    // 6to4 (`2002::/16`, RFC 3056): delegate embedded IPv4 in segments 1..=2.
+    if seg[0] == 0x2002 {
+        let v4 = Ipv4Addr::from(((seg[1] as u32) << 16) | (seg[2] as u32));
+        return validate_ipv4(v4, policy);
+    }
+    // RFC 6052 Well-Known NAT64 prefix (`64:ff9b::/96`): validate embedded IPv4.
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+        let v4 = Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
+        return validate_ipv4(v4, policy);
+    }
+    // Block all remaining non-/96 subnets under `64:ff9b::/32` (including RFC 8215
+    // `64:ff9b:1::/48`) to prevent embedded IPv4 metadata/loopback smuggling.
+    if seg[0] == 0x0064 && seg[1] == 0xff9b {
+        return Err(UrlPolicyError::SpecialAddress);
+    }
+    // RFC 6666 Discard-Only (`100::/64`), RFC 3849 Documentation (`2001:db8::/32`),
+    // and RFC 4380 Teredo tunneling (`2001::/32`, `seg[0] == 0x2001 && seg[1] == 0x0000`).
+    if (seg[0] == 0x0100 && seg[1..4] == [0, 0, 0])
+        || (seg[0] == 0x2001 && (seg[1] == 0x0db8 || seg[1] == 0x0000))
+    {
+        return Err(UrlPolicyError::SpecialAddress);
+    }
     if is_ipv6_ula(v6) {
         return match policy {
             OutboundPolicy::Lan { .. } | OutboundPolicy::PublicOrLan { .. } => Ok(()),
@@ -776,5 +810,163 @@ mod tests {
         .resolve(mk_name())
         .await
         .is_ok());
+    }
+
+    #[test]
+    fn ipv6_compatible_and_nat64_ssrf_hardening() {
+        // Loopback ::1 retains LoopbackForbidden vs Ok(allow_loopback=true)
+        assert_eq!(
+            validate_public_url("http://[::1]:8080/v1", false),
+            Err(UrlPolicyError::LoopbackForbidden)
+        );
+        assert!(validate_public_url("http://[::1]:8080/v1", true).is_ok());
+        assert_eq!(
+            validate_public_url("http://[::]:8080/v1", true),
+            Err(UrlPolicyError::SpecialAddress)
+        );
+
+        // Deprecated IPv4-compatible IPv6 ::127.0.0.1 and ::169.254.169.254
+        assert_eq!(
+            validate_public_url("http://[::127.0.0.1]:8080/v1", false),
+            Err(UrlPolicyError::LoopbackForbidden)
+        );
+        assert!(validate_public_url("http://[::127.0.0.1]:8080/v1", true).is_ok());
+        assert_eq!(
+            validate_public_url("http://[::169.254.169.254]/v1", false),
+            Err(UrlPolicyError::LinkLocalOrMetadata)
+        );
+        assert_eq!(
+            validate_public_url("http://[::169.254.169.254]/v1", true),
+            Err(UrlPolicyError::LinkLocalOrMetadata)
+        );
+
+        // NAT64 Well-Known 64:ff9b::/96 delegates to validate_ipv4
+        assert_eq!(
+            validate_news_url("http://[64:ff9b::169.254.169.254]/v1", true),
+            Err(UrlPolicyError::LinkLocalOrMetadata)
+        );
+        assert_eq!(
+            validate_news_url("http://[64:ff9b::127.0.0.1]/v1", false),
+            Err(UrlPolicyError::LoopbackForbidden)
+        );
+        assert!(validate_news_url("http://[64:ff9b::127.0.0.1]/v1", true).is_ok());
+        assert!(validate_news_url("https://[64:ff9b::1.1.1.1]/v1", false).is_ok());
+        assert!(validate_public_url("https://[64:ff9b::1.1.1.1]/v1", false).is_ok());
+
+        // RFC 8215 local-use 64:ff9b:1::/48 blocked everywhere
+        assert_eq!(
+            validate_news_url("http://[64:ff9b:1::1]/v1", true),
+            Err(UrlPolicyError::SpecialAddress)
+        );
+        assert_eq!(
+            validate_home_url_with("http://[64:ff9b:1::169.254.169.254]/v1", true),
+            Err(UrlPolicyError::SpecialAddress)
+        );
+
+        // Remaining non-/96 subnets under 64:ff9b::/32, Discard-Only 100::/64,
+        // Documentation 2001:db8::/32, and Teredo 2001::/32 are blocked across all policies.
+        for special_url in [
+            "http://[64:ff9b:0:1::169.254.169.254]/v1",
+            "http://[64:ff9b:ffff::1]/v1",
+            "http://[100::1]/v1",
+            "http://[2001:db8::1]/v1",
+            "http://[2001:0:a9fe:a9fe::1]/v1",
+            "http://[2001::1]/v1",
+        ] {
+            for allow_lb in [false, true] {
+                assert_eq!(
+                    validate_public_url(special_url, allow_lb),
+                    Err(UrlPolicyError::SpecialAddress),
+                    "Public allow_lb={allow_lb} {special_url}"
+                );
+                assert_eq!(
+                    validate_news_url(special_url, allow_lb),
+                    Err(UrlPolicyError::SpecialAddress),
+                    "PublicOrLan allow_lb={allow_lb} {special_url}"
+                );
+                assert_eq!(
+                    validate_home_url_with(special_url, allow_lb),
+                    Err(UrlPolicyError::SpecialAddress),
+                    "Lan allow_lb={allow_lb} {special_url}"
+                );
+                assert_eq!(
+                    validate_music_url_with(special_url, allow_lb),
+                    Err(UrlPolicyError::SpecialAddress),
+                    "Lan(reject_public) allow_lb={allow_lb} {special_url}"
+                );
+            }
+        }
+
+        // SIIT IPv4-translated (::ffff:0:0/96) and 6to4 (2002::/16) delegate to validate_ipv4.
+        for meta_url in [
+            "http://[::ffff:0:169.254.169.254]/v1",
+            "http://[2002:a9fe:a9fe::1]/v1",
+        ] {
+            for allow_lb in [false, true] {
+                assert_eq!(
+                    validate_public_url(meta_url, allow_lb),
+                    Err(UrlPolicyError::LinkLocalOrMetadata)
+                );
+                assert_eq!(
+                    validate_news_url(meta_url, allow_lb),
+                    Err(UrlPolicyError::LinkLocalOrMetadata)
+                );
+                assert_eq!(
+                    validate_home_url_with(meta_url, allow_lb),
+                    Err(UrlPolicyError::LinkLocalOrMetadata)
+                );
+                assert_eq!(
+                    validate_music_url_with(meta_url, allow_lb),
+                    Err(UrlPolicyError::LinkLocalOrMetadata)
+                );
+            }
+        }
+
+        for lb_url in [
+            "http://[::ffff:0:127.0.0.1]/v1",
+            "http://[2002:7f00:0001::1]/v1",
+        ] {
+            assert_eq!(
+                validate_public_url(lb_url, false),
+                Err(UrlPolicyError::LoopbackForbidden)
+            );
+            assert_eq!(
+                validate_news_url(lb_url, false),
+                Err(UrlPolicyError::LoopbackForbidden)
+            );
+            assert_eq!(
+                validate_home_url_with(lb_url, false),
+                Err(UrlPolicyError::LoopbackForbidden)
+            );
+            assert!(validate_public_url(lb_url, true).is_ok());
+            assert!(validate_news_url(lb_url, true).is_ok());
+            assert!(validate_home_url_with(lb_url, true).is_ok());
+        }
+
+        for lan_url in [
+            "http://[::ffff:0:192.168.1.10]/v1",
+            "http://[2002:c0a8:0101::1]/v1",
+        ] {
+            assert_eq!(
+                validate_public_url(lan_url, true),
+                Err(UrlPolicyError::PrivateLanForbidden)
+            );
+            assert!(validate_news_url(lan_url, false).is_ok());
+            assert!(validate_home_url_with(lan_url, false).is_ok());
+            assert!(validate_music_url_with(lan_url, false).is_ok());
+        }
+
+        for pub_url in [
+            "https://[::ffff:0:8.8.8.8]/v1",
+            "https://[2002:0808:0808::1]/v1",
+        ] {
+            assert!(validate_public_url(pub_url, false).is_ok());
+            assert!(validate_news_url(pub_url, false).is_ok());
+            assert!(validate_home_url_with(pub_url, false).is_ok());
+            assert_eq!(
+                validate_music_url_with(pub_url, false),
+                Err(UrlPolicyError::PublicIpForbidden)
+            );
+        }
     }
 }

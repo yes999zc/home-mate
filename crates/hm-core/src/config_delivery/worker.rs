@@ -10,6 +10,17 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
+const COORDINATOR_ERROR_BACKOFFS: [Duration; 4] = [
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+];
+
+pub(super) fn next_error_backoff(consecutive_errors: usize) -> Duration {
+    COORDINATOR_ERROR_BACKOFFS[consecutive_errors.min(COORDINATOR_ERROR_BACKOFFS.len() - 1)]
+}
+
 pub struct ConfigApplyCoordinator(tokio::task::JoinHandle<()>);
 
 impl ConfigApplyCoordinator {
@@ -38,12 +49,19 @@ impl ConfigApplyCoordinator {
         open_sockets: Option<super::open_sockets::Provider>,
         hub: Option<Arc<DeviceHub>>,
     ) -> Self {
+        const IDLE_POLL: Duration = Duration::from_millis(2_000);
+        const WARN_INTERVAL: Duration = Duration::from_secs(30);
         Self(tokio::spawn(async move {
+            let notifier = store.config_apply_notifier();
+            let mut consecutive_errors: usize = 0;
+            let mut last_warn: Option<tokio::time::Instant> = None;
             loop {
                 let store_c = store.clone();
                 let voice_c = voice.clone();
                 let open_sockets_c = open_sockets.clone();
                 let hub_c = hub.clone();
+                let mut worked = false;
+                let mut error_msg: Option<String> = None;
                 match tokio::task::spawn_blocking(move || {
                     run_with_runtime(
                         &store_c,
@@ -54,20 +72,53 @@ impl ConfigApplyCoordinator {
                 })
                 .await
                 {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) => {
-                        tracing::warn!("configuration publication store unavailable; retrying")
+                    Ok(Ok(w)) => worked |= w,
+                    Ok(Err(e)) => {
+                        error_msg = Some(format!(
+                            "configuration publication store unavailable: {}",
+                            e.detail
+                        ));
                     }
-                    Err(_) => {
-                        tracing::warn!("configuration publication worker interrupted; restarting")
+                    Err(e) => {
+                        error_msg =
+                            Some(format!("configuration publication worker interrupted: {e}"));
                     }
                 }
                 if let Some(hub) = hub.as_ref() {
-                    if let Err(e) = run_gateway_jobs(&store, voice.as_ref(), hub).await {
-                        tracing::warn!(error = %e.detail, "gateway config dispatch error");
+                    match run_gateway_jobs(&store, voice.as_ref(), hub).await {
+                        Ok(w) => worked |= w,
+                        Err(e) => {
+                            if error_msg.is_none() {
+                                error_msg =
+                                    Some(format!("gateway config dispatch error: {}", e.detail));
+                            }
+                        }
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                if let Some(msg) = error_msg {
+                    let delay = next_error_backoff(consecutive_errors);
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    let should_warn = last_warn.is_none_or(|t| t.elapsed() >= WARN_INTERVAL);
+                    if should_warn {
+                        last_warn = Some(tokio::time::Instant::now());
+                        tracing::warn!(
+                            consecutive_errors,
+                            backoff_ms = delay.as_millis() as u64,
+                            "{msg}"
+                        );
+                    }
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                consecutive_errors = 0;
+                last_warn = None;
+                if worked {
+                    continue;
+                }
+                tokio::select! {
+                    _ = notifier.notified() => {}
+                    _ = tokio::time::sleep(IDLE_POLL) => {}
+                }
             }
         }))
     }
@@ -504,7 +555,7 @@ fn finish(c: &Connection, job: &Job, state: &str, error: Option<&str>) -> Result
 
 #[cfg(test)]
 pub(super) fn run_once(store: &Store) -> Result<()> {
-    run_with_runtime(store, None, None, None)
+    run_with_runtime(store, None, None, None).map(|_| ())
 }
 
 fn mode_has_gateway_changes(job: &Job) -> bool {
@@ -534,7 +585,8 @@ fn run_with_runtime(
     voice: Option<&Arc<VoicePipeline>>,
     open_sockets: Option<&super::open_sockets::Provider>,
     hub: Option<&DeviceHub>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut worked = false;
     for job in prepare(store)? {
         if is_gateway_block(&job) && (hub.is_some() || job.block != "mode") {
             continue;
@@ -545,6 +597,7 @@ fn run_with_runtime(
                     let _ = voice.publish_reviewed_settings(|current| {
                         publish_transaction(store, &job, Some(current), hub)
                     })?;
+                    worked = true;
                 }
             }
             "open_sockets" => {
@@ -563,14 +616,16 @@ fn run_with_runtime(
                     if let Err(error) = attempt {
                         record_failure(store, &job, &error.code)?;
                     }
+                    worked = true;
                 }
             }
             _ => {
                 publish_transaction(store, &job, None, hub)?;
+                worked = true;
             }
         }
     }
-    Ok(())
+    Ok(worked)
 }
 
 async fn blocking_db<T: Send + 'static>(
@@ -585,7 +640,7 @@ async fn run_gateway_jobs(
     store: &Arc<Store>,
     voice: Option<&Arc<VoicePipeline>>,
     hub: &Arc<DeviceHub>,
-) -> Result<()> {
+) -> Result<bool> {
     let store_prep = store.clone();
     let (jobs, node_id) = blocking_db(move || {
         let jobs = prepare(&store_prep)?;
@@ -603,13 +658,15 @@ async fn run_gateway_jobs(
     })
     .await?;
     if jobs.is_empty() || node_id.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let mut worked = false;
 
     for job in jobs {
         if !is_gateway_block(&job) {
             continue;
         }
+        worked = true;
         let block_data = &job.payload[&job.block];
         let desired = &block_data["desired"];
         let expected = block_data.get("expected");
@@ -942,7 +999,7 @@ async fn run_gateway_jobs(
             }
         }
     }
-    Ok(())
+    Ok(worked)
 }
 
 #[allow(clippy::too_many_arguments)]
