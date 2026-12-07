@@ -797,6 +797,7 @@ impl ConfigService {
             "base_url": cfg.base_url,
             "model": cfg.model,
             "timeout_secs": cfg.timeout_secs,
+            "thinking": cfg.thinking,
             "api_key_set": key.is_some(),
             "ready": cfg.is_ready(),
             "state": cfg.state_word(),
@@ -1899,6 +1900,7 @@ mod token_tests {
             base_url: "https://api.openai.com/v1/".into(),
             model: "gpt-4o-mini".into(),
             timeout_secs: 25,
+            thinking: "disabled".into(),
         };
         let status = cfg_svc
             .save_vision(cfg.clone(), Some("sk-vision-secret-123"), "console")

@@ -26,6 +26,7 @@ import Toggle from '../Toggle.vue'
 import TextInput from '../TextInput.vue'
 import NumberField from '../NumberField.vue'
 import PasswordField from '../PasswordField.vue'
+import Select from '../Select.vue'
 
 const resource = useResource((signal) => getVisionConfig({ signal }), {
   timeoutMs: 5000,
@@ -38,6 +39,7 @@ interface Draft {
   baseUrl: string
   model: string
   timeoutSecs: number
+  thinking: string
   apiKey: string
 }
 
@@ -48,12 +50,18 @@ const probing = ref(false)
 const probeError = ref('')
 const { busy, message, tone, run } = useSave()
 
+const thinkingOptions = computed(() => [
+  { value: 'disabled', label: t('thinkingDisabled') },
+  { value: '', label: t('thinkingDefault') },
+])
+
 function fromStatus(status: VisionStatus): Draft {
   return {
     enabled: status.enabled,
     baseUrl: status.base_url ?? '',
     model: status.model ?? '',
     timeoutSecs: status.timeout_secs ?? 20,
+    thinking: status.thinking ?? 'disabled',
     apiKey: '',
   }
 }
@@ -103,6 +111,7 @@ async function save(): Promise<void> {
       base_url: current.baseUrl.trim(),
       model: current.model.trim(),
       timeout_secs: clamp(Math.round(current.timeoutSecs) || 20, 2, 60),
+      thinking: current.thinking,
       ...(trimmedKey ? { api_key: trimmedKey } : {}),
     })
     resource.data.value = status
@@ -120,6 +129,7 @@ async function clearKey(): Promise<void> {
       base_url: current.baseUrl.trim(),
       model: current.model.trim(),
       timeout_secs: clamp(Math.round(current.timeoutSecs) || 20, 2, 60),
+      thinking: current.thinking,
       api_key: '',
     })
     resource.data.value = status
@@ -200,6 +210,12 @@ function reload(): void {
           :max="60"
           :step="1"
           :unit="t('unitSec')"
+          @update:model-value="touched = true"
+        />
+        <Select
+          v-model="draft.thinking"
+          :label="t('thinkingMode')"
+          :options="thinkingOptions"
           @update:model-value="touched = true"
         />
         <PasswordField

@@ -146,6 +146,7 @@ Object.assign(globalThis, {
     base_url: '',
     model: '',
     timeout_secs: 20,
+    thinking: 'disabled',
     api_key_set: false,
     ready: false,
     state: 'unconfigured',
@@ -176,6 +177,7 @@ Object.assign(globalThis, {
         base_url: body.base_url ?? '',
         model: body.model ?? '',
         timeout_secs: body.timeout_secs ?? 20,
+        thinking: body.thinking ?? serverState.thinking,
         api_key_set: apiKeySet,
         ready,
         state: !body.enabled ? 'disabled' : ready ? 'ready' : 'unconfigured',
@@ -219,14 +221,18 @@ Object.assign(globalThis, {
   assert.equal(put1.body.base_url, 'https://api.openai.com/v1')
   assert.equal(put1.body.model, 'qwen2.5-vl')
   assert.equal(put1.body.timeout_secs, 15)
+  assert.equal(put1.body.thinking, 'disabled')
   assert.equal(put1.body.api_key, 'sk-cv01-secret')
   assert.ok(text(root).includes(t('searchStateReady')))
   assert.ok(text(root).includes(t('apiKeySet')))
 
-  // Save with blank api_key omits `api_key` from PUT payload.
+  // Save with blank api_key omits `api_key` from PUT payload and supports switching thinking to '' (default).
   calls = []
   const textInputs2 = all(root).filter((n) => n.tag === 'input' && n.type === 'text')
+  const thinkingSelect = all(root).find((n) => n.tag === 'select')
+  assert.ok(thinkingSelect, 'VisionCard must render thinking mode <select>')
   edit(textInputs2[1], 'gpt-4o-mini')
+  edit(thinkingSelect, '')
   await flush()
   await button(root, t('visionSave')).props.onClick()
   await flush()
@@ -234,6 +240,7 @@ Object.assign(globalThis, {
   assert.ok(put2)
   assert.equal(Object.hasOwn(put2.body, 'api_key'), false, 'blank apiKey must omit api_key')
   assert.equal(put2.body.model, 'gpt-4o-mini')
+  assert.equal(put2.body.thinking, '')
 
   // Dirty draft protection: failed Reload must preserve dirty draft (no stale clobber).
   let failGet = true

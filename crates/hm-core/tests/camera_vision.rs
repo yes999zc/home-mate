@@ -289,6 +289,7 @@ async fn camera_look_end_to_end_and_zero_image_persistence() {
                 base_url: vlm_url,
                 model: "qwen2.5-vl".into(),
                 timeout_secs: 10,
+                thinking: "disabled".into(),
             },
             Some("sk-vlm-e2e"),
             "test",
@@ -486,6 +487,7 @@ async fn per_device_capability_gating_blocks_plain_devices_anonymous_and_disable
                 base_url: vlm_url,
                 model: "qwen2.5-vl".into(),
                 timeout_secs: 10,
+                thinking: "disabled".into(),
             },
             Some("sk-vision"),
             "test",
@@ -564,6 +566,7 @@ async fn scope_binding_web_chat_cannot_expose_or_execute_camera_look() {
                 base_url: vlm_url,
                 model: "qwen2.5-vl".into(),
                 timeout_secs: 10,
+                thinking: "disabled".into(),
             },
             Some("sk-vision"),
             "test",
@@ -738,6 +741,7 @@ async fn vision_config_export_and_import_roundtrip_with_vault_secret() {
                 base_url: "https://api.openai.com/v1".into(),
                 model: "gpt-4o-mini".into(),
                 timeout_secs: 30,
+                thinking: "disabled".into(),
             },
             Some("sk-backup-vision-key"),
             "test",
@@ -911,10 +915,56 @@ async fn vision_management_endpoints_primary_and_aliases_mask_secrets_block_ssrf
     let saved: Value = put_resp.json().await.unwrap();
     assert_eq!(saved["enabled"], true);
     assert_eq!(saved["model"], "qwen2.5-vl");
+    assert_eq!(saved["thinking"], "disabled");
     assert_eq!(saved["api_key_set"], true);
     assert_eq!(saved["ready"], true);
     assert_eq!(saved["state"], "ready");
     assert!(!serde_json::to_string(&saved).unwrap().contains(secret));
+
+    // Invalid thinking value is rejected with 400.
+    let bad_thinking = client
+        .put(format!("http://{addr_lan}/api/v0/config/services/vision"))
+        .bearer_auth(&token)
+        .json(&json!({ "thinking": "turbo" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_thinking.status(), StatusCode::BAD_REQUEST);
+
+    // Explicit `thinking: ""` updates and is preserved across partial PUTs that omit `thinking`, then restore to `"disabled"`.
+    let set_empty: Value = client
+        .put(format!("http://{addr_lan}/api/v0/config/services/vision"))
+        .bearer_auth(&token)
+        .json(&json!({ "thinking": "" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(set_empty["thinking"], "");
+    let kept_empty: Value = client
+        .put(format!("http://{addr_lan}/api/v0/config/services/vision"))
+        .bearer_auth(&token)
+        .json(&json!({ "timeout_secs": 18 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(kept_empty["thinking"], "");
+    let restored_disabled: Value = client
+        .put(format!("http://{addr_lan}/api/v0/config/services/vision"))
+        .bearer_auth(&token)
+        .json(&json!({ "timeout_secs": 15, "thinking": "disabled" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restored_disabled["thinking"], "disabled");
 
     // Read back via alias GET and verify /api/v0/mode includes "vision", zero plaintext secret.
     let alias_get: Value = client
@@ -1398,6 +1448,7 @@ async fn vision_clear_key_shadows_env_var_and_export_omits_empty_secret() {
         base_url: "https://api.openai.com/v1".into(),
         model: "gpt-4o-mini".into(),
         timeout_secs: 20,
+        thinking: "disabled".into(),
     };
     let cleared = state
         .config

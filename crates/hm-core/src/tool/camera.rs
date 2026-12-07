@@ -149,11 +149,25 @@ fn extract_chat_completion_text(body: &[u8]) -> Result<String, VisionError> {
 
     let cleaned = truncate_chars(&clean_text(&raw), MAX_VISION_ANSWER_CHARS);
     if cleaned.is_empty() {
-        return Err(VisionError::new(
-            VISION_EMPTY,
-            "视觉模型返回了空内容",
-            false,
-        ));
+        let choice0 = v
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first());
+        let finish_length = choice0
+            .and_then(|c| c.get("finish_reason"))
+            .and_then(Value::as_str)
+            == Some("length");
+        let has_reasoning = choice0
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("reasoning_content"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let detail = if finish_length && has_reasoning {
+            "视觉模型思考耗尽了输出上限，建议在「视觉模型」设置中关闭思考模式"
+        } else {
+            "视觉模型返回了空内容"
+        };
+        return Err(VisionError::new(VISION_EMPTY, detail, false));
     }
     Ok(cleaned)
 }
@@ -359,7 +373,7 @@ impl VisionRuntime {
         let url = self.validate_endpoint(&cfg, allow_loopback)?;
 
         let data_url = format!("data:image/jpeg;base64,{image_b64}");
-        let payload = json!({
+        let mut payload = json!({
             "model": cfg.model,
             "messages": [
                 {
@@ -377,6 +391,9 @@ impl VisionRuntime {
             "max_tokens": 512,
             "stream": false
         });
+        if !cfg.thinking.is_empty() {
+            payload["thinking"] = json!({ "type": cfg.thinking });
+        }
         self.post_chat_completions(&cfg, key.as_deref(), &url, allow_loopback, payload)
             .await
     }
@@ -414,14 +431,17 @@ impl VisionRuntime {
                 });
             }
         };
-        let payload = json!({
+        let mut payload = json!({
             "model": cfg.model,
             "messages": [
                 { "role": "user", "content": "只回复两个字：正常" }
             ],
-            "max_tokens": 16,
+            "max_tokens": 64,
             "stream": false
         });
+        if !cfg.thinking.is_empty() {
+            payload["thinking"] = json!({ "type": cfg.thinking });
+        }
         match self
             .post_chat_completions(&cfg, key.as_deref(), &url, allow_loopback, payload)
             .await
@@ -759,6 +779,7 @@ mod tests {
                     base_url: url,
                     model: "qwen2.5-vl".into(),
                     timeout_secs: 5,
+                    thinking: "disabled".into(),
                 },
                 Some("sk-test-vlm"),
                 "test",
@@ -778,8 +799,16 @@ mod tests {
             body["messages"][1]["content"][1]["image_url"]["url"],
             "data:image/jpeg;base64,QUJD"
         );
+        assert_eq!(body["thinking"]["type"], "disabled");
 
-        // Array content parts + keyless local VLM
+        // Probe must also forward `thinking: {"type":"disabled"}` and use max_tokens >= 64.
+        let probe_res = rt.probe().await;
+        assert_eq!(probe_res["ok"], true);
+        let probe_body = st_ok.last_body.lock().unwrap().clone().unwrap();
+        assert_eq!(probe_body["thinking"]["type"], "disabled");
+        assert_eq!(probe_body["max_tokens"], 64);
+
+        // Array content parts + keyless local VLM + empty thinking omits `thinking` key
         let (url_parts, st_parts) = spawn_mock_vlm(MockVlmMode::OkArrayParts).await;
         cfg_svc
             .save_vision(
@@ -788,6 +817,7 @@ mod tests {
                     base_url: url_parts,
                     model: "local-vlm".into(),
                     timeout_secs: 5,
+                    thinking: String::new(),
                 },
                 Some(""),
                 "test",
@@ -796,6 +826,21 @@ mod tests {
         let (ans_parts, _) = rt.analyze_jpeg("QUJD", "环境如何？").await.unwrap();
         assert_eq!(ans_parts, "房间灯光偏暖， 窗帘拉着。");
         assert_eq!(*st_parts.last_auth.lock().unwrap(), None);
+        let body_parts = st_parts.last_body.lock().unwrap().clone().unwrap();
+        assert!(
+            body_parts.get("thinking").is_none(),
+            "empty thinking must omit thinking field for strict OpenAI endpoints"
+        );
+        let probe_parts = rt.probe().await;
+        assert_eq!(probe_parts["ok"], true);
+        assert!(st_parts
+            .last_body
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .get("thinking")
+            .is_none());
 
         // Redirect must NEVER be followed (Policy::none())
         let (url_redir, st_redir) = spawn_mock_vlm(MockVlmMode::Redirect).await;
@@ -806,6 +851,7 @@ mod tests {
                     base_url: url_redir,
                     model: "m".into(),
                     timeout_secs: 5,
+                    thinking: "disabled".into(),
                 },
                 None,
                 "test",
@@ -832,6 +878,7 @@ mod tests {
                         base_url: u,
                         model: "m".into(),
                         timeout_secs: 2,
+                        thinking: "disabled".into(),
                     },
                     None,
                     "test",
@@ -840,6 +887,12 @@ mod tests {
             let err = rt.analyze_jpeg("QUJD", "看看").await.unwrap_err();
             assert_eq!(err.code, expected_code);
         }
+
+        // Reasoning-exhausted empty content returns VISION_EMPTY with actionable hint.
+        let exhausted = br#"{"choices":[{"finish_reason":"length","message":{"content":"","reasoning_content":"let me think..."}}]}"#;
+        let err_exhausted = extract_chat_completion_text(exhausted).unwrap_err();
+        assert_eq!(err_exhausted.code, VISION_EMPTY);
+        assert!(err_exhausted.detail.contains("思考"));
     }
 
     #[tokio::test]
@@ -853,6 +906,7 @@ mod tests {
                     base_url: "https://evil-rebind.example.com/v1".into(),
                     model: "m".into(),
                     timeout_secs: 2,
+                    thinking: "disabled".into(),
                 },
                 None,
                 "test",
@@ -966,6 +1020,7 @@ mod tests {
                     base_url: format!("http://{vlm_addr}/v1"),
                     model: "gpt-4o-mini".into(),
                     timeout_secs: 10,
+                    thinking: "disabled".into(),
                 },
                 None,
                 "test",
@@ -1069,6 +1124,7 @@ mod tests {
                 base_url: bad_url.into(),
                 model: "gpt-4o-mini".into(),
                 timeout_secs: 10,
+                thinking: "disabled".into(),
             };
             let err = rt.validate_endpoint(&cfg, false).unwrap_err();
             assert_eq!(err.code, VISION_HTTP, "expected VISION_HTTP for {bad_url}");

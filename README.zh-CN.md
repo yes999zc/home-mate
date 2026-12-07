@@ -39,7 +39,7 @@
 
 | 设备 / 形态 | 部署方式 | 是否需要 NAS | 上手难度 | 对应仓库 |
 | :--- | :--- | :--- | :--- | :--- |
-| **NAS / 电脑全量 Docker 中枢** | 全量 Docker 中枢（`hm-core` + Silero VAD + 控制台 `:8930`） | 本机即中枢 | 🟢 小白友好 | [home-mate (v0.7.0)](https://github.com/yes999zc/home-mate/releases/latest) |
+| **NAS / 电脑全量 Docker 中枢** | 全量 Docker 中枢（`hm-core` + Silero VAD + 控制台 `:8930`） | 本机即中枢 | 🟢 小白友好 | [home-mate (v0.7.1)](https://github.com/yes999zc/home-mate/releases/latest) |
 | **斐讯 R1** | 零编译一键安装包（`HomeMate-R1-Installer` 自动拉取预编译签名 Core + 网关 APK，也支持连 NAS） | **否**（零 NAS） | 🟢 小白友好 | [home-mate-gateway-android (v2.6.3)](https://github.com/yes999zc/home-mate-gateway-android/releases/latest) |
 | **安卓手机 / 平板 / 86 墙面屏** | 自适应零依赖签名 APK（Android 5–16），含小瑞像素桌宠与离线唤醒 | **是** *（或见 3.3 零编译双 APK 免 NAS）* | 🟢 小白友好 | [home-mate-gateway-android (v2.6.3)](https://github.com/yes999zc/home-mate-gateway-android/releases/latest) |
 | **ESP32-S3 桌面屏与无屏板** | CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏板（`ESP-IDF 6.1`，**需 16 MB Flash + 8 MB OPI PSRAM**） | **是** | 🟡 中等（USB 烧录） | [home-mate-gateway-esp32 (v0.2.0)](https://github.com/yes999zc/home-mate-gateway-esp32/releases/latest) |
@@ -92,7 +92,7 @@ docker run -d --name hm-core --restart unless-stopped \
 <summary><strong>展开：让 AI 编程助手部署（NAS / 电脑全量 Docker 中枢）</strong></summary>
 
 ```text
-请帮我在局域网 NAS/电脑（<NAS_IP>）上部署 yes999zc/home-mate 的标准全量版 Docker hm-core（v0.7.0）：
+请帮我在局域网 NAS/电脑（<NAS_IP>）上部署 yes999zc/home-mate 的标准全量版 Docker hm-core（v0.7.1）：
 1. 先确认宿主机系统：Linux NAS 用 --network host 且先执行 mkdir -p ./data && sudo chown -R 1000:1001 ./data（容器非 root 用户 1000:1001）；若我是 macOS/Windows Docker Desktop 则改用 -p 8930:8930 -p 8932:8932 -p 8933:8933/udp，不要用 --network host。
 2. 拉取 ghcr.io/yes999zc/home-mate:latest 标准全量镜像（切勿 --slim），设置 HM_GATEWAY_ALLOW_LAN=1，挂载 ./data:/data（若国内拉 ghcr.io 超时请帮我检查代理或镜像加速）。
 3. 确认容器处于 healthy 状态且 http://<NAS_IP>:8930/ 返回 200。
@@ -129,7 +129,7 @@ python3 provision_r1.py --ip <R1_IP> --device-id r1-study --core-host <NAS_IP> -
 请帮我把 Home Mate · 小瑞部署到我的斐讯 R1 音箱（<R1_IP>，原厂 3448 固件未 Root，已连 2.4G Wi-Fi）：
 1. 从 yes999zc/home-mate-gateway-android Release v2.6.3 下载 HomeMate-R1-Installer-v2.6.3.zip 并完整解压（内含 install_r1_windows.bat、install_r1_macos.command、provision_r1.py 与 firstinstall/hm-dl.dex，勿单独移动 .py）。
 2. 确认本机已安装 Python 3 与 adb（Windows 提醒放行 Python 的 Windows Defender 防火墙；若 --discover 因 ARP 缓存为空找不到 IP，请引导我从路由器后台查看 R1 IP）。
-3. 运行一键向导（或命令 python3 provision_r1.py --ip <R1_IP> --device-id r1-study --core-host 127.0.0.1 --room "书房" --auto-download），脚本会自动从 yes999zc/home-mate v0.7.0 拉取预编译签名 HomeMate-Core-v0.7.0-android-armeabi-v7a.apk 与 v2.6.3 网关 universal APK 并核验 SHA256SUMS.txt，1 秒 ADB 推送 hm-dl.dex 后立刻断 ADB 改走纯 HTTP 安装（严禁对 R1 跑前台 adb install -r）。如我要连接 NAS，改为 --core-host <NAS_IP> 仅装网关 APK。
+3. 运行一键向导（或命令 python3 provision_r1.py --ip <R1_IP> --device-id r1-study --core-host 127.0.0.1 --room "书房" --auto-download），脚本会自动从 yes999zc/home-mate v0.7.1 拉取预编译签名 HomeMate-Core-v0.7.1-android-armeabi-v7a.apk 与 v2.6.3 网关 universal APK 并核验 SHA256SUMS.txt，1 秒 ADB 推送 hm-dl.dex 后立刻断 ADB 改走纯 HTTP 安装（严禁对 R1 跑前台 adb install -r）。如我要连接 NAS，改为 --core-host <NAS_IP> 仅装网关 APK。
 4. 确认 exit 0 且 adb devices 无残留；打开 http://<R1_IP>:8930 引导我设管理员密码、填 LLM/ASR/TTS 并喊「你好小瑞」验收。绝不关闭单机回环锁或提交真实令牌。
 ```
 
@@ -140,13 +140,13 @@ python3 provision_r1.py --ip <R1_IP> --device-id r1-study --core-host <NAS_IP> -
 无需电脑编译、无需 NAS、无需 Root：手机上直接下载安装「伴侣核心 APK + 网关 APK」两个官方预编译签名包，旧手机立刻变身完整语音大脑。
 
 - 一台闲置安卓设备（Android 5–16，不 Root，64 位或 32 位均可），连上 Wi-Fi 并插电常开。
-- 直接下载两个预编译签名 APK（无需电脑编译）：① Core 伴侣包（yes999zc/home-mate v0.7.0 的 HomeMate-Core-v0.7.0-android-universal.apk）；② 网关包（yes999zc/home-mate-gateway-android v2.6.3 的 universal.apk 或 full-arm64.apk）。
+- 直接下载两个预编译签名 APK（无需电脑编译）：① Core 伴侣包（yes999zc/home-mate v0.7.1 的 HomeMate-Core-v0.7.1-android-universal.apk）；② 网关包（yes999zc/home-mate-gateway-android v2.6.3 的 universal.apk 或 full-arm64.apk）。
 - 系统省电设置：将两个 App 都加入后台白名单 / 关闭电池优化，避免熄屏后系统杀掉后台语音大脑。
 
 ```bash
 # 零编译 4 步上手（直接在闲置安卓设备上操作即可）：
-# 1. 下载伴侣核心 APK：https://github.com/yes999zc/home-mate/releases/tag/v0.7.0
-#    -> HomeMate-Core-v0.7.0-android-universal.apk（32 位老设备可选 armeabi-v7a.apk）
+# 1. 下载伴侣核心 APK：https://github.com/yes999zc/home-mate/releases/tag/v0.7.1
+#    -> HomeMate-Core-v0.7.1-android-universal.apk（32 位老设备可选 armeabi-v7a.apk）
 # 2. 下载网关端 APK：https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.3
 #    -> HomeMate-Gateway-v2.6.3-full-arm64.apk（不确定选 universal.apk）
 # 3. 两个 APK 都安装并关闭系统省电优化；先点开 Home Mate Core 启动本地大脑，再打开网关 App 连 127.0.0.1:8932
@@ -160,7 +160,7 @@ python3 provision_r1.py --ip <R1_IP> --device-id r1-study --core-host <NAS_IP> -
 ```text
 请帮我把我的闲置安卓设备（Android 5–16，不 Root）改造成 Home Mate 免 NAS 全合一节点（零编译）：
 1. 下载两个官方预编译签名 APK 并核验 SHA256SUMS.txt：
-   - 伴侣核心：https://github.com/yes999zc/home-mate/releases/tag/v0.7.0 中的 HomeMate-Core-v0.7.0-android-universal.apk（32 位老设备也可选更轻量的 armeabi-v7a.apk）
+   - 伴侣核心：https://github.com/yes999zc/home-mate/releases/tag/v0.7.1 中的 HomeMate-Core-v0.7.1-android-universal.apk（32 位老设备也可选更轻量的 armeabi-v7a.apk）
    - 网关端：https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.3 中的 HomeMate-Gateway-v2.6.3-full-arm64.apk（32 位或不确定选 universal.apk）
 2. 两个 APK 都装到设备（允许未知来源安装，两个 App 都关闭系统电池优化）。先打开「Home Mate Core」启动本机大脑（监听 127.0.0.1:8932 与控制台 :8930，默认回环锁安全保护）。
 3. 打开「Home Mate 网关」App，授予麦克风权限，核心地址填 127.0.0.1:8932。
@@ -299,7 +299,7 @@ esptool.py --chip esp32s3 -p /dev/cu.usbmodem* write_flash @flash_args
 <summary><strong>展开：让 AI 编程助手部署（ESP32-S3 桌面智能屏与无屏终端）</strong></summary>
 
 ```text
-请帮我将 ESP32-S3 设备（16MB QIO Flash + 8MB OPI PSRAM，CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏板）刷入 yes999zc/home-mate-gateway-esp32（v0.2.0）并接入局域网 <NAS_IP> 的 Home Mate Core v0.7.0：
+请帮我将 ESP32-S3 设备（16MB QIO Flash + 8MB OPI PSRAM，CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏板）刷入 yes999zc/home-mate-gateway-esp32（v0.2.0）并接入局域网 <NAS_IP> 的 Home Mate Core v0.7.1：
 1. 检查 <NAS_IP>:8930/api/v0/status 确认运行 hm-core v0.7.0+ 且开启 HM_GATEWAY_ALLOW_LAN=1。
 2. 优先引导我在 Chrome/Edge 打开官网同源网页刷机页 https://harness.fan/flash/ 选对应板型一键刷机；如需离线命令行，则从 Release v0.2.0 下载压缩包并校验 SHA256SUMS.txt，用 esptool.py --chip esp32s3 -p <串口> write_flash @flash_args 烧录（严禁擦除 0x9000 NVS 或 0x800000 资源分区）。
 3. 如是全新板子未配网，引导我手机连热点 HomeMate-Setup-XXXX 访问 http://192.168.4.1/ 填 2.4 GHz Wi-Fi、Core IP 与令牌。

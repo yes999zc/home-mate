@@ -10,6 +10,8 @@ pub(in crate::api) struct VisionPut {
     model: Option<String>,
     #[serde(default)]
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    thinking: Option<String>,
     /// Write-only Vault secret (`vision.api_key`):
     /// `None` preserves existing key, `Some("")`/whitespace clears, `Some(k)` replaces.
     #[serde(default)]
@@ -43,6 +45,7 @@ pub(in crate::api) async fn config_vision_put(
         base_url: body.base_url.unwrap_or(existing.base_url),
         model: body.model.unwrap_or(existing.model),
         timeout_secs: body.timeout_secs.unwrap_or(existing.timeout_secs),
+        thinking: body.thinking.unwrap_or(existing.thinking),
     };
     let status = state
         .config

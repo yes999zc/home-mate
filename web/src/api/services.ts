@@ -815,6 +815,7 @@ export interface VisionStatus {
   base_url: string
   model: string
   timeout_secs: number
+  thinking?: string
   api_key_set: boolean
   ready: boolean
   state: 'ready' | 'disabled' | 'unconfigured' | string
@@ -825,6 +826,7 @@ export interface VisionPatch {
   base_url?: string
   model?: string
   timeout_secs?: number
+  thinking?: string
   /** Write-only: omit to keep stored Vault secret, '' to clear, non-empty to replace. */
   api_key?: string
 }
