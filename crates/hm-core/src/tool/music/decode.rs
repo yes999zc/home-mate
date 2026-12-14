@@ -250,10 +250,22 @@ impl StreamStop {
 ///
 /// When `is_live` is true (e.g. `Source::Radio`), relaxes the single-stream
 /// bounds to 12 hours / 1 GiB instead of the 20 minute / 256 MiB VOD cap.
+#[cfg(test)]
 pub(crate) fn spawn_decoder(
     resp: reqwest::Response,
     out: tokio::sync::mpsc::Sender<PcmBlock>,
     is_live: bool,
+    stop: std::sync::Arc<StreamStop>,
+    cancel: DecoderCancel,
+) -> tokio::task::JoinHandle<()> {
+    spawn_decoder_with_hint(resp, out, is_live, None, stop, cancel)
+}
+
+pub(crate) fn spawn_decoder_with_hint(
+    resp: reqwest::Response,
+    out: tokio::sync::mpsc::Sender<PcmBlock>,
+    is_live: bool,
+    uri_hint: Option<String>,
     stop: std::sync::Arc<StreamStop>,
     cancel: DecoderCancel,
 ) -> tokio::task::JoinHandle<()> {
@@ -323,8 +335,24 @@ pub(crate) fn spawn_decoder(
         }
     });
     tokio::task::spawn_blocking(move || {
-        decode_into(rx, content_type, out, max_seconds, stop, cancel)
+        decode_into(rx, content_type, uri_hint, out, max_seconds, stop, cancel)
     })
+}
+
+fn audio_extension_from_uri(uri: &str) -> Option<&'static str> {
+    let path = reqwest::Url::parse(uri)
+        .ok()
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|| uri.to_ascii_lowercase());
+    let ext = path.rsplit('.').next()?;
+    match ext {
+        "flac" => Some("flac"),
+        "mp3" => Some("mp3"),
+        "wav" | "wave" => Some("wav"),
+        "m4a" | "mp4" => Some("m4a"),
+        "aac" => Some("aac"),
+        _ => None,
+    }
 }
 
 fn resolve_decoded_sample_rate(spec_rate: u32, container_rate: u32) -> u32 {
@@ -338,6 +366,7 @@ fn resolve_decoded_sample_rate(spec_rate: u32, container_rate: u32) -> u32 {
 fn decode_into(
     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     content_type: String,
+    uri_hint: Option<String>,
     out: tokio::sync::mpsc::Sender<PcmBlock>,
     max_seconds: f64,
     stop: std::sync::Arc<StreamStop>,
@@ -378,6 +407,8 @@ fn decode_into(
         hint.with_extension("aac");
     } else if content_type.contains("wav") {
         hint.with_extension("wav");
+    } else if let Some(ext) = uri_hint.as_deref().and_then(audio_extension_from_uri) {
+        hint.with_extension(ext);
     }
     let probed = match symphonia::default::get_probe().format(
         &hint,
@@ -577,6 +608,7 @@ mod tests {
         decode_into(
             in_rx,
             "audio/mp4".to_string(),
+            None,
             out_tx,
             60.0,
             stop.clone(),
@@ -639,6 +671,7 @@ mod tests {
         decode_into(
             in_rx,
             "text/html".to_string(),
+            None,
             out_tx,
             60.0,
             stop.clone(),

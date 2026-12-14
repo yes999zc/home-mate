@@ -14,14 +14,15 @@ use crate::gateway::{PlayTicket, StopOutcome, StopSubmission};
 use crate::tool::{Evidence, ToolCtx};
 
 use super::decode::{
-    select_media_decimation, spawn_decoder, DecoderCancel, PcmBlock, PcmDecimator, StreamStop,
+    select_media_decimation, spawn_decoder_with_hint, DecoderCancel, PcmBlock, PcmDecimator,
+    StreamStop,
 };
 use super::remote::open_stream;
 use super::{
     describe, next_story_index, remote_play_ahead_budget_secs, MediaSession, MediaState,
-    MusicError, MusicRuntime, RepeatMode, Source, Track, MEDIA_SESSION_TTL_MS, PLAY_AHEAD_SECS,
-    PUSH_CHUNK_SECS, REMOTE_MEDIA_CONGESTION_WAIT_MS, REMOTE_MEDIA_QUEUE_HIGH_WATER,
-    STORY_ADVANCE_GAP_MS, STORY_PERSIST_TTL_MS, STORY_PROGRESS_KEY,
+    MediaStateEventKind, MusicError, MusicRuntime, RepeatMode, Source, Track, MEDIA_SESSION_TTL_MS,
+    PLAY_AHEAD_SECS, PUSH_CHUNK_SECS, REMOTE_MEDIA_CONGESTION_WAIT_MS,
+    REMOTE_MEDIA_QUEUE_HIGH_WATER, STORY_ADVANCE_GAP_MS, STORY_PERSIST_TTL_MS, STORY_PROGRESS_KEY,
 };
 
 /// A decoded-PCM gap shorter than this is normal cadence (packet size, decoder
@@ -207,6 +208,9 @@ impl MusicRuntime {
         // Probe the stream first: the device must be told the real rate.
         let (tx, mut rx) = tokio::sync::mpsc::channel::<PcmBlock>(64);
         let is_live = tracks.get(index).is_some_and(|t| t.source == Source::Radio);
+        let live_decode_bounds =
+            is_live || (track.source == Source::Dlna && resp.content_length().is_none());
+        let uri_hint = (track.source == Source::Dlna).then(|| track.id.clone());
         // Diagnostic (serial 93): a repeat advance that fails at the decoder
         // must say WHAT came back, not just "unsupported format". Without the
         // status and content-type an error page and a broken MP3 look alike.
@@ -223,10 +227,11 @@ impl MusicRuntime {
         let stream_stop = Arc::new(StreamStop::default());
         let decoder_cancel = DecoderCancel::new();
         let decoder_guard = decoder_cancel.drop_guard();
-        let decoder = spawn_decoder(
+        let decoder = spawn_decoder_with_hint(
             resp,
             tx,
-            is_live,
+            live_decode_bounds,
+            uri_hint,
             stream_stop.clone(),
             decoder_cancel.clone(),
         );
@@ -346,6 +351,7 @@ impl MusicRuntime {
                     "is_live": is_live, "start_ms": start_ms, "index": index,
                     "tracks": tracks.len(), "repeat": repeat.as_str() }),
         );
+        self.emit_media_state(&device, track.source, MediaStateEventKind::Started);
 
         // Background: feed the decoder output at a bounded lead, stop when the
         // device stopped the play (any stop) or the task is cancelled.
@@ -1024,7 +1030,7 @@ impl MusicRuntime {
                     }
                 };
                 let Some((story_tracks, story_next, story_epoch, story_cancel)) = story_job else {
-                    this.forget(&device, &play_id);
+                    this.forget_with_kind(&device, &play_id, MediaStateEventKind::NaturalEnd);
                     return;
                 };
                 this.retire_playback(&device, &play_id);
@@ -1148,6 +1154,10 @@ impl MusicRuntime {
     /// keep it) — remove it. A session that was PAUSED first already cleared
     /// `play_id`, so a pause survives the pump exiting.
     pub(crate) fn forget(&self, device: &str, play_id: &str) {
+        self.forget_with_kind(device, play_id, MediaStateEventKind::Stopped);
+    }
+
+    fn forget_with_kind(&self, device: &str, play_id: &str, kind: MediaStateEventKind) {
         let mut m = crate::lock_or_recover(&self.media, "music.media");
         if m.get(device)
             .map(|s| s.state == MediaState::Playing && s.play_id.as_deref() == Some(play_id))
@@ -1156,6 +1166,7 @@ impl MusicRuntime {
             let removed = m.remove(device);
             self.retire_playback(device, play_id);
             drop(m);
+            let mut source_for_event = None;
             // C3: an album that ran to its natural end has nothing left to
             // resume — the persisted row goes with it. A mid-album exit keeps
             // the row (the advance task, if it ran, already wrote the next
@@ -1163,11 +1174,15 @@ impl MusicRuntime {
             // 「继续播放」 after a restart replays it from its start instead of
             // silently dropping the album).
             if let Some(s) = removed {
+                source_for_event = s.current().map(|t| t.source);
                 if s.current().is_some_and(|t| t.source == Source::Story)
                     && next_story_index(&s).is_none()
                 {
                     self.story_progress_remove(device);
                 }
+            }
+            if let Some(src) = source_for_event {
+                self.emit_media_state(device, src, kind);
             }
             self.note(
                 "media_session_ended",
@@ -1510,7 +1525,7 @@ impl MusicRuntime {
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Option<(String, u64, StopSubmission, bool)> {
         let now = crate::id::now_ms();
-        let (title, position, play_id) = {
+        let (title, position, play_id, source) = {
             let controls = crate::lock_or_recover(&this.controls, "music.controls");
             let mut m = crate::lock_or_recover(&this.media, "music.media");
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
@@ -1531,6 +1546,7 @@ impl MusicRuntime {
                 }
             }
             let title = s.current().map(|t| t.title.clone()).unwrap_or_default();
+            let source = s.current().map(|t| t.source);
             let heard = s.heard_ms(now);
             let play_id = s.play_id.take();
             if let Some(id) = play_id.as_deref() {
@@ -1540,8 +1556,11 @@ impl MusicRuntime {
             s.position_ms = heard;
             s.updated_ms = now;
             this.bump_media_epoch(device);
-            (title, heard, play_id)
+            (title, heard, play_id, source)
         };
+        if let Some(src) = source {
+            this.emit_media_state(device, src, MediaStateEventKind::Paused);
+        }
         // C3: only a WAKE takeover pause may auto-resume when the interaction
         // session later ends cleanly. An explicit 暂停播放 (why = the person's
         // word or the tool) clears the marker — the person's hold is never
@@ -1652,9 +1671,13 @@ impl MusicRuntime {
         // rule 2026-12).
         crate::lock_or_recover(&self.takeover_pauses, "music.takeover_pauses").remove(device);
         let story_source = session.current().is_some_and(|t| t.source == Source::Story);
+        let source = session.current().map(|t| t.source);
         // P2-1: release the `media` lock BEFORE the story-progress KV write —
         // the store critical section never runs under the session map lock.
         drop(media);
+        if let Some(src) = source {
+            self.emit_media_state(device, src, MediaStateEventKind::Stopped);
+        }
         if story_source {
             self.story_progress_remove(device);
         }
@@ -1780,6 +1803,92 @@ impl MusicRuntime {
         }
     }
 
+    /// Live media progress snapshot for external renderers (DLNA GetPositionInfo):
+    /// returns `(state, heard_ms, current_track)` for the active session on `device`.
+    pub fn media_progress(&self, device: &str) -> Option<(MediaState, u64, Track)> {
+        let now = crate::id::now_ms();
+        let s = self.live_session(device)?;
+        let track = s.current()?.clone();
+        let pos = match s.state {
+            MediaState::Playing => s.heard_ms(now),
+            MediaState::Paused => s.position_ms,
+        };
+        Some((s.state, pos, track))
+    }
+
+    /// Start playing a UPnP / DLNA audio URI on `device` through the shared
+    /// `media` channel (same decoder, ducking, and barge-in semantics as music).
+    pub async fn start_dlna(
+        self: &Arc<Self>,
+        device: String,
+        uri: String,
+        title: String,
+        artist: String,
+        start_ms: u64,
+        core_http_port: u16,
+    ) -> Result<(String, Evidence, String), (String, String)> {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = ToolCtx::new(format!("dlna:{device}"), crate::id::next("D"), cancel);
+        self.register_control(&device, ctx.cancel_flag());
+        let resp = self.open_dlna_stream(&uri, core_http_port).await?;
+        let track = Track {
+            source: Source::Dlna,
+            id: uri,
+            title: if title.is_empty() {
+                "DLNA Audio".into()
+            } else {
+                title
+            },
+            artist,
+            binding: format!("dlna:{core_http_port}"),
+        };
+        self.start(device, vec![track], 0, start_ms, resp, &ctx)
+            .await
+    }
+
+    async fn open_dlna_stream(
+        &self,
+        uri: &str,
+        core_http_port: u16,
+    ) -> Result<reqwest::Response, (String, String)> {
+        let allow_loopback = self.store.allows_loopback_public();
+        let mut current = uri.trim().to_string();
+        for _hop in 0..=5 {
+            let parsed = crate::dlna::validate_dlna_url(&current, allow_loopback, core_http_port)
+                .map_err(|e| ("DLNA_INVALID_URL".to_string(), e))?;
+            let resp = self
+                .story_stream_client
+                .get(parsed.clone())
+                .header(reqwest::header::ACCEPT, "*/*")
+                .header(reqwest::header::USER_AGENT, "HomeMate-DLNA/1.0")
+                .send()
+                .await
+                .map_err(|e| ("DLNA_HTTP".to_string(), format!("取流失败：{e}")))?;
+            if resp.status().is_redirection() {
+                let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    return Err(("DLNA_HTTP".into(), "重定向缺少 Location".into()));
+                };
+                let next = parsed
+                    .join(loc)
+                    .map_err(|e| ("DLNA_INVALID_URL".to_string(), e.to_string()))?;
+                current = next.to_string();
+                continue;
+            }
+            if !resp.status().is_success() {
+                return Err((
+                    "DLNA_HTTP".to_string(),
+                    format!("音频源返回 HTTP {}", resp.status().as_u16()),
+                ));
+            }
+            return Ok(resp);
+        }
+        Err(("DLNA_HTTP".into(), "音频流重定向次数过多".into()))
+    }
+
     pub(crate) async fn start_radio(
         self: &Arc<Self>,
         device: String,
@@ -1879,6 +1988,20 @@ impl MusicRuntime {
         let (resp, effective_start_ms) = match track.source {
             Source::Story => (self.open_story_stream(&track).await?, start_ms),
             Source::Radio => (self.open_radio_stream(&track).await?, 0),
+            Source::Dlna => {
+                let port = track
+                    .binding
+                    .strip_prefix("dlna:")
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .unwrap_or(8930);
+                let resp = self.open_dlna_stream(&track.id, port).await?;
+                let eff = if resp.content_length().is_none() {
+                    0
+                } else {
+                    start_ms
+                };
+                (resp, eff)
+            }
             Source::Library | Source::Online => {
                 let (cfg, secrets) = self
                     .ready()

@@ -11,6 +11,7 @@ pub mod config_delivery;
 pub mod cpu;
 pub mod diagnostics;
 pub mod discovery;
+pub mod dlna;
 pub mod execution;
 pub mod fleet;
 pub mod fwupdate;

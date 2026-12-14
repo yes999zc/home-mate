@@ -359,6 +359,9 @@ async fn async_main(data_dir: PathBuf, profile: hm_core::profile::RuntimeProfile
         hm_core::discovery::spawn_discovery_beacon(state.clone(), disc_cfg);
     }
 
+    // Built-in UPnP / DLNA DMR (dormant until `dlna.enabled = true`).
+    state.dlna.start_background(state.clone(), bind);
+
     // On drop-by-default Linux speaker firewalls (Dot2 emOS as root), ensure
     // private-LAN rules exist for the open multi-gateway TCP and discovery UDP
     // ports. No-op on non-Linux, non-root (NAS Docker), or ACCEPT firewalls.

@@ -129,6 +129,26 @@ pub(in crate::api) async fn config_history_restore(
                 )),
             }
         }
+        "dlna" => {
+            let cfg: crate::config::DlnaConfig = serde_json::from_value(payload).map_err(|e| {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": format!("dlna 快照无法解析：{e}") })),
+                )
+            })?;
+            match state.config.save_dlna(cfg, "restore") {
+                Ok(st) => {
+                    state.dlna.reconcile_config();
+                    Ok(Json(json!({
+                        "state": "applied", "scope": "dlna", "restored": st,
+                    })))
+                }
+                Err(e) => Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": e.to_string() })),
+                )),
+            }
+        }
         other => Err((
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("scope '{other}' 不支持恢复") })),
@@ -265,6 +285,7 @@ pub fn build_config_document(state: &AppState, include_secrets: bool) -> Result<
         },
         "realtime": state.config.realtime_status().map_err(|e| e.to_string())?,
         "vision": state.config.vision_status().map_err(|e| e.to_string())?,
+        "dlna": state.config.dlna_status().map_err(|e| e.to_string())?,
         "story": personal_doc(crate::config::STORY_KEY, crate::config::STORY_TOKEN_SECRET),
         "joke": personal_doc(crate::config::JOKE_KEY, crate::config::JOKE_TOKEN_SECRET),
         "radio": personal_doc(crate::config::RADIO_KEY, crate::config::RADIO_TOKEN_SECRET),
@@ -404,6 +425,9 @@ pub struct ConfigImportBody {
     /// API key travels in `secrets["vision.api_key"]` only (`?secrets=1` backups).
     #[serde(default)]
     pub vision: Option<Value>,
+    /// Built-in UPnP / DLNA renderer (for Music Assistant & casting apps).
+    #[serde(default)]
+    pub dlna: Option<Value>,
     /// Personal media & learning endpoints (`story`, `joke`, `radio`, `learning`).
     #[serde(default)]
     pub story: Option<Value>,
@@ -741,6 +765,12 @@ fn prevalidate_config_import(
                 .normalized();
         cfg.validate(allow_loopback)
             .map_err(|e| bad_section("vision", e))?;
+    }
+    if let Some(dlna) = &body.dlna {
+        serde_json::from_value::<crate::config::DlnaConfig>(dlna.clone())
+            .map_err(|e| bad_section("dlna", e))?
+            .normalized()
+            .map_err(|e| bad_section("dlna", e))?;
     }
     for (name, val_opt) in [
         (crate::config::STORY_KEY, &body.story),
@@ -1182,6 +1212,16 @@ pub async fn apply_config_import(
             applied.push("vision".into());
         }
 
+        if let Some(dlna) = &body.dlna {
+            let cfg: crate::config::DlnaConfig = serde_json::from_value(dlna.clone())
+                .map_err(|e| bad_section("dlna", e))?;
+            state
+                .config
+                .save_dlna(cfg, actor)
+                .map_err(|e| bad_section("dlna", e))?;
+            applied.push("dlna".into());
+        }
+
         for (key, secret_key, val_opt) in [
             (
                 crate::config::STORY_KEY,
@@ -1494,6 +1534,10 @@ pub async fn apply_config_import(
             restore_import_checkpoint(state, cp);
         }
         return Err(err);
+    }
+
+    if body.dlna.is_some() {
+        state.dlna.reconcile_config();
     }
 
     Ok(ImportOutcome { applied, warnings })

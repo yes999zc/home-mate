@@ -294,6 +294,6 @@ pub(super) async fn open_stream(
                 .error_for_status()
                 .map_err(|_| MusicError::Http)
         }
-        Source::Story | Source::Radio => Err(MusicError::SourceDisabled),
+        Source::Story | Source::Radio | Source::Dlna => Err(MusicError::SourceDisabled),
     }
 }

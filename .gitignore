@@ -30,5 +30,7 @@ spikes/*/target/
 
 # Test-runtime data dir (wake-ack synth artifacts etc.)
 crates/hm-core/data-test*/
+# Repo-root test residue from manual runs (includes local-release.token)
+/data-test/
 __pycache__/
 .zcode/

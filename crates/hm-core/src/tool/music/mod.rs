@@ -106,6 +106,7 @@ pub enum Source {
     Online,
     Story,
     Radio,
+    Dlna,
 }
 
 impl Source {
@@ -115,8 +116,27 @@ impl Source {
             Source::Online => "online",
             Source::Story => "story",
             Source::Radio => "radio",
+            Source::Dlna => "dlna",
         }
     }
+}
+
+/// Real-time playback state transition broadcast (consumed by the DLNA DMR
+/// GENA event publisher so Music Assistant learns immediately when a track
+/// starts, pauses, stops, or reaches natural EOF).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaStateEventKind {
+    Started,
+    Paused,
+    Stopped,
+    NaturalEnd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaStateEvent {
+    pub device: String,
+    pub source: Source,
+    pub kind: MediaStateEventKind,
 }
 
 /// One search result. `id` is the service's own id and the ONLY thing
@@ -449,6 +469,8 @@ pub struct MusicRuntime {
     /// stopping and reclaiming the session (default 35 s, slightly above
     /// `stream_client`'s 30 s HTTP read timeout).
     stream_idle_timeout_ms: std::sync::atomic::AtomicU64,
+    /// Broadcast of media state transitions for external renderers (DLNA GENA).
+    media_state_tx: tokio::sync::broadcast::Sender<MediaStateEvent>,
 }
 impl MusicRuntime {
     pub const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 35_000;
@@ -500,6 +522,7 @@ impl MusicRuntime {
             stream_idle_timeout_ms: std::sync::atomic::AtomicU64::new(
                 Self::DEFAULT_STREAM_IDLE_TIMEOUT_MS,
             ),
+            media_state_tx: tokio::sync::broadcast::channel(128).0,
         })
     }
 
@@ -528,7 +551,20 @@ impl MusicRuntime {
             stream_idle_timeout_ms: std::sync::atomic::AtomicU64::new(
                 Self::DEFAULT_STREAM_IDLE_TIMEOUT_MS,
             ),
+            media_state_tx: tokio::sync::broadcast::channel(128).0,
         })
+    }
+
+    pub fn subscribe_media_events(&self) -> tokio::sync::broadcast::Receiver<MediaStateEvent> {
+        self.media_state_tx.subscribe()
+    }
+
+    pub(super) fn emit_media_state(&self, device: &str, source: Source, kind: MediaStateEventKind) {
+        let _ = self.media_state_tx.send(MediaStateEvent {
+            device: device.to_string(),
+            source,
+            kind,
+        });
     }
 
     #[cfg(test)]

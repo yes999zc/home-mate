@@ -1,4 +1,5 @@
 mod diag;
+mod dlna;
 mod persona;
 mod personal;
 mod sockets;
@@ -7,6 +8,7 @@ mod tools;
 mod vision;
 
 pub(super) use diag::*;
+pub(super) use dlna::*;
 pub(super) use persona::*;
 pub(super) use personal::*;
 pub(super) use sockets::*;

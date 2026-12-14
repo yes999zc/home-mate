@@ -2534,7 +2534,7 @@ fn format_media_subject(ms: &crate::tool::music::MediaSession) -> String {
                 format!("故事《{title}》")
             }
         }
-        Source::Library | Source::Online => {
+        Source::Library | Source::Online | Source::Dlna => {
             if !artist.is_empty() && !title.is_empty() {
                 format!("{artist}的《{title}》")
             } else if !title.is_empty() {

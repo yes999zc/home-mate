@@ -97,6 +97,51 @@ export const testMusic = (opts?: RequestOptions) =>
     { timeoutMs: 20000, ...opts },
   )
 
+// ── DLNA / Music Assistant Renderer ─────────────────────────────────────
+
+export interface DlnaRendererRuntime {
+  device_id: string
+  friendly_name: string
+  udn: string
+  transport_state: string
+  current_title: string
+  current_uri: string
+  volume_pct: number
+  muted: boolean
+  subscribers: number
+  description_url: string
+}
+
+export interface DlnaRuntime {
+  running: boolean
+  ssdp_bound: boolean
+  ssdp_error: string | null
+  http_port: number
+  renderers: DlnaRendererRuntime[]
+}
+
+export interface DlnaStatus {
+  enabled: boolean
+  name_prefix: string
+  revision: string
+  runtime: DlnaRuntime
+}
+
+export interface DlnaPatch {
+  enabled?: boolean
+  name_prefix?: string
+}
+
+export const getDlna = (opts?: RequestOptions) =>
+  request<DlnaStatus>('/api/v0/config/services/dlna', {}, opts)
+
+export const putDlna = (patch: DlnaPatch, opts?: RequestOptions) =>
+  request<DlnaStatus>(
+    '/api/v0/config/services/dlna',
+    { method: 'PUT', body: JSON.stringify(patch) },
+    opts,
+  )
+
 // ── Weather ─────────────────────────────────────────────────────────────
 
 export interface WeatherPlace {

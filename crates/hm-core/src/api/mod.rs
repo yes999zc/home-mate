@@ -51,6 +51,8 @@ pub struct AppState {
     pub voice: Arc<crate::voice::VoicePipeline>,
     /// The user-configured music service (R1e).
     pub music: Arc<crate::tool::music::MusicRuntime>,
+    /// Built-in UPnP / DLNA Digital Media Renderer (Music Assistant & casting).
+    pub dlna: Arc<crate::dlna::DlnaService>,
     /// The user-configured weather service (R1h): the first service that is
     /// registered like any other and obeys the same interaction rules.
     pub weather: Arc<crate::tool::weather::WeatherRuntime>,
@@ -215,6 +217,7 @@ impl AppState {
         // voice event ring below, so the console and the acceptance tools see
         // "which song, which source, confirmed?" in one place.
         let music = crate::tool::music::MusicRuntime::new(store.clone(), hub.clone());
+        let dlna = crate::dlna::DlnaService::new(store.allows_loopback_public());
         let weather = crate::tool::weather::WeatherRuntime::new(store.clone());
         let home = crate::tool::home::HomeRuntime::new(store.clone());
         let news = crate::tool::news::NewsRuntime::new(store.clone());
@@ -506,6 +509,7 @@ impl AppState {
             ota,
             voice,
             music,
+            dlna,
             weather,
             home,
             news,
@@ -602,6 +606,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v0/config/services/music/test",
             post(config_music_test),
+        )
+        .route(
+            "/api/v0/config/services/dlna",
+            get(config_dlna_get).put(config_dlna_put),
         )
         .route(
             "/api/v0/config/services/weather",
@@ -921,6 +929,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(crate::api::ota::routes())
         .merge(crate::execution::api::routes())
         .merge(crate::confirmation::api::routes())
+        .merge(crate::dlna::http::routes())
         .fallback(console_fallback)
         // M9: one gate for every /api path (static console files stay open so
         // the SPA can load before the browser has a token).

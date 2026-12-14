@@ -12,6 +12,7 @@
 //! resolving exactly as before.
 
 mod audio;
+mod dlna;
 mod endpoint;
 mod home;
 mod master_brain;
@@ -30,6 +31,7 @@ mod vision;
 mod weather;
 
 pub use audio::{AudioEqConfig, AudioEqSource, EqBandCfg, AUDIO_CURVES, AUDIO_EQ_KEY, VOICING_REF};
+pub use dlna::{DlnaConfig, DlnaStatus, DLNA_KEY};
 pub use endpoint::{
     valid_home_endpoint, valid_home_endpoint_with, valid_music_endpoint, valid_music_endpoint_with,
     valid_news_endpoint, valid_public_endpoint, valid_weather_endpoint,
@@ -209,6 +211,8 @@ pub enum ConfigError {
     BadOpenApi(String),
     #[error("vision: {0}")]
     BadVision(String),
+    #[error("dlna name_prefix must be at most 40 characters without control characters")]
+    BadDlnaPrefix,
 }
 
 impl ConfigService {
@@ -837,6 +841,58 @@ impl ConfigService {
             &payload,
         );
         self.vision_status().map_err(ConfigError::Store)
+    }
+
+    pub fn dlna(&self) -> Result<DlnaConfig> {
+        let raw = self.store.config_get(DLNA_KEY)?;
+        let Some(raw) = raw else {
+            return Ok(DlnaConfig::default());
+        };
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    pub fn dlna_status(&self) -> Result<DlnaStatus> {
+        let cfg = self.dlna()?;
+        let revision = self.dlna_revision(&cfg);
+        Ok(DlnaStatus {
+            enabled: cfg.enabled,
+            name_prefix: cfg.name_prefix,
+            revision,
+        })
+    }
+
+    fn dlna_revision(&self, cfg: &DlnaConfig) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"dlna-v1:");
+        h.update(if cfg.enabled { b"1" } else { b"0" });
+        h.update(b":");
+        h.update(cfg.name_prefix.as_bytes());
+        format!("{:x}", h.finalize())[..16].to_string()
+    }
+
+    pub fn save_dlna(
+        &self,
+        cfg: DlnaConfig,
+        actor: &str,
+    ) -> std::result::Result<DlnaStatus, ConfigError> {
+        let cfg = cfg.normalized()?;
+        let json = serde_json::to_string(&cfg).map_err(ConfigError::Json)?;
+        self.store
+            .config_set(DLNA_KEY, &json)
+            .map_err(ConfigError::Store)?;
+        let payload = serde_json::to_value(&cfg).map_err(ConfigError::Json)?;
+        let _ = append_history(
+            &self.store,
+            actor,
+            DLNA_KEY,
+            &format!(
+                "dlna updated (enabled={}, name_prefix={})",
+                cfg.enabled, cfg.name_prefix
+            ),
+            &payload,
+        );
+        self.dlna_status().map_err(ConfigError::Store)
     }
 
     pub fn search_status(&self) -> Result<SearchStatus> {
