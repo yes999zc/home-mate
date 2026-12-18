@@ -298,8 +298,11 @@ export const testNews = (opts?: RequestOptions) =>
 
 // ── Web search ──────────────────────────────────────────────────────────
 
+export type SearchProvider = 'deepseek' | 'searxng' | 'brave' | 'tavily' | 'bocha' | 'serper'
+
 export interface SearchStatus {
   enabled: boolean
+  provider?: SearchProvider
   base_url: string
   count: number
   timeout_ms: number
@@ -319,6 +322,7 @@ export interface SearchSample {
 export interface SearchProbe {
   ok: boolean
   state: string
+  provider?: SearchProvider
   detail?: string
   code?: string
   http_requests: number
@@ -329,6 +333,7 @@ export interface SearchProbe {
 
 export interface SearchPatch {
   enabled?: boolean
+  provider?: SearchProvider
   base_url?: string
   count?: number
   timeout_ms?: number

@@ -296,8 +296,8 @@ fn concrete_wildcards_stay_protected_and_catalog_never_grants_new_apply_authorit
     assert_eq!(names.len(), catalog.len(), "duplicate descriptors");
     assert_eq!(
         catalog.iter().filter(|field| field.supported).count(),
-        131,
-        "descriptive coverage must not enable unexpected fields (P1-1 added unit_acoustic_profiles.*.media_duck_db)"
+        132,
+        "descriptive coverage must not enable unexpected fields (multi-search added search.provider)"
     );
     for path in [
         "mode.wake_ack.enabled",
@@ -381,8 +381,9 @@ fn all_descriptors_have_typed_metadata_bounds_and_unit_isolation() {
     let catalog = fields();
     // C3 added mode.media_wake_slice / mode.wake_unheard_{cue,ack} and their
     // three mode.device_overrides.* halves (6 rows). P1-1 added
-    // unit_acoustic_profiles.*.media_duck_db (1 row).
-    assert_eq!(catalog.len(), 275);
+    // unit_acoustic_profiles.*.media_duck_db (1 row). Multi-search added
+    // search.provider (1 row).
+    assert_eq!(catalog.len(), 276);
     for field in &catalog {
         assert!(!field.unit.is_empty(), "{} missing unit", field.path);
         assert!(

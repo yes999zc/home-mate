@@ -80,7 +80,7 @@ pub use reflex::{
 };
 pub use runtime::RuntimeServices;
 pub use search::{
-    default_search_base_url, SearchConfig, SearchStatus, DEFAULT_SEARCH_COUNT,
+    default_search_base_url, SearchConfig, SearchProvider, SearchStatus, DEFAULT_SEARCH_COUNT,
     DEFAULT_SEARCH_TIMEOUT_MS, MAX_SEARCH_COUNT, MAX_SEARCH_RESULTS, SEARCH_KEY, SEARCH_SECRET,
 };
 pub use services::{DeviceMeta, ServiceConfig, ServiceStatus, ServicesConfig, DEVICE_META_KEY};

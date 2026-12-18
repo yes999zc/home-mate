@@ -1,15 +1,21 @@
 <script setup lang="ts">
 /**
- * Web search (M2.5): a registered service, not a promise.
+ * Web search (M2.5, multi-provider): a registered service, not a promise.
  *
- * One card configures the endpoint, the result count and the write-only key.
- * The assistant can only say 「查到的」 once this service is ready; an
- * unconfigured card is a real state (the tool refuses with
- * SEARCH_UNCONFIGURED and sends ZERO requests). The probe is one REAL query,
- * which is also the only honest way to prove the key works.
+ * One card selects the search provider (DeepSeek, self-hosted SearXNG, Brave,
+ * Tavily, Bocha, Serper) and configures its endpoint, result count, and
+ * write-only key (optional for SearXNG). An unconfigured card sends ZERO
+ * requests; the probe runs one REAL query.
  */
 import { computed, ref, watch } from 'vue'
-import { getSearch, putSearch, testSearch, type SearchProbe, type SearchStatus } from '../../api'
+import {
+  getSearch,
+  putSearch,
+  testSearch,
+  type SearchProbe,
+  type SearchProvider,
+  type SearchStatus,
+} from '../../api'
 import { errorDetail } from '../../format'
 import { t } from '../../i18n'
 import { useSave } from '../../hooks/useSave'
@@ -20,15 +26,37 @@ import ErrorNotice from '../ErrorNotice.vue'
 import AppIcon from '../AppIcon.vue'
 import Pill from '../Pill.vue'
 import Toggle from '../Toggle.vue'
+import Select, { type SelectOption } from '../Select.vue'
 import NumberField from '../NumberField.vue'
 import TextInput from '../TextInput.vue'
 import PasswordField from '../PasswordField.vue'
+
+const PROVIDER_DEFAULTS: Record<SearchProvider, string> = {
+  deepseek: 'https://api.deepseek.com/v1/tools/search',
+  searxng: '',
+  brave: 'https://api.search.brave.com/res/v1/web/search',
+  tavily: 'https://api.tavily.com/search',
+  bocha: 'https://api.bochaai.com/v1/web-search',
+  serper: 'https://google.serper.dev/search',
+}
+
+const PROVIDER_PLACEHOLDERS: Record<SearchProvider, string> = {
+  deepseek: 'https://api.deepseek.com/v1/tools/search',
+  searxng: 'http://192.168.1.10:8080',
+  brave: 'https://api.search.brave.com/res/v1/web/search',
+  tavily: 'https://api.tavily.com/search',
+  bocha: 'https://api.bochaai.com/v1/web-search',
+  serper: 'https://google.serper.dev/search',
+}
+
+const KNOWN_DEFAULT_URLS = new Set(Object.values(PROVIDER_DEFAULTS).filter(Boolean))
 
 const search = useResource((signal) => getSearch({ signal }), { timeoutMs: 6000, retries: 1 })
 usePoll(() => search.load(), 15000)
 
 interface Draft {
   enabled: boolean
+  provider: SearchProvider
   baseUrl: string
   count: number
   timeoutMs: number
@@ -43,9 +71,23 @@ const probing = ref(false)
 const probeError = ref('')
 const { busy, message, tone, run } = useSave()
 
+function normalizeProvider(raw?: string): SearchProvider {
+  switch (raw) {
+    case 'searxng':
+    case 'brave':
+    case 'tavily':
+    case 'bocha':
+    case 'serper':
+      return raw
+    default:
+      return 'deepseek'
+  }
+}
+
 function fromStatus(status: SearchStatus): Draft {
   return {
     enabled: status.enabled,
+    provider: normalizeProvider(status.provider),
     baseUrl: status.base_url ?? '',
     count: status.count ?? 6,
     timeoutMs: status.timeout_ms ?? 8000,
@@ -61,6 +103,32 @@ watch(
   },
   { immediate: true },
 )
+
+const providerOptions = computed<SelectOption[]>(() => [
+  { value: 'deepseek', label: t('searchProviderDeepseek') },
+  { value: 'searxng', label: t('searchProviderSearxng') },
+  { value: 'brave', label: t('searchProviderBrave') },
+  { value: 'tavily', label: t('searchProviderTavily') },
+  { value: 'bocha', label: t('searchProviderBocha') },
+  { value: 'serper', label: t('searchProviderSerper') },
+])
+
+const isSearxng = computed(() => draft.value?.provider === 'searxng')
+
+const endpointPlaceholder = computed(() =>
+  draft.value ? PROVIDER_PLACEHOLDERS[draft.value.provider] : PROVIDER_PLACEHOLDERS.deepseek,
+)
+
+function onProviderChange(next: string): void {
+  if (!draft.value) return
+  const provider = normalizeProvider(next)
+  const prevUrl = draft.value.baseUrl.trim()
+  draft.value.provider = provider
+  if (prevUrl === '' || KNOWN_DEFAULT_URLS.has(prevUrl)) {
+    draft.value.baseUrl = PROVIDER_DEFAULTS[provider]
+  }
+  touched.value = true
+}
 
 const stateLabel = computed(() => {
   switch (search.data.value?.state) {
@@ -93,6 +161,7 @@ async function save(): Promise<void> {
     const status = await putSearch(
       {
         enabled: current.enabled,
+        provider: current.provider,
         base_url: current.baseUrl.trim(),
         count: Math.max(1, Math.min(50, Math.round(current.count) || 6)),
         timeout_ms: current.timeoutMs,
@@ -164,21 +233,38 @@ function reload(): void {
 
     <ErrorNotice v-if="search.error.value" :error="search.error.value" compact @retry="search.load()" />
 
-    <template v-if="draft">
+    <form v-if="draft" class="search__form" @submit.prevent="save">
       <Toggle v-model="draft.enabled" :label="t('searchEnabled')" @update:model-value="touched = true" />
+
+      <Select
+        :model-value="draft.provider"
+        :label="t('searchProvider')"
+        :options="providerOptions"
+        :hint="isSearxng ? t('searchProviderHintSearxng') : t('searchProviderHintCloud')"
+        @update:model-value="onProviderChange"
+      />
 
       <TextInput
         v-model="draft.baseUrl"
         :label="t('searchBaseUrl')"
-        placeholder="https://api.deepseek.com/v1/tools/search"
+        :placeholder="endpointPlaceholder"
+        :hint="isSearxng ? t('searchBaseUrlHintSearxng') : ''"
+        wide
+        mono
         @update:model-value="touched = true"
       />
 
       <PasswordField
         v-model="draft.apiKey"
-        :label="t('searchApiKey')"
+        :label="isSearxng ? t('searchApiKeyOptional') : t('searchApiKey')"
         :is-set="search.data.value?.api_key_set ?? false"
-        :placeholder="t('searchApiKeyPlaceholder')"
+        :placeholder="
+          search.data.value?.api_key_set
+            ? t('searchApiKeyPlaceholder')
+            : isSearxng
+              ? t('searchApiKeyOptionalPlaceholder')
+              : t('searchApiKeyPlaceholder')
+        "
         @update:model-value="touched = true"
       />
 
@@ -201,7 +287,7 @@ function reload(): void {
       </div>
 
       <div class="search__actions">
-        <button type="button" class="btn btn--primary" :disabled="busy" @click="save">
+        <button type="submit" class="btn btn--primary" :disabled="busy">
           <AppIcon name="save" :size="13" /> {{ busy ? t('saving') : t('save') }}
         </button>
         <button type="button" class="btn" :disabled="probing" @click="runProbe">
@@ -219,12 +305,12 @@ function reload(): void {
         <button type="button" class="btn" @click="reload">
           <AppIcon name="reload" :size="13" /> {{ t('reload') }}
         </button>
-        <span v-if="message" class="search__msg" :class="`search__msg--${tone}`">{{ message }}</span>
+        <span v-if="message" role="status" class="search__msg" :class="`search__msg--${tone}`">{{ message }}</span>
       </div>
 
       <p v-if="search.data.value?.detail" class="search__detail">{{ search.data.value.detail }}</p>
 
-      <div v-if="probe" class="search__probe">
+      <div v-if="probe" class="search__probe" role="status">
         <Pill :tone="probe.ok ? 'ok' : 'danger'" size="sm" mono>
           {{
             probe.ok
@@ -249,13 +335,19 @@ function reload(): void {
           </ul>
         </template>
       </div>
-      <p v-if="probeError" class="search__msg search__msg--error">{{ probeError }}</p>
+      <p v-if="probeError" role="alert" class="search__msg search__msg--error">{{ probeError }}</p>
       <p class="search__msg">{{ t('searchZeroRequests') }}</p>
-    </template>
+    </form>
   </Panel>
 </template>
 
 <style scoped>
+.search__form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
 .search__grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));

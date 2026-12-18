@@ -302,10 +302,6 @@ impl Block {
                 let sources: Vec<NewsSource> = serde_json::from_value(value.clone())?;
                 Ok(Some(serde_json::to_value(sources)?))
             }
-            Operation::Set { path, value } if path == "search.base_url" => {
-                self.validate(json!({"base_url": value}), allow_loopback)?;
-                Ok(None)
-            }
             _ => Ok(None),
         }
     }
@@ -437,6 +433,15 @@ fn news_status(mut cfg: NewsConfig, revision: String) -> NewsStatus {
     }
 }
 
+pub(crate) fn search_endpoint_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    Some((
+        url.scheme().to_ascii_lowercase(),
+        url.host_str()?.to_ascii_lowercase(),
+        url.port_or_known_default(),
+    ))
+}
+
 fn search_status(cfg: SearchConfig, key: Option<&str>, revision: String) -> SearchStatus {
     let api_key_set = key.is_some_and(|key| !key.trim().is_empty());
     let state = cfg.state_word(api_key_set).into();
@@ -447,6 +452,7 @@ fn search_status(cfg: SearchConfig, key: Option<&str>, revision: String) -> Sear
     };
     SearchStatus {
         enabled: cfg.enabled,
+        provider: cfg.provider,
         base_url,
         count: cfg.count,
         timeout_ms: cfg.timeout_ms,
@@ -536,12 +542,17 @@ impl ConfigDelivery {
             let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate).map_err(store::StoreError::from)?;
             let raw = text(&tx, Block::Search)?;
             require_revision(&tx, Block::Search, raw.as_deref(), expected)?;
-            let mut cfg = decode(raw.as_deref()).unwrap_or_default();
+            let mut cfg = decode::<SearchConfig>(raw.as_deref()).unwrap_or_default();
+            let prev_provider = cfg.provider;
+            let prev_origin = search_endpoint_origin(&cfg.base_url);
             edit(&mut cfg);
             let cfg = cfg.normalized(store.allows_loopback_public())?;
+            let next_origin = search_endpoint_origin(&cfg.base_url);
+            let target_changed = cfg.provider != prev_provider
+                || (prev_origin.is_some() && next_origin != prev_origin);
             if let Some(sealed) = sealed {
                 tx.execute("INSERT INTO secrets(name,value) VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value", params![SEARCH_SECRET, sealed]).map_err(store::StoreError::from)?;
-            } else if api_key.is_some() {
+            } else if api_key.is_some() || target_changed {
                 tx.execute("DELETE FROM secrets WHERE name=?1", [SEARCH_SECRET]).map_err(store::StoreError::from)?;
             }
             let version = persist(&tx, Block::Search, &cfg, actor)?;

@@ -1031,27 +1031,28 @@ POST /api/v0/diagnostics/repair/reapply_mode  // 修复：{ device } 向单设�
                                                //   仅配置投影，协商事实以设备 mode_report 为准
 ```
 
-### 通用搜索服务（M2.5 定稿）
+### 通用搜索服务（M2.5 定稿 / 多服务商扩展）
 
 `GET/PUT /api/v0/config/services/search`，`POST /api/v0/config/services/search/test`：
 
 ```jsonc
 // 读回（GET / /mode.search 同源）
-{ "enabled": true, "base_url": "https://api.deepseek.com/v1/tools/search",
+{ "enabled": true, "provider": "deepseek|searxng|brave|tavily|bocha|serper",
+  "base_url": "https://api.deepseek.com/v1/tools/search",
   "count": 6, "timeout_ms": 8000, "api_key_set": true,
   "state": "ready|unconfigured|disabled", "detail": "...", "max_results": 8,
   "revision": "…" }
-// 写（PUT；api_key 只写：缺省＝保留，""＝清除；revision 不符 → 409）
-{ "enabled": true, "base_url": "...", "count": 6, "timeout_ms": 8000,
-  "api_key": "…", "revision": "…" }
+// 写（PUT；api_key 只写：缺省＝同服务商同源保留、切换服务商或换源自动清空，""＝清除；revision 不符 → 409）
+{ "enabled": true, "provider": "searxng", "base_url": "http://192.168.1.10:8080",
+  "count": 6, "timeout_ms": 8000, "api_key": "…", "revision": "…" }
 // 探针（POST /test；一次真实查询）
-{ "ok": true, "state": "ready", "http_requests": 1, "latency_ms": 370,
+{ "ok": true, "state": "ready", "provider": "searxng", "http_requests": 1, "latency_ms": 370,
   "count": 2, "samples": [{ "title": "...", "url": "https://…", "date": "..." }] }
 ```
 
-- **未配置（无 key）或已关闭 = 0 HTTP**（探针与工具都在配置门之后）；`state` 三词与天气/新闻/HA 同口径。
-- 密钥存 `search.api_key`（secrets 表），状态只回 `api_key_set`；备份导出/导入带该块，密钥仍只在 `?secrets=1` 的 secrets 里。
-- 默认 `base_url` 是 DeepSeek Search API 形状（`POST`，Bearer）；任何兼容端点可替换。
+- **未配置或已关闭 = 0 HTTP**（探针与工具都在配置门之后）；`state` 三词与天气/新闻/HA 同口径。云端 5 家要求必填 `api_key` 且仅允许公网地址（`OutboundPolicy::Public`）；`searxng` 允许局域网或公网地址（`OutboundPolicy::PublicOrLan`，仍拒链路本地与云元数据）且 `api_key` 可选（填写时以 `Authorization: Bearer` 透传给反代）。
+- 密钥存 `search.api_key`（secrets 表），状态只回 `api_key_set`；切换 `provider` 或更换目标源（origin）且未传新 `api_key` 时自动清空旧密钥，防止跨服务商凭据泄漏。备份导出/导入带该块，密钥仍只在 `?secrets=1` 的 secrets 里。
+- 支持 6 种服务商：`deepseek`（默认，向后兼容无 `provider` 的历史记录）、`searxng`（`GET <base>/search?q=...&format=json`）、`brave`（`GET` + `X-Subscription-Token`）、`tavily`（`POST` + Bearer）、`bocha`（`POST` + Bearer）、`serper`（`POST` + `X-API-KEY`）。
 
 ### 媒体会话（M3 定稿，`/mode.media`）
 

@@ -19,6 +19,7 @@ pub mod v1;
 mod weather;
 mod worker;
 
+pub(crate) use discovery::search_endpoint_origin;
 pub(crate) use gateway_dispatch::{
     dispatch_audio_eq_v2, dispatch_duplex_v2, dispatch_led_v2, dispatch_reflex_v2,
     dispatch_reflex_v2_reconcile, dispatch_unit_acoustics, dispatch_unit_acoustics_parts,

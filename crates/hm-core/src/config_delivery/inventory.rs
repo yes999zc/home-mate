@@ -204,7 +204,12 @@ pub fn fields() -> Vec<FieldDescriptor> {
         ("news", "max_sources", "integer", "config::NewsConfig"),
         ("news", "sources", "array", "config::NewsConfig"),
         ("search", "enabled", "boolean", "config::SearchConfig"),
-        ("search", "base_url", "string", "config::SearchConfig"),
+        (
+            "search",
+            "provider base_url",
+            "string",
+            "config::SearchConfig",
+        ),
         (
             "search",
             "count timeout_ms",
@@ -798,6 +803,15 @@ fn enrich_descriptor(field: &mut FieldDescriptor) {
             Some(1.0),
             Some(crate::config::MAX_NEWS_ITEMS as f64),
         )),
+        "search.provider" => Some(Bounds {
+            allowed: Some(
+                crate::config::SearchProvider::ALL
+                    .iter()
+                    .map(|p| p.as_str().into())
+                    .collect(),
+            ),
+            ..Default::default()
+        }),
         "search.count" => Some(num_bounds(
             Some(1.0),
             Some(crate::config::MAX_SEARCH_COUNT as f64),

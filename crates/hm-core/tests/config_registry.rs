@@ -101,12 +101,13 @@ async fn management_state_exposes_native_field_shapes_and_preserves_apply_limits
     // C3 added mode.media_wake_slice / mode.wake_unheard_{cue,ack} as
     // supported mode settings (their device_overrides halves stay
     // descriptive). P1-1 added unit_acoustic_profiles.*.media_duck_db.
+    // Multi-search added search.provider.
     assert_eq!(
         fields
             .iter()
             .filter(|field| field["supported"] == true)
             .count(),
-        131
+        132
     );
     for field in fields.iter().filter(|field| field["supported"] == false) {
         assert_eq!(field["purposes"], serde_json::json!([]));

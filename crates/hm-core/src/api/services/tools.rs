@@ -278,6 +278,8 @@ pub(in crate::api) struct SearchBody {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
     base_url: Option<String>,
     #[serde(default)]
     count: Option<u64>,
@@ -295,6 +297,14 @@ pub(in crate::api) async fn config_search_put(
     Json(body): Json<SearchBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let bad = |e: String| (StatusCode::BAD_REQUEST, Json(json!({ "error": e })));
+    let parsed_provider = match body.provider.as_deref() {
+        None => None,
+        Some(raw) => Some(crate::config::SearchProvider::parse(raw).ok_or_else(|| {
+            bad(format!(
+                "不支持的搜索服务商 '{raw}'（可选：deepseek / searxng / brave / tavily / bocha / serper）"
+            ))
+        })?),
+    };
     match state.config.edit_search(
         body.api_key.as_deref(),
         "console",
@@ -302,6 +312,15 @@ pub(in crate::api) async fn config_search_put(
         |cfg| {
             if let Some(v) = body.enabled {
                 cfg.enabled = v;
+            }
+            if let Some(next_provider) = parsed_provider {
+                let prev_default = cfg.provider.default_base_url();
+                let was_default =
+                    cfg.base_url.trim().is_empty() || cfg.base_url.trim() == prev_default;
+                cfg.provider = next_provider;
+                if body.base_url.is_none() && was_default {
+                    cfg.base_url = next_provider.default_base_url().to_string();
+                }
             }
             if let Some(url) = body.base_url {
                 cfg.base_url = url;

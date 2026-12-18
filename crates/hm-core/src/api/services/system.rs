@@ -1282,11 +1282,25 @@ pub async fn apply_config_import(
                     )
                 })?;
             let key = secret(crate::config::SEARCH_SECRET);
+            let prev_search = state.config.search().ok();
+            let search_target_changed = prev_search.as_ref().is_some_and(|prev| {
+                let prev_origin = crate::config_delivery::search_endpoint_origin(&prev.base_url);
+                let next_origin = crate::config_delivery::search_endpoint_origin(&cfg.base_url);
+                prev.provider != cfg.provider
+                    || (prev_origin.is_some() && next_origin != prev_origin)
+            });
             if key.is_none() && search["api_key_set"].as_bool().unwrap_or(false) {
-                warnings.push(
-                    "search: backup had a stored key but no secret value; the current stored key was kept"
-                        .into(),
-                );
+                if search_target_changed {
+                    warnings.push(
+                        "search: backup changed provider or endpoint without a secret value; the previous stored key was cleared"
+                            .into(),
+                    );
+                } else {
+                    warnings.push(
+                        "search: backup had a stored key but no secret value; the current stored key was kept"
+                            .into(),
+                    );
+                }
             }
             state
                 .config

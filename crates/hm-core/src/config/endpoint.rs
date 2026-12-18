@@ -254,5 +254,78 @@ mod tests {
             .is_err(),
             "news should reject loopback when allow_loopback is false"
         );
+
+        // SearXNG accepts RFC1918 LAN and .local endpoints while rejecting
+        // cloud metadata & loopback; cloud search providers still reject LAN.
+        for lan_ok in [
+            "http://192.168.1.10:8080",
+            "http://10.0.0.5:8080/search",
+            "http://searxng.local:8080",
+        ] {
+            assert!(
+                svc.save_search(
+                    SearchConfig {
+                        enabled: true,
+                        provider: SearchProvider::Searxng,
+                        base_url: lan_ok.into(),
+                        ..Default::default()
+                    },
+                    None,
+                    "test"
+                )
+                .is_ok(),
+                "searxng should accept LAN URL {lan_ok}"
+            );
+        }
+        assert!(
+            svc.save_search(
+                SearchConfig {
+                    enabled: true,
+                    provider: SearchProvider::Searxng,
+                    base_url: "http://169.254.169.254/latest/meta-data/".into(),
+                    ..Default::default()
+                },
+                None,
+                "test"
+            )
+            .is_err(),
+            "searxng must reject cloud metadata"
+        );
+        assert!(
+            svc.save_search(
+                SearchConfig {
+                    enabled: true,
+                    provider: SearchProvider::Searxng,
+                    base_url: "http://127.0.0.1:8080".into(),
+                    ..Default::default()
+                },
+                None,
+                "test"
+            )
+            .is_err(),
+            "searxng must reject loopback when allow_loopback is false"
+        );
+        for cloud in [
+            SearchProvider::Deepseek,
+            SearchProvider::Brave,
+            SearchProvider::Tavily,
+            SearchProvider::Bocha,
+            SearchProvider::Serper,
+        ] {
+            assert!(
+                svc.save_search(
+                    SearchConfig {
+                        enabled: true,
+                        provider: cloud,
+                        base_url: "http://192.168.1.10:8080/search".into(),
+                        ..Default::default()
+                    },
+                    Some("k"),
+                    "test"
+                )
+                .is_err(),
+                "{cloud:?} must reject private LAN URLs"
+            );
+        }
     }
 }
