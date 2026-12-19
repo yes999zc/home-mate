@@ -156,6 +156,68 @@ export const putDlna = (patch: DlnaPatch, opts?: RequestOptions) =>
     opts,
   )
 
+// ── Sendspin v1 Receiver (open-cast-rx) ─────────────────────────────────
+
+export interface SendspinTimeSync {
+  synced: boolean
+  offset_us: number
+  uncertainty_us: number
+  rtt_us: number
+}
+
+export interface SendspinRuntime {
+  running: boolean
+  connected: boolean
+  server_host: string
+  client_id: string
+  peer_name: string
+  active_target: string | null
+  transport_state: string
+  current_title: string
+  current_artist: string
+  volume_pct: number | null
+  muted: boolean
+  time_sync: SendspinTimeSync | null
+  last_error: string | null
+  scheduled_sync: boolean
+}
+
+export interface SendspinStatus {
+  enabled: boolean
+  server_url: string
+  server_host: string
+  friendly_name: string
+  target_device: string
+  unpaired_access: boolean
+  output_delay_ms: number
+  psk_set: boolean
+  revision: string
+  runtime: SendspinRuntime
+}
+
+export interface SendspinPatch {
+  enabled?: boolean
+  server_url?: string
+  friendly_name?: string
+  target_device?: string
+  unpaired_access?: boolean
+  output_delay_ms?: number
+  psk?: string
+}
+
+export const getSendspin = (opts?: RequestOptions) =>
+  request<SendspinStatus>('/api/v0/config/services/sendspin', {}, opts)
+
+export const getSendspinStatus = (opts?: RequestOptions) =>
+  request<SendspinRuntime>('/api/v0/config/services/sendspin/status', {}, opts)
+
+export const putSendspin = (patch: SendspinPatch, opts?: RequestOptions) =>
+  request<SendspinStatus>(
+    '/api/v0/config/services/sendspin',
+    { method: 'PUT', body: JSON.stringify(patch) },
+    opts,
+  )
+
 // ── Weather ─────────────────────────────────────────────────────────────
 
 export interface WeatherPlace {

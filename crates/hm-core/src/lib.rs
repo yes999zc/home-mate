@@ -32,6 +32,7 @@ pub mod realtime;
 pub mod release;
 pub mod reminder;
 pub mod run_housekeeper;
+pub mod sendspin;
 pub mod session;
 pub mod shared_memory;
 pub mod silero;

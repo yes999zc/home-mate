@@ -15,7 +15,13 @@ use crate::api::AppState;
 pub const SSDP_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 pub const SSDP_PORT: u16 = 1900;
 pub const SSDP_CACHE_MAX_AGE_SECS: u32 = 1800;
-const SSDP_NOTIFY_REFRESH_SECS: u64 = 600;
+/// Periodic `ssdp:alive` refresh base interval (60s keeps domestic mobile
+/// controllers and Music Assistant freshly synced after LAN/Wi-Fi roams).
+pub const SSDP_NOTIFY_REFRESH_SECS: u64 = 60;
+/// Upper bound on random jitter added to each periodic `ssdp:alive` refresh.
+pub const SSDP_NOTIFY_JITTER_MAX_MS: u64 = 5_000;
+/// Spacing between the two startup/join `ssdp:alive` notify bursts.
+pub const SSDP_DOUBLE_NOTIFY_DELAY: Duration = Duration::from_millis(100);
 const SERVER_HEADER: &str = "HomeMate/1.0 UPnP/1.0 HomeMate-DLNA/1.0";
 
 pub const NT_ROOT: &str = "upnp:rootdevice";
@@ -228,8 +234,21 @@ pub fn format_notify_byebye(nt: &str, usn: &str) -> String {
     )
 }
 
-pub async fn send_alive_for_device(
+/// Compute the next periodic `ssdp:alive` refresh interval with bounded jitter
+/// in `[SSDP_NOTIFY_REFRESH_SECS, SSDP_NOTIFY_REFRESH_SECS + SSDP_NOTIFY_JITTER_MAX_MS]`.
+pub fn next_notify_interval() -> Duration {
+    let mut raw = [0u8; 8];
+    let jitter_ms = if getrandom::getrandom(&mut raw).is_ok() {
+        u64::from_le_bytes(raw) % (SSDP_NOTIFY_JITTER_MAX_MS + 1)
+    } else {
+        0
+    };
+    Duration::from_secs(SSDP_NOTIFY_REFRESH_SECS) + Duration::from_millis(jitter_ms)
+}
+
+pub async fn send_alive_for_device_to(
     socket: &UdpSocket,
+    dest: SocketAddr,
     bind_ip: IpAddr,
     http_port: u16,
     device_id: &str,
@@ -237,19 +256,61 @@ pub async fn send_alive_for_device(
 ) {
     let ip = resolve_advertise_ipv4(None, bind_ip);
     let location = super::device_description_url(ip, http_port, device_id);
-    let dest = SocketAddr::V4(SocketAddrV4::new(SSDP_MULTICAST_V4, SSDP_PORT));
     for (nt, usn) in matching_targets("ssdp:all", udn) {
         let msg = format_notify_alive(&location, &nt, &usn);
         let _ = socket.send_to(msg.as_bytes(), dest).await;
     }
 }
 
-pub async fn send_byebye_for_device(socket: &UdpSocket, udn: &str) {
+pub async fn send_alive_for_device(
+    socket: &UdpSocket,
+    bind_ip: IpAddr,
+    http_port: u16,
+    device_id: &str,
+    udn: &str,
+) {
     let dest = SocketAddr::V4(SocketAddrV4::new(SSDP_MULTICAST_V4, SSDP_PORT));
+    send_alive_for_device_to(socket, dest, bind_ip, http_port, device_id, udn).await;
+}
+
+/// Emit two `ssdp:alive` notify bursts spaced by [`SSDP_DOUBLE_NOTIFY_DELAY`]
+/// (100 ms) to tolerate single UDP multicast drops on startup or device join.
+#[cfg(test)]
+pub async fn send_alive_double_burst_to(
+    socket: &UdpSocket,
+    dest: SocketAddr,
+    bind_ip: IpAddr,
+    http_port: u16,
+    device_id: &str,
+    udn: &str,
+) {
+    send_alive_for_device_to(socket, dest, bind_ip, http_port, device_id, udn).await;
+    tokio::time::sleep(SSDP_DOUBLE_NOTIFY_DELAY).await;
+    send_alive_for_device_to(socket, dest, bind_ip, http_port, device_id, udn).await;
+}
+
+pub async fn send_byebye_for_device_to(socket: &UdpSocket, dest: SocketAddr, udn: &str) {
     for (nt, usn) in matching_targets("ssdp:all", udn) {
         let msg = format_notify_byebye(&nt, &usn);
         let _ = socket.send_to(msg.as_bytes(), dest).await;
     }
+}
+
+pub async fn send_byebye_for_device(socket: &UdpSocket, udn: &str) {
+    let dest = SocketAddr::V4(SocketAddrV4::new(SSDP_MULTICAST_V4, SSDP_PORT));
+    send_byebye_for_device_to(socket, dest, udn).await;
+}
+
+fn queue_second_burst(
+    pending: &mut Vec<(String, String)>,
+    deadline: &mut Option<tokio::time::Instant>,
+    device_id: String,
+    udn: String,
+) {
+    if !pending.iter().any(|(id, _)| id == &device_id) {
+        pending.push((device_id, udn));
+    }
+    *deadline = Some(tokio::time::Instant::now() + SSDP_DOUBLE_NOTIFY_DELAY);
 }
 
 /// Spawn the SSDP UDP listener and periodic `ssdp:alive` announcer.
@@ -257,6 +318,17 @@ pub fn spawn_ssdp_loop(
     state: Arc<AppState>,
     bind: SocketAddr,
     ssdp_port: u16,
+    reconcile_rx: tokio::sync::mpsc::Receiver<super::SsdpCommand>,
+) {
+    let notify_dest = SocketAddr::V4(SocketAddrV4::new(SSDP_MULTICAST_V4, SSDP_PORT));
+    spawn_ssdp_loop_with_notify_dest(state, bind, ssdp_port, notify_dest, reconcile_rx);
+}
+
+pub(crate) fn spawn_ssdp_loop_with_notify_dest(
+    state: Arc<AppState>,
+    bind: SocketAddr,
+    ssdp_port: u16,
+    notify_dest: SocketAddr,
     mut reconcile_rx: tokio::sync::mpsc::Receiver<super::SsdpCommand>,
 ) {
     tokio::spawn(async move {
@@ -279,9 +351,11 @@ pub fn spawn_ssdp_loop(
         };
 
         let mut buf = [0u8; 4096];
-        let mut refresh = tokio::time::interval(Duration::from_secs(SSDP_NOTIFY_REFRESH_SECS));
-        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let refresh_sleep = tokio::time::sleep(next_notify_interval());
+        tokio::pin!(refresh_sleep);
         let mut was_enabled = false;
+        let mut second_burst_due: Option<tokio::time::Instant> = None;
+        let mut second_burst_devices: Vec<(String, String)> = Vec::new();
 
         loop {
             tokio::select! {
@@ -317,11 +391,29 @@ pub fn spawn_ssdp_loop(
                             let enabled = state.config.dlna().map(|c| c.enabled).unwrap_or(false);
                             if enabled {
                                 for dev in state.dlna.online_renderers(&state) {
-                                    send_alive_for_device(&socket, bind.ip(), bind.port(), &dev.device_id, &dev.udn).await;
+                                    send_alive_for_device_to(
+                                        &socket,
+                                        notify_dest,
+                                        bind.ip(),
+                                        bind.port(),
+                                        &dev.device_id,
+                                        &dev.udn,
+                                    )
+                                    .await;
+                                    queue_second_burst(
+                                        &mut second_burst_devices,
+                                        &mut second_burst_due,
+                                        dev.device_id,
+                                        dev.udn,
+                                    );
                                 }
-                            } else if was_enabled {
-                                for dev in state.dlna.known_renderers_for_byebye(&state) {
-                                    send_byebye_for_device(&socket, &dev.udn).await;
+                            } else {
+                                second_burst_devices.clear();
+                                second_burst_due = None;
+                                if was_enabled {
+                                    for dev in state.dlna.known_renderers_for_byebye(&state) {
+                                        send_byebye_for_device_to(&socket, notify_dest, &dev.udn).await;
+                                    }
                                 }
                             }
                             was_enabled = enabled;
@@ -329,23 +421,75 @@ pub fn spawn_ssdp_loop(
                         super::SsdpCommand::DeviceJoined(device_id) => {
                             if state.config.dlna().map(|c| c.enabled).unwrap_or(false) {
                                 let udn = super::derive_device_udn(&device_id);
-                                send_alive_for_device(&socket, bind.ip(), bind.port(), &device_id, &udn).await;
+                                send_alive_for_device_to(
+                                    &socket,
+                                    notify_dest,
+                                    bind.ip(),
+                                    bind.port(),
+                                    &device_id,
+                                    &udn,
+                                )
+                                .await;
+                                queue_second_burst(
+                                    &mut second_burst_devices,
+                                    &mut second_burst_due,
+                                    device_id,
+                                    udn,
+                                );
                             }
                         }
                         super::SsdpCommand::DeviceLeft(device_id) => {
+                            second_burst_devices.retain(|(id, _)| id != &device_id);
+                            if second_burst_devices.is_empty() {
+                                second_burst_due = None;
+                            }
                             if state.config.dlna().map(|c| c.enabled).unwrap_or(false) {
                                 let udn = super::derive_device_udn(&device_id);
-                                send_byebye_for_device(&socket, &udn).await;
+                                send_byebye_for_device_to(&socket, notify_dest, &udn).await;
                             }
                         }
                     }
                 }
-                _ = refresh.tick() => {
+                _ = async {
+                    if let Some(deadline) = second_burst_due {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    second_burst_due = None;
+                    let pending = std::mem::take(&mut second_burst_devices);
+                    if state.config.dlna().map(|c| c.enabled).unwrap_or(false) {
+                        for (device_id, udn) in pending {
+                            send_alive_for_device_to(
+                                &socket,
+                                notify_dest,
+                                bind.ip(),
+                                bind.port(),
+                                &device_id,
+                                &udn,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                _ = &mut refresh_sleep => {
+                    refresh_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + next_notify_interval());
                     let enabled = state.config.dlna().map(|c| c.enabled).unwrap_or(false);
                     was_enabled = enabled;
                     if enabled {
                         for dev in state.dlna.online_renderers(&state) {
-                            send_alive_for_device(&socket, bind.ip(), bind.port(), &dev.device_id, &dev.udn).await;
+                            send_alive_for_device_to(
+                                &socket,
+                                notify_dest,
+                                bind.ip(),
+                                bind.port(),
+                                &dev.device_id,
+                                &dev.udn,
+                            )
+                            .await;
                         }
                     }
                 }

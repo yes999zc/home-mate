@@ -149,7 +149,7 @@ impl MusicRuntime {
             .unwrap_or(0)
     }
 
-    fn bump_media_epoch(&self, device: &str) -> u64 {
+    pub(super) fn bump_media_epoch(&self, device: &str) -> u64 {
         let mut epochs = crate::lock_or_recover(&self.media_epochs, "music.media_epochs");
         let slot = epochs.entry(device.to_string()).or_insert(0);
         *slot += 1;
@@ -858,7 +858,7 @@ impl MusicRuntime {
         }
     }
 
-    fn push(&self, play_id: &str, seq: &mut u64, chunk: &[i16]) -> Result<(), String> {
+    pub(super) fn push(&self, play_id: &str, seq: &mut u64, chunk: &[i16]) -> Result<(), String> {
         let bytes: Vec<u8> = chunk.iter().flat_map(|&s| s.to_le_bytes()).collect();
         let r = self.hub.play_chunk(play_id, *seq, &bytes);
         *seq += 1;
@@ -1157,6 +1157,16 @@ impl MusicRuntime {
     }
 
     fn forget_with_kind(&self, device: &str, play_id: &str, kind: MediaStateEventKind) {
+        self.forget_with_kind_and_reason(device, play_id, kind, None);
+    }
+
+    pub(super) fn forget_with_kind_and_reason(
+        &self,
+        device: &str,
+        play_id: &str,
+        kind: MediaStateEventKind,
+        reason: Option<&str>,
+    ) {
         let mut m = crate::lock_or_recover(&self.media, "music.media");
         if m.get(device)
             .map(|s| s.state == MediaState::Playing && s.play_id.as_deref() == Some(play_id))
@@ -1181,7 +1191,7 @@ impl MusicRuntime {
                 }
             }
             if let Some(src) = source_for_event {
-                self.emit_media_state(device, src, kind);
+                self.emit_media_state_with_reason(device, src, kind, reason);
             }
             self.note(
                 "media_session_ended",
@@ -1386,7 +1396,7 @@ impl MusicRuntime {
 
     /// The pump reports how much it has pushed; the session keeps it so a
     /// pause can say how far the song got.
-    fn record_progress(&self, device: &str, play_id: &str, position_ms: u64) {
+    pub(super) fn record_progress(&self, device: &str, play_id: &str, position_ms: u64) {
         let mut m = crate::lock_or_recover(&self.media, "music.media");
         if let Some(s) = m.get_mut(device) {
             if s.play_id.as_deref() == Some(play_id) && s.state == MediaState::Playing {
@@ -1558,7 +1568,7 @@ impl MusicRuntime {
             (title, heard, play_id, source)
         };
         if let Some(src) = source {
-            this.emit_media_state(device, src, MediaStateEventKind::Paused);
+            this.emit_media_state_with_reason(device, src, MediaStateEventKind::Paused, Some(why));
         }
         // C3: only a WAKE takeover pause may auto-resume when the interaction
         // session later ends cleanly. An explicit 暂停播放 (why = the person's
@@ -1629,7 +1639,7 @@ impl MusicRuntime {
         why: &str,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Option<(String, StopOutcome, bool)> {
-        let (title, play_id) = self.discard_media(device, Some(cancel))?;
+        let (title, play_id) = self.discard_media_with_reason(device, Some(cancel), Some(why))?;
         let submission = play_id
             .as_deref()
             .map(|p| self.hub.stop_and_wait(p))
@@ -1641,10 +1651,20 @@ impl MusicRuntime {
         Some((title, outcome, play_id.is_some()))
     }
 
+    #[cfg(test)]
     pub(super) fn discard_media(
         &self,
         device: &str,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<(String, Option<String>)> {
+        self.discard_media_with_reason(device, cancel, None)
+    }
+
+    fn discard_media_with_reason(
+        &self,
+        device: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        reason: Option<&str>,
     ) -> Option<(String, Option<String>)> {
         let controls = crate::lock_or_recover(&self.controls, "music.controls");
         let mut media = crate::lock_or_recover(&self.media, "music.media");
@@ -1675,7 +1695,7 @@ impl MusicRuntime {
         // the store critical section never runs under the session map lock.
         drop(media);
         if let Some(src) = source {
-            self.emit_media_state(device, src, MediaStateEventKind::Stopped);
+            self.emit_media_state_with_reason(device, src, MediaStateEventKind::Stopped, reason);
         }
         if story_source {
             self.story_progress_remove(device);
@@ -1691,7 +1711,7 @@ impl MusicRuntime {
 
     /// Stop means DISCARD (the session is gone). Pause keeps it.
     pub fn stop_now(self: &Arc<Self>, device: &str, why: &str) -> Option<String> {
-        let (title, play_id) = self.discard_media(device, None)?;
+        let (title, play_id) = self.discard_media_with_reason(device, None, Some(why))?;
         if let Some(play_id) = play_id {
             let _ = self.hub.stop(&play_id);
         }
@@ -2006,6 +2026,12 @@ impl MusicRuntime {
                 };
                 (resp, eff)
             }
+            Source::Sendspin => {
+                return Err((
+                    "SENDSPIN_PUSH_ONLY".into(),
+                    "Sendspin 推流由服务端驱动，不支持本地重新拉流".into(),
+                ));
+            }
             Source::Library | Source::Online => {
                 let (cfg, secrets) = self
                     .ready()
@@ -2220,6 +2246,28 @@ impl MusicRuntime {
                 let position = session.position_ms;
                 let tracks = session.tracks.clone();
                 let repeat = session.repeat;
+                if tracks
+                    .get(index)
+                    .is_some_and(|t| t.source == Source::Sendspin)
+                {
+                    self.emit_media_state_with_reason(
+                        device,
+                        Source::Sendspin,
+                        MediaStateEventKind::Resumed,
+                        Some("voice_resume"),
+                    );
+                    return Ok(ControlOutcome::media(
+                        "resume",
+                        tracks
+                            .get(index)
+                            .map(|t| t.title.clone())
+                            .unwrap_or_default(),
+                        "已向 Sendspin 服务端请求继续播放".into(),
+                        Evidence::Sent,
+                        true,
+                        "media",
+                    ));
+                }
                 let (play_id, evidence, detail) = self
                     .play_index_with_repeat(
                         device.to_string(),

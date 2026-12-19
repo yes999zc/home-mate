@@ -10,6 +10,7 @@ import { t } from '../i18n'
 import { advancedMode } from '../stores/advanced'
 import MusicCard from '../components/service/MusicCard.vue'
 import DlnaCard from '../components/service/DlnaCard.vue'
+import SendspinCard from '../components/service/SendspinCard.vue'
 import WeatherCard from '../components/service/WeatherCard.vue'
 import HomeCard from '../components/tools/HomeCard.vue'
 import NewsCard from '../components/tools/NewsCard.vue'
@@ -33,6 +34,7 @@ import MasterBrainCard from '../components/tools/MasterBrainCard.vue'
     <div class="page__grid">
       <MusicCard />
       <DlnaCard />
+      <SendspinCard />
       <WeatherCard />
       <HomeCard />
       <NewsCard />

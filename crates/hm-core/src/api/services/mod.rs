@@ -2,6 +2,7 @@ mod diag;
 mod dlna;
 mod persona;
 mod personal;
+mod sendspin;
 mod sockets;
 pub(crate) mod system;
 mod tools;
@@ -11,6 +12,7 @@ pub(super) use diag::*;
 pub(super) use dlna::*;
 pub(super) use persona::*;
 pub(super) use personal::*;
+pub(super) use sendspin::*;
 pub(super) use sockets::*;
 pub use system::{
     apply_config_import, build_config_document, ConfigImportBody, ImportOutcome,

@@ -26,6 +26,7 @@
 
 pub(crate) mod decode;
 mod lifecycle;
+mod pcm_push;
 mod remote;
 #[cfg(test)]
 mod repeat_tests;
@@ -35,6 +36,7 @@ mod tools;
 mod transport_tests;
 
 pub use lifecycle::MusicPlaybackFact;
+pub use pcm_push::{downmix_interleaved_to_mono, PcmStreamHandle};
 pub use session::ControlOutcome;
 pub use tools::{MusicControlTool, MusicPlayTool, MusicSearchTool};
 
@@ -114,6 +116,7 @@ pub enum Source {
     Story,
     Radio,
     Dlna,
+    Sendspin,
 }
 
 impl Source {
@@ -124,17 +127,20 @@ impl Source {
             Source::Story => "story",
             Source::Radio => "radio",
             Source::Dlna => "dlna",
+            Source::Sendspin => "sendspin",
         }
     }
 }
 
-/// Real-time playback state transition broadcast (consumed by the DLNA DMR
-/// GENA event publisher so Music Assistant learns immediately when a track
-/// starts, pauses, stops, or reaches natural EOF).
+/// Real-time playback state transition broadcast (consumed by external cast
+/// renderers such as DLNA GENA and Sendspin `CastStateFeedback` so upstream
+/// controllers learn immediately when a track starts, pauses, resumes, stops,
+/// or reaches natural EOF).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaStateEventKind {
     Started,
     Paused,
+    Resumed,
     Stopped,
     NaturalEnd,
 }
@@ -144,6 +150,7 @@ pub struct MediaStateEvent {
     pub device: String,
     pub source: Source,
     pub kind: MediaStateEventKind,
+    pub reason: Option<String>,
 }
 
 /// One search result. `id` is the service's own id and the ONLY thing
@@ -695,10 +702,21 @@ impl MusicRuntime {
     }
 
     pub(super) fn emit_media_state(&self, device: &str, source: Source, kind: MediaStateEventKind) {
+        self.emit_media_state_with_reason(device, source, kind, None);
+    }
+
+    pub(super) fn emit_media_state_with_reason(
+        &self,
+        device: &str,
+        source: Source,
+        kind: MediaStateEventKind,
+        reason: Option<&str>,
+    ) {
         let _ = self.media_state_tx.send(MediaStateEvent {
             device: device.to_string(),
             source,
             kind,
+            reason: reason.map(ToOwned::to_owned),
         });
     }
 

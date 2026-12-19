@@ -91,6 +91,52 @@ export default {
   dlnaVolume: 'Vol {v}%',
   dlnaMuted: 'Muted',
   dlnaSubscribers: '{n} GENA sub(s)',
+  sendspinTitle: 'Sendspin v1 Receiver (Music Assistant)',
+  sendspinHint:
+    'Direct Noise-encrypted WebSocket receiver for LAN Music Assistant 2.11+ (Sendspin v1). Streams decoded PCM directly into the shared media pipeline with wake ducking, voice pause/resume/retreat, and per-unit volume caps; disabled by default.',
+  sendspinEnabled: 'Enable Sendspin v1 audio receiver',
+  sendspinEnabledHint:
+    'LAN ws:// / wss:// only. Android 5.1 hosts (e.g. Phicomm R1) do not use mDNS; enter the explicit Music Assistant WebSocket URL.',
+  sendspinServerUrl: 'Server WebSocket URL',
+  sendspinServerUrlPlaceholder: 'ws://192.168.1.x:8927/sendspin',
+  sendspinServerUrlHint:
+    'Required when enabled. Changing server origin without re-entering a PSK clears the previously stored PSK automatically.',
+  sendspinFriendlyName: 'Friendly name (optional)',
+  sendspinFriendlyNamePlaceholder: 'Blank uses assistant name + device label',
+  sendspinTargetDevice: 'Target speaker gateway (optional)',
+  sendspinTargetDeviceAuto: 'Auto-select (single online speaker)',
+  sendspinTargetDevicePlaceholder: 'Blank auto-binds a single speaker, or enter a gateway stable_id',
+  sendspinTargetDeviceHint:
+    'Required when multiple LAN speaker gateways are online so Core never switches targets silently.',
+  sendspinMultiGatewayWarn:
+    '{n} online audio gateways detected with no target selected; pick a target gateway or auto-bind will stay paused.',
+  sendspinUnpairedAccess: 'Allow unpaired LAN playback (Sentinel mode)',
+  sendspinUnpairedAccessHint:
+    'Recommended for direct LAN Music Assistant testing; turn off to require a pairing PSK.',
+  sendspinOutputDelayMs: 'Output delay hint (ms)',
+  sendspinOutputDelayHint: 'Playback delay reported to the server (0–5000 ms).',
+  sendspinPsk: 'Pairing PSK (optional, write-only)',
+  sendspinPskHint:
+    'Leave blank to keep unchanged; changing server origin or clearing the URL removes any stored PSK automatically.',
+  sendspinPskClear: 'Clear stored PSK',
+  sendspinStateConnected: 'Connected',
+  sendspinStateRunning: 'Connecting',
+  sendspinStateAttention: 'Needs attention',
+  sendspinStateStale: 'Status stale',
+  sendspinStateOff: 'Disabled',
+  sendspinConfigStale: 'Showing last saved config; latest refresh failed.',
+  sendspinStatusStale: 'Status stale — last poll failed',
+  sendspinRuntimeTitle: 'Live status',
+  sendspinServerHost: 'Server: {host}',
+  sendspinPeerName: 'Peer: {peer}',
+  sendspinActiveTarget: 'Target: {target}',
+  sendspinNoTarget: 'No active speaker bound',
+  sendspinClientId: 'Client ID: {id}',
+  sendspinTimeSyncOk: 'Clock synced · RTT {rtt}ms · ±{unc}µs (offset {offset}µs)',
+  sendspinTimeSyncPending: 'Clock sync pending',
+  sendspinDirectPlaybackNote:
+    'Direct playback mode (bidirectional state & volume sync); multi-room scheduled play-at-time sync is deferred until gateway frames carry timestamps.',
+  sendspinLastError: 'Notice: {detail}',
   weatherTitle: 'Weather (a registered service)',
   weatherHint:
     'Weather is a REGISTERED service: once enabled the assistant can answer weather questions, and waking/interrupting/resuming work exactly as they do for music or a story. Places are stored as coordinates; a tool never geocodes what you say — that is what the city search here is for.',

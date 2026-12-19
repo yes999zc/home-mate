@@ -53,6 +53,8 @@ pub struct AppState {
     pub music: Arc<crate::tool::music::MusicRuntime>,
     /// Built-in UPnP / DLNA Digital Media Renderer (Music Assistant & casting).
     pub dlna: Arc<crate::dlna::DlnaService>,
+    /// Built-in Sendspin v1 audio cast receiver (`open-cast-rx`, disabled by default).
+    pub sendspin: Arc<crate::sendspin::SendspinService>,
     /// The user-configured weather service (R1h): the first service that is
     /// registered like any other and obeys the same interaction rules.
     pub weather: Arc<crate::tool::weather::WeatherRuntime>,
@@ -218,6 +220,7 @@ impl AppState {
         // "which song, which source, confirmed?" in one place.
         let music = crate::tool::music::MusicRuntime::new(store.clone(), hub.clone());
         let dlna = crate::dlna::DlnaService::new(store.allows_loopback_public());
+        let sendspin = crate::sendspin::SendspinService::new();
         let weather = crate::tool::weather::WeatherRuntime::new(store.clone());
         let home = crate::tool::home::HomeRuntime::new(store.clone());
         let news = crate::tool::news::NewsRuntime::new(store.clone());
@@ -510,6 +513,7 @@ impl AppState {
             voice,
             music,
             dlna,
+            sendspin,
             weather,
             home,
             news,
@@ -610,6 +614,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v0/config/services/dlna",
             get(config_dlna_get).put(config_dlna_put),
+        )
+        .route(
+            "/api/v0/config/services/sendspin",
+            get(config_sendspin_get).put(config_sendspin_put),
+        )
+        .route(
+            "/api/v0/config/services/sendspin/status",
+            get(config_sendspin_status),
         )
         .route(
             "/api/v0/config/services/weather",

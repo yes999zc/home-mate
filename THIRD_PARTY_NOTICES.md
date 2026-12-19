@@ -18,15 +18,17 @@ Home Mate (小瑞) incorporates or interoperates with the following open-source 
 | `untrusted` | `0.9.0` | `ISC` | Safe zero-copy parser primitives for `ring` and `rustls-webpki` (Copyright 2015-2016 Brian Smith) |
 | `ring` | `0.17.14` | `Apache-2.0 AND ISC` | Cryptographic primitives for TLS (`rustls` backend) |
 | `webpki-roots` | `0.26.11` / `1.0.11` | `CDLA-Permissive-2.0` | Mozilla root CA certificates for pure-Rust TLS |
-| `chacha20poly1305` / `aead` / `zeroize` | `0.10.1` / `0.5.2` / `1.9.1` | `Apache-2.0 OR MIT` | Vault AEAD secret sealing (`enc:v1:`) |
+| `chacha20poly1305` / `aead` / `zeroize` | `0.10.1` & `0.11.0` / `0.5.2` & `0.6.1` / `1.9.1` | `Apache-2.0 OR MIT` | Vault AEAD secret sealing (`enc:v1:`) and Sendspin Noise transport (`snow`) |
+| `open-cast-rx` (`sendspin` feature only) | `0.1.0` (`e2b1c7f`) | `Apache-2.0 OR MIT` | Clean-room pure-Rust Sendspin v1 audio receiver library (`https://github.com/yes999zc/open-cast-rx`) |
+| `snow` | `0.10.3` | `Apache-2.0 OR MIT` | Pure-Rust Noise `KKpsk2` protocol handshake & cipher (`open-cast-rx` `sendspin` feature) |
 | `ed25519-dalek` | `2.2.0` | `BSD-3-Clause` | Release manifest signature verification (`hm-release`); Copyright (c) 2017-2019 isis agora lovecruft |
-| `curve25519-dalek` | `4.1.3` | `BSD-3-Clause` | Elliptic-curve arithmetic for `ed25519-dalek`; Copyright (c) 2016-2021 isis agora lovecruft, Henry de Valence; derivative portions Copyright (c) 2012 The Go Authors |
+| `curve25519-dalek` | `4.1.3` (`hm-release`) & `5.1.0` (`hm-core`) | `BSD-3-Clause` | Elliptic-curve arithmetic for `ed25519-dalek` (`hm-release`) and `snow` Sendspin Noise DH (`hm-core`); Copyright (c) 2016-2021 isis agora lovecruft, Henry de Valence; derivative portions Copyright (c) 2012 The Go Authors |
 | `subtle` | `2.6.1` | `BSD-3-Clause` | Constant-time cryptographic equality/selection (`chacha20poly1305`, `rustls`, `ed25519-dalek`, `curve25519-dalek`); Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence; Copyright (c) 2016-2024 Isis Agora Lovecruft |
 | `encoding_rs` | `0.8.44` | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | Character encoding conversion (transitive via `multer`/`axum` and `symphonia`); Copyright © WHATWG (Apple, Google, Mozilla, Microsoft) |
 | `matchit` | `0.8.4` | `MIT AND BSD-3-Clause` | HTTP radix router (transitive via `axum`; incorporates `httprouter` Copyright (c) 2013 Julien Schmidt) |
 | `foldhash` | `0.2.0` | `Zlib` | Fast non-cryptographic hash (transitive via `hashbrown`/`hashlink`/`rusqlite`); Copyright (c) 2024 Orson Peters |
 | `zlib-rs` | `0.6.8` | `Zlib` | Pure-Rust zlib implementation (optional dependency of `flate2` in `Cargo.lock` via `tract-nnef`); Copyright (C) 2024 Trifecta Tech Foundation |
-| `sha2` / `md-5` / `tar` / `reqwest` | 0.10.x / 0.10.x / 0.4.x / 0.12.x | `MIT OR Apache-2.0` | Artifact digest verification and HTTP tool client |
+| `sha2` / `md-5` / `tar` / `reqwest` | 0.10.x & 0.11.x / 0.10.x / 0.4.x / 0.12.x | `MIT OR Apache-2.0` | Artifact digest verification, Sendspin Noise SHA-256, and HTTP tool client |
 | `pinyin` | `0.11.0` | `MIT` | Mandarin Pinyin conversion for wake-word matching |
 | `icu_collections` / `icu_locale_core` / `icu_normalizer` / `icu_normalizer_data` / `icu_properties` / `icu_properties_data` / `icu_provider` | `2.4.0` | `Unicode-3.0` | Unicode normalization and IDNA/URL processing (`url` / `idna` transitive crates) |
 | `litemap` / `potential_utf` / `tinystr` / `writeable` / `yoke` / `yoke-derive` / `zerofrom` / `zerofrom-derive` / `zerotrie` / `zerovec` / `zerovec-derive` | `0.8.3` / `0.1.6` / `0.8.5` / `0.6.4` / `0.8.4` / `0.8.4` / `0.1.8` / `0.1.8` / `0.2.5` / `0.11.9` / `0.11.7` | `Unicode-3.0` | ICU4X zero-copy data structures and Unicode helper crates (transitive via `idna_adapter`/`icu_*`) |
@@ -61,7 +63,7 @@ Home Mate (小瑞) incorporates or interoperates with the following open-source 
 
 Applies to:
 - `ed25519-dalek` 2.2.0 — Copyright (c) 2017-2019 isis agora lovecruft. All rights reserved.
-- `curve25519-dalek` 4.1.3 — Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved. Copyright (c) 2016-2021 Henry de Valence. All rights reserved. Derivative portions originally from `github.com/agl/ed25519`: Copyright (c) 2012 The Go Authors. All rights reserved.
+- `curve25519-dalek` 4.1.3 & 5.1.0 — Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved. Copyright (c) 2016-2021 Henry de Valence. All rights reserved. Derivative portions originally from `github.com/agl/ed25519`: Copyright (c) 2012 The Go Authors. All rights reserved.
 - `subtle` 2.6.1 — Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved. Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved.
 - `encoding_rs` 0.8.44 (`LICENSE-WHATWG`) — Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
 - `matchit` 0.8.4 (`LICENSE.httprouter`) — Copyright (c) 2013, Julien Schmidt. All rights reserved.

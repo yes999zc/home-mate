@@ -25,6 +25,7 @@ mod realtime;
 mod reflex;
 mod runtime;
 mod search;
+mod sendspin;
 mod services;
 mod shared_memory;
 mod vision;
@@ -83,6 +84,11 @@ pub use search::{
     default_search_base_url, SearchConfig, SearchProvider, SearchStatus, DEFAULT_SEARCH_COUNT,
     DEFAULT_SEARCH_TIMEOUT_MS, MAX_SEARCH_COUNT, MAX_SEARCH_RESULTS, SEARCH_KEY, SEARCH_SECRET,
 };
+pub use sendspin::{
+    redacted_server_host, server_url_origin, validate_sendspin_url, SendspinConfig, SendspinStatus,
+    MAX_SENDSPIN_NAME_BYTES, MAX_SENDSPIN_OUTPUT_DELAY_MS, MAX_SENDSPIN_PSK_CHARS,
+    MAX_SENDSPIN_TARGET_CHARS, SENDSPIN_KEY, SENDSPIN_KEYPAIR_SECRET, SENDSPIN_PSK_SECRET,
+};
 pub use services::{DeviceMeta, ServiceConfig, ServiceStatus, ServicesConfig, DEVICE_META_KEY};
 pub use shared_memory::{SharedMemoryConfig, SHARED_MEMORY_KEY, SHARED_MEMORY_TOKEN_SECRET};
 pub use vision::{
@@ -107,7 +113,7 @@ pub const CONFIG_KEY: &str = "services";
 /// They are credentials for THIS node's wiring, not household configuration —
 /// exporting them would spread one node's access around the household, and
 /// importing them would silently point a device at a peer it cannot reach.
-pub const CONFIG_SECRETS: [&str; 17] = [
+pub const CONFIG_SECRETS: [&str; 18] = [
     "llm.api_key",
     "llm_fallback.api_key",
     "asr.api_key",
@@ -125,6 +131,7 @@ pub const CONFIG_SECRETS: [&str; 17] = [
     RADIO_TOKEN_SECRET,
     LEARNING_TOKEN_SECRET,
     VISION_API_KEY_SECRET,
+    SENDSPIN_PSK_SECRET,
 ];
 
 /// FNV-1a 64 (hex) — the same hash the gateway reports, so "did the device
@@ -213,6 +220,8 @@ pub enum ConfigError {
     BadVision(String),
     #[error("dlna name_prefix must be at most 40 characters without control characters")]
     BadDlnaPrefix,
+    #[error("sendspin: {0}")]
+    BadSendspin(String),
 }
 
 impl ConfigService {
@@ -387,6 +396,7 @@ impl ConfigService {
         push(RADIO_TOKEN_SECRET, "");
         push(LEARNING_TOKEN_SECRET, "");
         push(VISION_API_KEY_SECRET, "");
+        push(SENDSPIN_PSK_SECRET, "");
         debug_assert_eq!(out.len(), CONFIG_SECRETS.len());
         Ok(out)
     }
@@ -893,6 +903,141 @@ impl ConfigService {
             &payload,
         );
         self.dlna_status().map_err(ConfigError::Store)
+    }
+
+    pub fn sendspin(&self) -> Result<SendspinConfig> {
+        let raw = self.store.config_get(SENDSPIN_KEY)?;
+        let Some(raw) = raw else {
+            return Ok(SendspinConfig::default());
+        };
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    pub fn sendspin_psk(&self) -> Result<Option<String>> {
+        self.store.secret_get(SENDSPIN_PSK_SECRET)
+    }
+
+    pub fn sendspin_status(&self) -> Result<SendspinStatus> {
+        let cfg = self.sendspin()?;
+        let psk = self.store.secret_get(SENDSPIN_PSK_SECRET)?;
+        let psk_set = psk.as_deref().is_some_and(|v| !v.trim().is_empty());
+        let revision = self.sendspin_revision(&cfg, psk.as_deref());
+        let server_host = redacted_server_host(&cfg.server_url);
+        Ok(SendspinStatus {
+            enabled: cfg.enabled,
+            server_url: cfg.server_url,
+            server_host,
+            friendly_name: cfg.friendly_name,
+            target_device: cfg.target_device,
+            unpaired_access: cfg.unpaired_access,
+            output_delay_ms: cfg.output_delay_ms,
+            psk_set,
+            revision,
+        })
+    }
+
+    fn sendspin_revision(&self, cfg: &SendspinConfig, psk: Option<&str>) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"sendspin-v1:");
+        h.update(if cfg.enabled { b"1" } else { b"0" });
+        h.update(b":");
+        h.update(cfg.server_url.as_bytes());
+        h.update(b":");
+        h.update(cfg.friendly_name.as_bytes());
+        h.update(b":");
+        h.update(cfg.target_device.as_bytes());
+        h.update(b":");
+        h.update(if cfg.unpaired_access { b"1" } else { b"0" });
+        h.update(b":");
+        h.update(cfg.output_delay_ms.to_le_bytes());
+        h.update(b":");
+        if let Some(secret) = psk.filter(|v| !v.trim().is_empty()) {
+            h.update(b"psk:");
+            h.update(secret.as_bytes());
+        }
+        format!("{:x}", h.finalize())[..16].to_string()
+    }
+
+    pub fn save_sendspin(
+        &self,
+        cfg: SendspinConfig,
+        psk: Option<&str>,
+        actor: &str,
+    ) -> std::result::Result<SendspinStatus, ConfigError> {
+        self.save_sendspin_with_port(cfg, psk, actor, 0)
+    }
+
+    pub fn save_sendspin_with_port(
+        &self,
+        cfg: SendspinConfig,
+        psk: Option<&str>,
+        actor: &str,
+        core_http_port: u16,
+    ) -> std::result::Result<SendspinStatus, ConfigError> {
+        let allow_loopback = self.store.allows_loopback_public();
+        let previous = self.sendspin().unwrap_or_default();
+        let cfg = cfg.normalized_with(allow_loopback, core_http_port)?;
+
+        let proposed_psk = psk.map(str::trim);
+        if let Some(secret) = proposed_psk.filter(|v| !v.is_empty()) {
+            if secret.chars().count() > MAX_SENDSPIN_PSK_CHARS
+                || secret.chars().any(char::is_control)
+            {
+                return Err(ConfigError::BadSendspin(
+                    "psk must be at most 512 printable characters without control characters"
+                        .into(),
+                ));
+            }
+            if cfg.server_url.is_empty() {
+                return Err(ConfigError::BadSendspin(
+                    "server_url is required when setting psk".into(),
+                ));
+            }
+        }
+
+        let origin_changed =
+            server_url_origin(&previous.server_url) != server_url_origin(&cfg.server_url);
+
+        let json = serde_json::to_string(&cfg).map_err(ConfigError::Json)?;
+        self.store
+            .config_set(SENDSPIN_KEY, &json)
+            .map_err(ConfigError::Store)?;
+
+        match proposed_psk {
+            Some("") => {
+                self.store
+                    .secret_delete(SENDSPIN_PSK_SECRET)
+                    .map_err(ConfigError::Store)?;
+            }
+            Some(secret) => {
+                self.store
+                    .secret_set(SENDSPIN_PSK_SECRET, secret)
+                    .map_err(ConfigError::Store)?;
+            }
+            None => {
+                if cfg.server_url.is_empty() || origin_changed {
+                    self.store
+                        .secret_delete(SENDSPIN_PSK_SECRET)
+                        .map_err(ConfigError::Store)?;
+                }
+            }
+        }
+
+        let payload = serde_json::to_value(&cfg).map_err(ConfigError::Json)?;
+        let _ = append_history(
+            &self.store,
+            actor,
+            SENDSPIN_KEY,
+            &format!(
+                "sendspin updated (enabled={}, server_host={}, target_device={})",
+                cfg.enabled,
+                redacted_server_host(&cfg.server_url),
+                cfg.target_device
+            ),
+            &payload,
+        );
+        self.sendspin_status().map_err(ConfigError::Store)
     }
 
     pub fn search_status(&self) -> Result<SearchStatus> {

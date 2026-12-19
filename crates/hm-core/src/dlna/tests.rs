@@ -1377,3 +1377,238 @@ async fn dlna_two_online_gateways_play_and_control_independently() {
     )
     .await;
 }
+
+#[test]
+fn device_description_xml_includes_dlna_dmr_1_50() {
+    let udn = derive_device_udn("living-r1");
+    let xml_doc = xml::device_description_xml(
+        &udn,
+        "Home Mate Living",
+        "Home Mate",
+        "living-r1",
+        "/dlna/living-r1",
+    );
+    assert!(
+        xml_doc.contains(r#"xmlns="urn:schemas-upnp-org:device-1-0""#),
+        "missing UPnP root namespace"
+    );
+    assert!(
+        xml_doc.contains(r#"xmlns:dlna="urn:schemas-dlna-org:device-1-0""#),
+        "missing DLNA namespace on <root>"
+    );
+    assert!(
+        xml_doc.contains("<dlna:X_DLNADOC>DMR-1.50</dlna:X_DLNADOC>"),
+        "missing DMR-1.50 declaration"
+    );
+    assert!(xml_doc.contains("<major>1</major>"));
+    assert!(xml_doc.contains("<minor>0</minor>"));
+    assert!(xml_doc.contains("<friendlyName>Home Mate Living</friendlyName>"));
+    assert!(xml_doc.contains(&format!("<UDN>uuid:{udn}</UDN>")));
+    assert!(xml_doc.contains("<controlURL>/dlna/living-r1/avtransport/control</controlURL>"));
+}
+
+#[tokio::test]
+async fn ssdp_notify_interval_and_double_burst_helper() {
+    assert_eq!(ssdp::SSDP_NOTIFY_REFRESH_SECS, 60);
+    assert_eq!(ssdp::SSDP_DOUBLE_NOTIFY_DELAY, Duration::from_millis(100));
+    for _ in 0..16 {
+        let interval = ssdp::next_notify_interval();
+        assert!(
+            interval >= Duration::from_secs(60)
+                && interval
+                    <= Duration::from_secs(60)
+                        + Duration::from_millis(ssdp::SSDP_NOTIFY_JITTER_MAX_MS),
+            "unexpected jittered notify interval: {interval:?}"
+        );
+    }
+
+    let rx_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dest = rx_sock.local_addr().unwrap();
+    let tx_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udn = derive_device_udn("burst-dev");
+
+    let start = tokio::time::Instant::now();
+    let send_task = tokio::spawn(async move {
+        ssdp::send_alive_double_burst_to(
+            &tx_sock,
+            dest,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            8930,
+            "burst-dev",
+            &udn,
+        )
+        .await;
+    });
+
+    let mut received = Vec::new();
+    let mut times = Vec::new();
+    let mut buf = [0u8; 2048];
+    for _ in 0..12 {
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), rx_sock.recv_from(&mut buf))
+            .await
+            .expect("expected 12 ssdp:alive packets across 2 bursts")
+            .unwrap();
+        times.push(start.elapsed());
+        received.push(String::from_utf8_lossy(&buf[..n]).to_string());
+    }
+    send_task.await.unwrap();
+
+    assert_eq!(received.len(), 12);
+    assert!(received.iter().all(|p| p.contains("NTS: ssdp:alive")));
+    assert!(received
+        .iter()
+        .all(|p| p.contains("/dlna/burst-dev/device.xml")));
+    // First 6 packets arrive immediately; packets 7..12 arrive after ~100ms delay.
+    let gap = times[6].saturating_sub(times[5]);
+    assert!(
+        gap >= Duration::from_millis(75),
+        "expected >=75ms spacing between double-notify bursts, got {gap:?}"
+    );
+}
+
+#[tokio::test]
+async fn dlna_ssdp_loop_emits_double_notify_on_enable_and_device_join() {
+    let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+    store.allow_loopback_public_for_test();
+    let state = AppState::new(
+        store.clone(),
+        PathBuf::from("/tmp"),
+        MockInject::default(),
+        None,
+    );
+
+    let core_addr: SocketAddr = "127.0.0.1:19877".parse().unwrap();
+    state.dlna.set_http_port(core_addr.port());
+    let notify_rx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let notify_dest = notify_rx.local_addr().unwrap();
+
+    let probe_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let ssdp_port = probe_udp.local_addr().unwrap().port();
+    drop(probe_udp);
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    *crate::lock_or_recover(&state.dlna.ssdp_tx, "dlna.ssdp_tx") = Some(tx.clone());
+    ssdp::spawn_ssdp_loop_with_notify_dest(state.clone(), core_addr, ssdp_port, notify_dest, rx);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let pcm = Arc::new(AtomicUsize::new(0));
+    let plays = Arc::new(AtomicUsize::new(0));
+    connect_mock_gateway(state.hub.clone(), "double-a", pcm, plays).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Enable DLNA -> ReconcileEnabled emits 2 bursts (12 ssdp:alive packets) spaced ~100ms apart.
+    state
+        .config
+        .save_dlna(
+            crate::config::DlnaConfig {
+                enabled: true,
+                name_prefix: "Home Mate".into(),
+            },
+            "test",
+        )
+        .unwrap();
+    let t0 = tokio::time::Instant::now();
+    state.dlna.reconcile_config();
+
+    let mut packets = Vec::new();
+    let mut times = Vec::new();
+    let mut buf = [0u8; 2048];
+    for _ in 0..12 {
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv_from(&mut buf))
+            .await
+            .expect("expected 12 ssdp:alive packets on enable")
+            .unwrap();
+        times.push(t0.elapsed());
+        packets.push(String::from_utf8_lossy(&buf[..n]).to_string());
+    }
+    assert!(packets
+        .iter()
+        .all(|p| p.contains("NTS: ssdp:alive") && p.contains("/dlna/double-a/device.xml")));
+    let gap = times[6].saturating_sub(times[5]);
+    assert!(
+        gap >= Duration::from_millis(75),
+        "expected >=75ms spacing between startup double-notify bursts, got {gap:?}"
+    );
+
+    // DeviceJoined also emits 2 bursts (12 packets) spaced ~100ms apart.
+    let t1 = tokio::time::Instant::now();
+    tx.send(SsdpCommand::DeviceJoined("double-b".to_string()))
+        .await
+        .unwrap();
+    let mut joined_packets = Vec::new();
+    let mut joined_times = Vec::new();
+    for _ in 0..12 {
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv_from(&mut buf))
+            .await
+            .expect("expected 12 ssdp:alive packets on DeviceJoined")
+            .unwrap();
+        joined_times.push(t1.elapsed());
+        joined_packets.push(String::from_utf8_lossy(&buf[..n]).to_string());
+    }
+    assert!(joined_packets
+        .iter()
+        .all(|p| p.contains("NTS: ssdp:alive") && p.contains("/dlna/double-b/device.xml")));
+    let join_gap = joined_times[6].saturating_sub(joined_times[5]);
+    assert!(
+        join_gap >= Duration::from_millis(75),
+        "expected >=75ms spacing between DeviceJoined double-notify bursts, got {join_gap:?}"
+    );
+
+    // DeviceLeft cancels a queued second burst before it fires (zero stray ssdp:alive).
+    let udn_c = derive_device_udn("double-c");
+    tx.send(SsdpCommand::DeviceJoined("double-c".to_string()))
+        .await
+        .unwrap();
+    for _ in 0..6 {
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv_from(&mut buf))
+            .await
+            .expect("expected first 6 ssdp:alive packets for double-c")
+            .unwrap();
+        let pkt = String::from_utf8_lossy(&buf[..n]);
+        assert!(pkt.contains("NTS: ssdp:alive") && pkt.contains("/dlna/double-c/device.xml"));
+    }
+    tx.send(SsdpCommand::DeviceLeft("double-c".to_string()))
+        .await
+        .unwrap();
+    let mut left_byebyes = Vec::new();
+    for _ in 0..6 {
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv_from(&mut buf))
+            .await
+            .expect("expected 6 ssdp:byebye packets on DeviceLeft")
+            .unwrap();
+        left_byebyes.push(String::from_utf8_lossy(&buf[..n]).to_string());
+    }
+    assert!(left_byebyes
+        .iter()
+        .all(|p| p.contains("NTS: ssdp:byebye") && p.contains(&format!("uuid:{udn_c}"))));
+    let stray =
+        tokio::time::timeout(Duration::from_millis(220), notify_rx.recv_from(&mut buf)).await;
+    assert!(
+        stray.is_err(),
+        "DeviceLeft must cancel queued second ssdp:alive burst"
+    );
+
+    // Disabling emits all 6 ssdp:byebye packets for double-a cleanly.
+    let udn_a = derive_device_udn("double-a");
+    state
+        .config
+        .save_dlna(
+            crate::config::DlnaConfig {
+                enabled: false,
+                name_prefix: "Home Mate".into(),
+            },
+            "test",
+        )
+        .unwrap();
+    state.dlna.reconcile_config();
+    let mut disable_byebyes = Vec::new();
+    for _ in 0..6 {
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv_from(&mut buf))
+            .await
+            .expect("expected 6 ssdp:byebye packets on disable")
+            .unwrap();
+        disable_byebyes.push(String::from_utf8_lossy(&buf[..n]).to_string());
+    }
+    assert!(disable_byebyes
+        .iter()
+        .all(|p| p.contains("NTS: ssdp:byebye") && p.contains(&format!("uuid:{udn_a}"))));
+}

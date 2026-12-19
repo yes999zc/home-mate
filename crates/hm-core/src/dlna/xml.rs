@@ -244,7 +244,7 @@ pub fn device_description_xml(
     let base_e = xml_escape(base_path.trim_end_matches('/'));
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
-<root xmlns="urn:schemas-upnp-org:device-1-0">
+<root xmlns="urn:schemas-upnp-org:device-1-0" xmlns:dlna="urn:schemas-dlna-org:device-1-0">
   <specVersion>
     <major>1</major>
     <minor>0</minor>
@@ -259,6 +259,7 @@ pub fn device_description_xml(
     <modelNumber>{ver}</modelNumber>
     <serialNumber>{serial_e}</serialNumber>
     <UDN>uuid:{udn_e}</UDN>
+    <dlna:X_DLNADOC>DMR-1.50</dlna:X_DLNADOC>
     <serviceList>
       <service>
         <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>

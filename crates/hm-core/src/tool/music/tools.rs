@@ -135,7 +135,9 @@ impl Tool for MusicSearchTool {
         let library_available = cfg.library.is_some() && secrets.library.is_some();
         let want_online = match source {
             Some(Source::Online) => true,
-            Some(Source::Library | Source::Story | Source::Radio | Source::Dlna) => false,
+            Some(
+                Source::Library | Source::Story | Source::Radio | Source::Dlna | Source::Sendspin,
+            ) => false,
             None => !library_available || (!cfg.prefer_local && !library_hit),
         };
         let mut online_error: Option<MusicError> = None;

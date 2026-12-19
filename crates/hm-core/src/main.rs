@@ -359,10 +359,12 @@ async fn async_main(data_dir: PathBuf, profile: hm_core::profile::RuntimeProfile
         hm_core::discovery::spawn_discovery_beacon(state.clone(), disc_cfg);
     }
 
-    // Built-in UPnP / DLNA DMR (dormant until `dlna.enabled = true`) and
-    // music runtime self-loopback port guard.
+    // Built-in UPnP / DLNA DMR (dormant until `dlna.enabled = true`), Sendspin v1
+    // receiver (dormant until `sendspin.enabled = true`), and music runtime
+    // self-loopback port guard.
     state.music.set_http_port(bind.port());
     state.dlna.start_background(state.clone(), bind);
+    state.sendspin.start_background(state.clone(), bind);
 
     // On drop-by-default Linux speaker firewalls (Dot2 emOS as root), ensure
     // private-LAN rules exist for the open multi-gateway TCP and discovery UDP
@@ -382,12 +384,12 @@ async fn async_main(data_dir: PathBuf, profile: hm_core::profile::RuntimeProfile
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .unwrap_or_else(|e| panic!("cannot bind {bind}: {e}"));
-    state.music.set_http_port(
-        listener
-            .local_addr()
-            .map(|a| a.port())
-            .unwrap_or(bind.port()),
-    );
+    let actual_port = listener
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(bind.port());
+    state.music.set_http_port(actual_port);
+    state.sendspin.set_http_port(actual_port);
 
     // Keep the build marker in the binary: `hm-release pack` reads it from
     // .rodata so the manifest's build id cannot drift from the artifact.
@@ -411,6 +413,8 @@ async fn async_main(data_dir: PathBuf, profile: hm_core::profile::RuntimeProfile
     .with_graceful_shutdown(shutdown_signal())
     .await
     .expect("server error");
+
+    state.sendspin.shutdown().await;
 }
 
 async fn shutdown_signal() {

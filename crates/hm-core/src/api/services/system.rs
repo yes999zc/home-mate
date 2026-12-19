@@ -149,6 +149,32 @@ pub(in crate::api) async fn config_history_restore(
                 )),
             }
         }
+        "sendspin" => {
+            let cfg: crate::config::SendspinConfig =
+                serde_json::from_value(payload).map_err(|e| {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "error": format!("sendspin 快照无法解析：{e}") })),
+                    )
+                })?;
+            match state.config.save_sendspin_with_port(
+                cfg,
+                None,
+                "restore",
+                state.sendspin.http_port(),
+            ) {
+                Ok(st) => {
+                    state.sendspin.reconcile_config();
+                    Ok(Json(json!({
+                        "state": "applied", "scope": "sendspin", "restored": st,
+                    })))
+                }
+                Err(e) => Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": e.to_string() })),
+                )),
+            }
+        }
         other => Err((
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("scope '{other}' 不支持恢复") })),
@@ -286,6 +312,7 @@ pub fn build_config_document(state: &AppState, include_secrets: bool) -> Result<
         "realtime": state.config.realtime_status().map_err(|e| e.to_string())?,
         "vision": state.config.vision_status().map_err(|e| e.to_string())?,
         "dlna": state.config.dlna_status().map_err(|e| e.to_string())?,
+        "sendspin": state.config.sendspin_status().map_err(|e| e.to_string())?,
         "story": personal_doc(crate::config::STORY_KEY, crate::config::STORY_TOKEN_SECRET),
         "joke": personal_doc(crate::config::JOKE_KEY, crate::config::JOKE_TOKEN_SECRET),
         "radio": personal_doc(crate::config::RADIO_KEY, crate::config::RADIO_TOKEN_SECRET),
@@ -428,6 +455,9 @@ pub struct ConfigImportBody {
     /// Built-in UPnP / DLNA renderer (for Music Assistant & casting apps).
     #[serde(default)]
     pub dlna: Option<Value>,
+    /// Built-in Sendspin v1 audio receiver (`open-cast-rx`).
+    #[serde(default)]
+    pub sendspin: Option<Value>,
     /// Personal media & learning endpoints (`story`, `joke`, `radio`, `learning`).
     #[serde(default)]
     pub story: Option<Value>,
@@ -771,6 +801,35 @@ fn prevalidate_config_import(
             .map_err(|e| bad_section("dlna", e))?
             .normalized()
             .map_err(|e| bad_section("dlna", e))?;
+    }
+    if let Some(ss) = &body.sendspin {
+        let cfg = serde_json::from_value::<crate::config::SendspinConfig>(ss.clone())
+            .map_err(|e| bad_section("sendspin", e))?
+            .normalized_with(allow_loopback, state.sendspin.http_port())
+            .map_err(|e| bad_section("sendspin", e))?;
+        if let Some(psk) = body
+            .secrets
+            .as_ref()
+            .and_then(|m| m.get(crate::config::SENDSPIN_PSK_SECRET))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            if psk.chars().count() > crate::config::MAX_SENDSPIN_PSK_CHARS
+                || psk.chars().any(char::is_control)
+            {
+                return Err(bad_section(
+                    "sendspin",
+                    "psk must be at most 512 printable characters without control characters",
+                ));
+            }
+            if cfg.server_url.is_empty() {
+                return Err(bad_section(
+                    "sendspin",
+                    "server_url is required when setting psk",
+                ));
+            }
+        }
     }
     for (name, val_opt) in [
         (crate::config::STORY_KEY, &body.story),
@@ -1236,6 +1295,24 @@ pub async fn apply_config_import(
                 .save_dlna(cfg, actor)
                 .map_err(|e| bad_section("dlna", e))?;
             applied.push("dlna".into());
+        }
+
+        if let Some(ss) = &body.sendspin {
+            let cfg: crate::config::SendspinConfig = serde_json::from_value(ss.clone())
+                .map_err(|e| bad_section("sendspin", e))?;
+            let psk = secret(crate::config::SENDSPIN_PSK_SECRET);
+            if psk.is_none() && ss["psk_set"].as_bool().unwrap_or(false) {
+                warnings.push(
+                    "sendspin: backup had a stored psk but no secret value; existing psk was kept if origin unchanged"
+                        .into(),
+                );
+            }
+            state
+                .config
+                .save_sendspin_with_port(cfg, psk.as_deref(), actor, state.sendspin.http_port())
+                .map_err(|e| bad_section("sendspin", e))?;
+            state.sendspin.reconcile_config();
+            applied.push("sendspin".into());
         }
 
         for (key, secret_key, val_opt) in [

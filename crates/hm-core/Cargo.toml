@@ -57,6 +57,10 @@ tracing-appender = "0.2"
 # in docs/commercial-licensing.md).
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 getrandom = "0.2"
+# Item 121 (2026-12-19): One-way reuse of open-cast-rx (Apache-2.0 OR MIT) for
+# Sendspin v1 audio receiver ONLY (NO sendspin-mdns — if-addrs calls getifaddrs
+# which breaks Android 5.1 API 21; NO dlna — avoids duplicate symphonia 0.6).
+open-cast-rx = { git = "https://github.com/yes999zc/open-cast-rx", rev = "e2b1c7f437d85365b873bd0e5888b0aaa9897d2b", default-features = false, features = ["sendspin"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }

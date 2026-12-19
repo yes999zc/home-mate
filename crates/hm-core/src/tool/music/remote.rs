@@ -612,7 +612,9 @@ pub(super) async fn open_stream(
             validate_stream_content_type(resp.headers())?;
             Ok(resp)
         }
-        Source::Story | Source::Radio | Source::Dlna => Err(MusicError::SourceDisabled),
+        Source::Story | Source::Radio | Source::Dlna | Source::Sendspin => {
+            Err(MusicError::SourceDisabled)
+        }
     }
 }
 

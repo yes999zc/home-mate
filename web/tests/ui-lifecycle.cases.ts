@@ -13,6 +13,9 @@ import StoryJokeCard from '../src/components/tools/StoryJokeCard.vue'
 import LearningCard from '../src/components/tools/LearningCard.vue'
 import AcousticsCard from '../src/components/device/AcousticsCard.vue'
 import HomeCard from '../src/components/tools/HomeCard.vue'
+import SendspinCard from '../src/components/service/SendspinCard.vue'
+import zhServices from '../src/i18n/zh/services'
+import enServices from '../src/i18n/en/services'
 import SettingsPage from '../src/views/SettingsPage.vue'
 import TextInput from '../src/components/TextInput.vue'
 import Select from '../src/components/Select.vue'
@@ -817,4 +820,142 @@ const user = { id: 'u1', person_id: 'p1', key: 'language', content: 'English', r
   assert.equal(text(withoutHint).trim(), '')
   pApp2.unmount()
 }
-console.log('UI-01..10: mounted Vue lifecycle, HTTP, drafts, readback, traces, follow-up, story/joke, learning, acoustics, UI/UX simplification and services alignment checks passed')
+
+// UI-11: SendspinCard mounts against /api/v0/config/services/sendspin + /status,
+// enforces bilingual i18n parity, matches loopback multi-gateway ambiguity rule,
+// surfaces stale/error poll states, preserves unsaved drafts across PSK clear,
+// trims on save, and tears down polls cleanly on unmount.
+{
+  const zhKeys = Object.keys(zhServices).filter((k) => k.startsWith('sendspin')).sort()
+  const enKeys = Object.keys(enServices).filter((k) => k.startsWith('sendspin')).sort()
+  assert.deepEqual(zhKeys, enKeys, 'zh and en sendspin i18n keys must match exactly')
+  assert.ok(zhKeys.length >= 29, 'expected full set of sendspin i18n keys')
+
+  locale.value = 'en'
+  calls = []
+  let failStatusPoll = false
+  let deviceList = [
+    { stable_id: 'living-r1', model: 'phicomm-r1', online: true, loopback: false, capabilities: ['audio_out'] },
+    { stable_id: 'bedroom-dot2', model: 'dot2', online: true, loopback: false, capabilities: ['audio_out'] },
+  ]
+  let revCounter = 0
+  const nextRev = () => `${(++revCounter).toString(16).padStart(16, '0')}`
+  let stored = {
+    enabled: true,
+    server_url: 'ws://192.168.1.50:8927/sendspin',
+    server_host: '192.168.1.50:8927',
+    friendly_name: 'Living R1',
+    target_device: '',
+    unpaired_access: true,
+    output_delay_ms: 40,
+    psk_set: true,
+    revision: '0123456789abcdef',
+    runtime: {
+      running: true,
+      connected: true,
+      server_host: '192.168.1.50:8927',
+      client_id: 'hm-sendspin-r1',
+      peer_name: 'Music Assistant',
+      active_target: 'living-r1',
+      transport_state: 'PLAYING',
+      current_title: 'Moonlight',
+      current_artist: 'Debussy',
+      volume_pct: 65,
+      muted: false,
+      time_sync: { synced: true, offset_us: 1200, uncertainty_us: 300, rtt_us: 2400 },
+      last_error: null as string | null,
+      scheduled_sync: false,
+    },
+  }
+  handler = (path, method, body) => {
+    if (path === '/api/v0/config/services/sendspin' && method === 'GET') return stored
+    if (path === '/api/v0/config/services/sendspin/status' && method === 'GET') {
+      if (failStatusPoll) return { status: 503, body: { error: 'status unavailable' } }
+      return stored.runtime
+    }
+    if (path === '/api/v0/devices' && method === 'GET') {
+      return { gateway: { connected: true, devices: deviceList } }
+    }
+    if (path === '/api/v0/config/services/sendspin' && method === 'PUT') {
+      if (body.psk === '') {
+        stored = { ...stored, psk_set: false, revision: nextRev() }
+      } else {
+        stored = {
+          ...stored,
+          enabled: body.enabled ?? stored.enabled,
+          server_url: body.server_url ?? stored.server_url,
+          friendly_name: body.friendly_name ?? stored.friendly_name,
+          target_device: body.target_device ?? stored.target_device,
+          unpaired_access: body.unpaired_access ?? stored.unpaired_access,
+          output_delay_ms: body.output_delay_ms ?? stored.output_delay_ms,
+          psk_set: typeof body.psk === 'string' && body.psk.length > 0 ? true : stored.psk_set,
+          revision: nextRev(),
+        }
+      }
+      return stored
+    }
+    return {}
+  }
+
+  const { root, app } = mount(SendspinCard)
+  await flush()
+
+  const rendered = text(root)
+  assert.ok(rendered.includes('2 online audio gateways'), 'multi-gateway warning must render for 2 remote gateways when target_device is empty')
+  assert.ok(rendered.includes('192.168.1.50:8927'), 'server_host must render in live status')
+  assert.ok(rendered.includes('Music Assistant'), 'peer_name must render in live status')
+  assert.ok(rendered.includes('Debussy — Moonlight'), 'track metadata must render in live status')
+  assert.ok(rendered.includes('2.4ms'), 'time_sync RTT must render in live status')
+  assert.ok(rendered.includes('Direct playback mode'), 'scheduled_sync=false note must render honestly')
+
+  // Edit urlInput and nameInput BEFORE clicking Clear stored PSK to prove
+  // unsaved draft edits are neither sent nor overwritten by PSK clear.
+  const urlInput = input(root, 'Server WebSocket URL')
+  edit(urlInput, '  ws://192.168.1.55:8927/sendspin  ')
+  const nameInput = input(root, 'Friendly name')
+  edit(nameInput, '  Study R1  ')
+  await flush()
+
+  const clearBtn = button(root, 'Clear stored PSK')
+  await clearBtn.props.onClick()
+  await flush()
+  const clearCall = calls.find((c) => c.path === '/api/v0/config/services/sendspin' && c.method === 'PUT')
+  assert.deepEqual(clearCall?.body, { psk: '' }, 'Clear stored PSK must send only { psk: "" }')
+  assert.equal(stored.psk_set, false)
+  assert.equal(urlInput.props.value ?? urlInput.value, '  ws://192.168.1.55:8927/sendspin  ', 'PSK clear must not overwrite unsaved server_url draft')
+  assert.equal(nameInput.props.value ?? nameInput.value, '  Study R1  ', 'PSK clear must not overwrite unsaved friendly_name draft')
+
+  // Save trims the preserved draft edits and omits untouched psk.
+  const form = all(root).find((n: any) => n.tag === 'form')
+  await form.props.onSubmit({ preventDefault() {} })
+  await flush()
+  const putCalls = calls.filter((c) => c.path === '/api/v0/config/services/sendspin' && c.method === 'PUT')
+  assert.equal(putCalls.length, 2)
+  assert.equal(putCalls[1].body.server_url, 'ws://192.168.1.55:8927/sendspin')
+  assert.equal(putCalls[1].body.friendly_name, 'Study R1')
+  assert.equal(putCalls[1].body.psk, undefined, 'untouched PSK must be omitted on save')
+
+  // Failed /status poll surfaces stale indicator instead of presenting connected as fresh.
+  failStatusPoll = true
+  for (const fn of (globalThis as any).__polls.values()) await fn()
+  await flush()
+  assert.ok(text(root).includes('Status stale'), 'failed liveStatus poll must surface stale status indicator')
+
+  app.unmount()
+  assert.equal((globalThis as any).__polls.size, 0, 'SendspinCard must clear all poll timers on unmount')
+
+  // 1 loopback + 1 remote gateway must NOT show false-positive multi-gateway warning.
+  failStatusPoll = false
+  deviceList = [
+    { stable_id: 'local-r1', model: 'phicomm-r1', online: true, loopback: true, capabilities: ['audio_out'] },
+    { stable_id: 'remote-dot2', model: 'dot2', online: true, loopback: false, capabilities: ['audio_out'] },
+  ]
+  const { root: root2, app: app2 } = mount(SendspinCard)
+  await flush()
+  assert.ok(!text(root2).includes('online audio gateways detected'), '1 loopback + 1 remote must not trigger false-positive multi-gateway warning')
+  app2.unmount()
+  assert.equal((globalThis as any).__polls.size, 0, 'second SendspinCard mount must clear all poll timers on unmount')
+
+  locale.value = 'zh'
+}
+console.log('UI-01..11: mounted Vue lifecycle, HTTP, drafts, readback, traces, follow-up, story/joke, learning, acoustics, UI/UX simplification, services alignment and Sendspin card checks passed')
