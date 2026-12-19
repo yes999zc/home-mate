@@ -2,9 +2,10 @@
 //!
 //! `FakeMusic` is a REAL protocol partner, not a stub: a Subsonic endpoint
 //! (`search3`/`getRandomSongs`/`stream`, salted-token auth actually checked)
-//! and a Personal Services endpoint (`/v1/search`, `/v1/stream/<id>`,
-//! `X-Internal-Token` actually checked). It counts every request, which is the
-//! only honest way to assert "prefer_local did not touch online" (MU-5).
+//! and a `music-svc/v1` endpoint (`/v1/search`, `/v1/stream/<id>`,
+//! `Authorization: Bearer` actually checked, with optional keyless LAN mode).
+//! It counts every request, which is the only honest way to assert
+//! "prefer_local did not touch online" (MU-5).
 //!
 //! `FakeDevice` speaks the device protocol over a socket and confirms streamed
 //! plays, so `music.play` reaches `device_confirmed` the same way it does on
@@ -36,16 +37,75 @@ pub fn catalogue() -> Vec<(&'static str, &'static str, &'static str)> {
     ]
 }
 
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub enum FakeHealthMode {
+    /// `GET /health` -> 200 OK `{"status":"ok","protocol":"music-svc/v1"}`.
+    OkStatus,
+    /// `GET /health` -> 200 OK `{"ok":true}` (legacy format).
+    LegacyOkBool,
+    /// `GET /health` -> 404 Not Found; `GET /v1/health` -> 200 OK `{"status":"ok"}`.
+    FallbackV1Health,
+    /// `GET /health` -> 401 structured JSON; `GET /v1/health` -> 200 OK (must NOT be called).
+    Health401Structured,
+    /// `GET /health` -> 403 structured JSON; `GET /v1/health` -> 200 OK (must NOT be called).
+    Health403Structured,
+    /// `GET /health` -> 500 structured JSON; `GET /v1/health` -> 200 OK (must NOT be called).
+    Health500Structured,
+    /// `GET /health` -> 302 redirect to `/v1/health` (must NOT be treated as ok).
+    Health302Redirect,
+    /// `GET /health` -> 200 OK JSON body exceeding 8 KiB (must fail bounded read).
+    HealthOversized200,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub enum FakeOnlineStreamMode {
+    /// Normal WAV; honors `Range: bytes=0-4095` with `206 Partial Content`.
+    NormalWav,
+    /// Returns `206 Partial Content` with explicit `Content-Type` and bytes.
+    PartialBytes {
+        content_type: &'static str,
+        body: Vec<u8>,
+    },
+    /// Ignores `Range` and streams `total_bytes` (`> 1 MiB`) of `200 OK` `audio/mpeg` starting with `ID3`.
+    Large200IgnoreRange { total_bytes: usize },
+    /// Returns `200 OK` with optional `Content-Type` and arbitrary bytes.
+    Raw200 {
+        content_type: Option<&'static str>,
+        body: Vec<u8>,
+    },
+    /// Returns an HTTP redirect (`status`) to `location`.
+    Redirect { status: u16, location: String },
+    /// Sleeps `delay` before replying with WAV (for timeout tests).
+    SlowDelay(std::time::Duration),
+    /// Returns a non-2xx structured JSON error.
+    StructuredError {
+        status: u16,
+        content_type: &'static str,
+        body: String,
+    },
+}
+
 pub struct FakeMusic {
     pub base: String,
     /// Every request, in order: `search3:<q>`, `random`, `stream:<id>`,
-    /// `online_search:<q>`, `online_stream:<id>`. The auth-checked ones only
-    /// appear when the credentials were right.
+    /// `health`, `v1_health`, `online_search:<q>`, `online_stream:<id>`.
     pub hits: Arc<Mutex<Vec<String>>>,
     /// Force a stream to fail (500) for a given id — the honest-failure path.
     pub fail_stream: Arc<Mutex<Option<String>>>,
     pub duration_secs: Arc<std::sync::atomic::AtomicU64>,
     pub stream_gate: Arc<Mutex<Option<tokio::sync::watch::Receiver<bool>>>>,
+    /// When true, online routes expect keyless LAN calls (no `Authorization`
+    /// header). When false (default), they require `Authorization: Bearer <ONLINE_TOKEN>`.
+    pub allow_keyless_online: Arc<std::sync::atomic::AtomicBool>,
+    /// Set to true if any online request sent the legacy `X-Internal-Token` header.
+    pub saw_legacy_internal_token: Arc<std::sync::atomic::AtomicBool>,
+    pub health_mode: Arc<Mutex<FakeHealthMode>>,
+    pub online_search_empty: Arc<std::sync::atomic::AtomicBool>,
+    pub online_stream_mode: Arc<Mutex<FakeOnlineStreamMode>>,
+    pub library_delay: Arc<Mutex<Option<std::time::Duration>>>,
+    pub online_delay: Arc<Mutex<Option<std::time::Duration>>>,
 }
 
 impl FakeMusic {
@@ -103,6 +163,29 @@ pub async fn spawn_fake_music() -> FakeMusic {
         fail_stream: Arc<Mutex<Option<String>>>,
         duration_secs: Arc<std::sync::atomic::AtomicU64>,
         stream_gate: Arc<Mutex<Option<tokio::sync::watch::Receiver<bool>>>>,
+        allow_keyless_online: Arc<std::sync::atomic::AtomicBool>,
+        saw_legacy_internal_token: Arc<std::sync::atomic::AtomicBool>,
+        health_mode: Arc<Mutex<FakeHealthMode>>,
+        online_search_empty: Arc<std::sync::atomic::AtomicBool>,
+        online_stream_mode: Arc<Mutex<FakeOnlineStreamMode>>,
+        library_delay: Arc<Mutex<Option<std::time::Duration>>>,
+        online_delay: Arc<Mutex<Option<std::time::Duration>>>,
+    }
+
+    fn check_online_auth(s: &S, headers: &HeaderMap) -> bool {
+        if headers.contains_key("x-internal-token") {
+            s.saw_legacy_internal_token
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let auth = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if s.allow_keyless_online
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return auth.is_none();
+        }
+        auth == Some(&format!("Bearer {ONLINE_TOKEN}"))
     }
 
     async fn record(s: &S, hit: String) {
@@ -124,6 +207,10 @@ pub async fn spawn_fake_music() -> FakeMusic {
             .trim_start_matches("/rest/")
             .trim_end_matches(".view")
             .to_string();
+        let delay = *s.library_delay.lock().unwrap();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
         // Real Subsonic auth: t == md5(secret + s), and the user matches.
         let ok_auth = q.get("u").map(|u| u == "demo").unwrap_or(false)
             && match (q.get("t"), q.get("s")) {
@@ -205,21 +292,114 @@ pub async fn spawn_fake_music() -> FakeMusic {
             .into_response()
     }
 
+    async fn online_health(
+        State(s): State<S>,
+        uri: axum::http::Uri,
+        headers: HeaderMap,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let is_v1 = uri.path() == "/v1/health";
+        record(&s, if is_v1 { "v1_health" } else { "health" }.into()).await;
+        let delay = *s.online_delay.lock().unwrap();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
+        if !check_online_auth(&s, &headers) {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(json!({
+                    "error": {
+                        "code": "UNAUTHORIZED",
+                        "message": "bad token",
+                        "retryable": false
+                    }
+                })),
+            )
+                .into_response();
+        }
+        let mode = s.health_mode.lock().unwrap().clone();
+        if is_v1 {
+            return axum::Json(json!({
+                "status": "ok",
+                "protocol": "music-svc/v1",
+                "formats": ["mp3", "flac", "wav", "m4a-aac"]
+            }))
+            .into_response();
+        }
+        match mode {
+            FakeHealthMode::OkStatus => axum::Json(json!({
+                "status": "ok",
+                "protocol": "music-svc/v1",
+                "formats": ["mp3", "flac", "wav", "m4a-aac"]
+            }))
+            .into_response(),
+            FakeHealthMode::LegacyOkBool => axum::Json(json!({ "ok": true })).into_response(),
+            FakeHealthMode::FallbackV1Health => {
+                (axum::http::StatusCode::NOT_FOUND, "not found").into_response()
+            }
+            FakeHealthMode::Health401Structured => (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(json!({
+                    "error": {
+                        "code": "UNAUTHORIZED",
+                        "message": "invalid bearer token on /health",
+                        "retryable": true
+                    }
+                })),
+            )
+                .into_response(),
+            FakeHealthMode::Health403Structured => (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::Json(json!({
+                    "error": {
+                        "code": "GEO_BLOCKED",
+                        "message": "region restricted on /health",
+                        "retryable": true
+                    }
+                })),
+            )
+                .into_response(),
+            FakeHealthMode::Health500Structured => (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({
+                    "error": {
+                        "code": "UPSTREAM_ERROR",
+                        "message": "backend unavailable",
+                        "retryable": true
+                    }
+                })),
+            )
+                .into_response(),
+            FakeHealthMode::Health302Redirect => (
+                axum::http::StatusCode::FOUND,
+                [(axum::http::header::LOCATION, "/v1/health")],
+            )
+                .into_response(),
+            FakeHealthMode::HealthOversized200 => (
+                axum::http::StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                format!(r#"{{"status":"ok","pad":"{}"}}"#, "x".repeat(12 * 1024)),
+            )
+                .into_response(),
+        }
+    }
+
     async fn online_search(
         State(s): State<S>,
         Query(q): Query<std::collections::HashMap<String, String>>,
         headers: HeaderMap,
     ) -> axum::response::Response {
         use axum::response::IntoResponse;
-        if headers
-            .get("x-internal-token")
-            .and_then(|v| v.to_str().ok())
-            != Some(ONLINE_TOKEN)
-        {
+        if !check_online_auth(&s, &headers) {
             return (axum::http::StatusCode::UNAUTHORIZED, "bad token").into_response();
         }
         let query = q.get("q").cloned().unwrap_or_default();
         record(&s, format!("online_search:{query}")).await;
+        if s.online_search_empty
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return axum::Json(json!({ "query": query, "results": [] })).into_response();
+        }
         // A catalogue search service answers ANY query with its best matches
         // (that is what makes "online" the fallback for an unknown title).
         let rows: Vec<Value> = catalogue()
@@ -240,38 +420,139 @@ pub async fn spawn_fake_music() -> FakeMusic {
         headers: HeaderMap,
     ) -> axum::response::Response {
         use axum::response::IntoResponse;
-        if headers
-            .get("x-internal-token")
-            .and_then(|v| v.to_str().ok())
-            != Some(ONLINE_TOKEN)
-        {
+        if !check_online_auth(&s, &headers) {
             return (axum::http::StatusCode::UNAUTHORIZED, "bad token").into_response();
         }
         record(&s, format!("online_stream:{id}")).await;
-        (
-            [(axum::http::header::CONTENT_TYPE, "audio/wav")],
-            wav_bytes(
-                440.0,
-                s.duration_secs.load(std::sync::atomic::Ordering::SeqCst),
-            ),
-        )
-            .into_response()
+        let mode = s.online_stream_mode.lock().unwrap().clone();
+        match mode {
+            FakeOnlineStreamMode::NormalWav => {
+                let full = wav_bytes(
+                    440.0,
+                    s.duration_secs.load(std::sync::atomic::Ordering::SeqCst),
+                );
+                if headers
+                    .get(axum::http::header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|r| r.starts_with("bytes=0-"))
+                {
+                    let end = full.len().min(4096);
+                    return (
+                        axum::http::StatusCode::PARTIAL_CONTENT,
+                        [
+                            (axum::http::header::CONTENT_TYPE, "audio/wav".to_string()),
+                            (axum::http::header::ACCEPT_RANGES, "bytes".to_string()),
+                            (
+                                axum::http::header::CONTENT_RANGE,
+                                format!("bytes 0-{}/{}", end.saturating_sub(1), full.len()),
+                            ),
+                        ],
+                        full[..end].to_vec(),
+                    )
+                        .into_response();
+                }
+                ([(axum::http::header::CONTENT_TYPE, "audio/wav")], full).into_response()
+            }
+            FakeOnlineStreamMode::PartialBytes { content_type, body } => (
+                axum::http::StatusCode::PARTIAL_CONTENT,
+                [(axum::http::header::CONTENT_TYPE, content_type)],
+                body,
+            )
+                .into_response(),
+            FakeOnlineStreamMode::Large200IgnoreRange { total_bytes } => {
+                let chunk_size = 8192usize;
+                let count = total_bytes.div_ceil(chunk_size);
+                let stream = futures::stream::iter((0..count).map(move |idx| {
+                    let mut buf = vec![0x55u8; chunk_size];
+                    if idx == 0 {
+                        buf[0..3].copy_from_slice(b"ID3");
+                    }
+                    Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(buf))
+                }));
+                (
+                    axum::http::StatusCode::OK,
+                    [
+                        (axum::http::header::CONTENT_TYPE, "audio/mpeg".to_string()),
+                        (
+                            axum::http::header::CONTENT_LENGTH,
+                            (count * chunk_size).to_string(),
+                        ),
+                    ],
+                    axum::body::Body::from_stream(stream),
+                )
+                    .into_response()
+            }
+            FakeOnlineStreamMode::Raw200 { content_type, body } => {
+                let mut resp = body.into_response();
+                resp.headers_mut().remove(axum::http::header::CONTENT_TYPE);
+                if let Some(ct) = content_type {
+                    resp.headers_mut().insert(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static(ct),
+                    );
+                }
+                resp
+            }
+            FakeOnlineStreamMode::Redirect { status, location } => {
+                let code = axum::http::StatusCode::from_u16(status)
+                    .unwrap_or(axum::http::StatusCode::FOUND);
+                (code, [(axum::http::header::LOCATION, location)]).into_response()
+            }
+            FakeOnlineStreamMode::SlowDelay(delay) => {
+                tokio::time::sleep(delay).await;
+                (
+                    [(axum::http::header::CONTENT_TYPE, "audio/wav")],
+                    wav_bytes(440.0, 1),
+                )
+                    .into_response()
+            }
+            FakeOnlineStreamMode::StructuredError {
+                status,
+                content_type,
+                body,
+            } => {
+                let code = axum::http::StatusCode::from_u16(status)
+                    .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+                (
+                    code,
+                    [(axum::http::header::CONTENT_TYPE, content_type)],
+                    body,
+                )
+                    .into_response()
+            }
+        }
     }
 
     let hits = Arc::new(Mutex::new(Vec::new()));
     let fail_stream = Arc::new(Mutex::new(None));
     let stream_gate = Arc::new(Mutex::new(None));
     let duration_secs = Arc::new(std::sync::atomic::AtomicU64::new(3));
+    let allow_keyless_online = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_legacy_internal_token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let health_mode = Arc::new(Mutex::new(FakeHealthMode::OkStatus));
+    let online_search_empty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let online_stream_mode = Arc::new(Mutex::new(FakeOnlineStreamMode::NormalWav));
+    let library_delay = Arc::new(Mutex::new(None));
+    let online_delay = Arc::new(Mutex::new(None));
     let state = S {
         duration_secs: duration_secs.clone(),
         hits: hits.clone(),
         fail_stream: fail_stream.clone(),
         stream_gate: stream_gate.clone(),
+        allow_keyless_online: allow_keyless_online.clone(),
+        saw_legacy_internal_token: saw_legacy_internal_token.clone(),
+        health_mode: health_mode.clone(),
+        online_search_empty: online_search_empty.clone(),
+        online_stream_mode: online_stream_mode.clone(),
+        library_delay: library_delay.clone(),
+        online_delay: online_delay.clone(),
     };
     let app = axum::Router::new()
         .route("/rest/search3.view", get(subsonic))
         .route("/rest/getRandomSongs.view", get(subsonic))
         .route("/rest/stream.view", get(subsonic))
+        .route("/health", get(online_health))
+        .route("/v1/health", get(online_health))
         .route("/v1/search", get(online_search))
         .route("/v1/stream/{id}", get(online_stream))
         .with_state(state);
@@ -286,6 +567,13 @@ pub async fn spawn_fake_music() -> FakeMusic {
         hits,
         fail_stream,
         stream_gate,
+        allow_keyless_online,
+        saw_legacy_internal_token,
+        health_mode,
+        online_search_empty,
+        online_stream_mode,
+        library_delay,
+        online_delay,
     }
 }
 

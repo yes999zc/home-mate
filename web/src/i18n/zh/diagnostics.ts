@@ -184,6 +184,8 @@ export default {
   evAssistantState: '灯光状态',
   evTtsPlayed: '已提交播放',
   evPlayStage: '播放回执',
+  evMusicStreamOpen: '音频流打开',
+  evMusicStreamRejected: '音频流拒绝',
   evBargeIn: '打断',
   evTurnEnd: '轮结束',
   evVolume: '音量',

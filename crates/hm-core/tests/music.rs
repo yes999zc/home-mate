@@ -801,3 +801,652 @@ async fn direct_music_credentials_config_and_history_commit_together() {
     assert_eq!(probe["library"]["ok"], false);
     assert_eq!(probe["online"]["ok"], true);
 }
+
+#[tokio::test]
+async fn clearing_music_sources_deletes_stale_secrets_and_normalizes_blank_endpoints() {
+    let (state, fake) = app().await;
+    let api = hm_core::api::router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let client = reqwest::Client::new();
+    let put = || client.put(format!("{base}/api/v0/config/services/music"));
+
+    // Seed both library and online with secrets.
+    let seeded = api_response(put().json(&json!({
+        "enabled": true,
+        "prefer_local": true,
+        "library": { "endpoint": fake.base, "user": "demo", "secret": common::LIB_SECRET },
+        "online": { "endpoint": fake.base, "user": "ns", "secret": common::ONLINE_TOKEN },
+    })))
+    .await;
+    assert_eq!(seeded["library"]["secret_set"], true);
+    assert_eq!(seeded["online"]["secret_set"], true);
+
+    // 1. Explicit `online: null` clears online config AND deletes `music.online.secret`.
+    let cleared_null = api_response(put().json(&json!({
+        "enabled": true,
+        "prefer_local": true,
+        "library": { "endpoint": fake.base, "user": "demo" },
+        "online": null,
+        "revision": seeded["revision"],
+    })))
+    .await;
+    assert!(cleared_null["online"].is_null());
+    assert_eq!(cleared_null["library"]["secret_set"], true);
+    assert_eq!(
+        state
+            .store
+            .secret_get(hm_core::config::MUSIC_ONLINE_SECRET)
+            .unwrap(),
+        None,
+        "online: null must delete music.online.secret"
+    );
+
+    // Re-adding a keyless online endpoint must NOT inherit the old secret.
+    fake.allow_keyless_online
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let readded = api_response(put().json(&json!({
+        "enabled": true,
+        "prefer_local": true,
+        "library": { "endpoint": fake.base, "user": "demo" },
+        "online": { "endpoint": fake.base },
+        "revision": cleared_null["revision"],
+    })))
+    .await;
+    assert_eq!(readded["online"]["secret_set"], false);
+    let probe =
+        api_response(client.post(format!("{base}/api/v0/config/services/music/test"))).await;
+    assert_eq!(probe["online"]["ok"], true, "{probe}");
+    assert!(
+        !fake
+            .saw_legacy_internal_token
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "X-Internal-Token must not be sent"
+    );
+
+    // 2. Omitted `online` and whitespace-only `{endpoint: "   "}` both clear config & secret.
+    let reseeded = api_response(put().json(&json!({
+        "enabled": true,
+        "library": { "endpoint": fake.base, "user": "demo", "secret": common::LIB_SECRET },
+        "online": { "endpoint": fake.base, "secret": common::ONLINE_TOKEN },
+        "revision": readded["revision"],
+    })))
+    .await;
+    assert_eq!(reseeded["online"]["secret_set"], true);
+    let omitted = api_response(put().json(&json!({
+        "enabled": true,
+        "library": { "endpoint": fake.base, "user": "demo" },
+        "revision": reseeded["revision"],
+    })))
+    .await;
+    assert!(omitted["online"].is_null());
+    assert_eq!(
+        state
+            .store
+            .secret_get(hm_core::config::MUSIC_ONLINE_SECRET)
+            .unwrap(),
+        None,
+        "omitted online must delete music.online.secret"
+    );
+
+    let reseeded2 = api_response(put().json(&json!({
+        "enabled": true,
+        "library": { "endpoint": fake.base, "user": "demo", "secret": common::LIB_SECRET },
+        "online": { "endpoint": fake.base, "secret": common::ONLINE_TOKEN },
+        "revision": omitted["revision"],
+    })))
+    .await;
+    let blank_ep = api_response(put().json(&json!({
+        "enabled": true,
+        "library": { "endpoint": "   ", "user": "demo" },
+        "online": { "endpoint": "   ", "user": "ns" },
+        "revision": reseeded2["revision"],
+    })))
+    .await;
+    assert!(blank_ep["library"].is_null());
+    assert!(blank_ep["online"].is_null());
+    assert_eq!(
+        state
+            .store
+            .secret_get(hm_core::config::MUSIC_LIBRARY_SECRET)
+            .unwrap(),
+        None,
+        "blank library endpoint must delete music.library.secret"
+    );
+    assert_eq!(
+        state
+            .store
+            .secret_get(hm_core::config::MUSIC_ONLINE_SECRET)
+            .unwrap(),
+        None,
+        "blank online endpoint must delete music.online.secret"
+    );
+
+    // 3. Explicit `{endpoint, secret: ""}` keeps endpoint and clears secret.
+    let with_sec = api_response(put().json(&json!({
+        "enabled": true,
+        "library": { "endpoint": fake.base, "user": "demo", "secret": common::LIB_SECRET },
+        "online": { "endpoint": fake.base, "secret": common::ONLINE_TOKEN },
+        "revision": blank_ep["revision"],
+    })))
+    .await;
+    let secret_cleared = api_response(put().json(&json!({
+        "enabled": true,
+        "library": { "endpoint": fake.base, "user": "demo", "secret": "" },
+        "online": { "endpoint": fake.base, "secret": "" },
+        "revision": with_sec["revision"],
+    })))
+    .await;
+    assert_eq!(secret_cleared["library"]["endpoint"], fake.base);
+    assert_eq!(secret_cleared["library"]["secret_set"], false);
+    assert_eq!(secret_cleared["online"]["endpoint"], fake.base);
+    assert_eq!(secret_cleared["online"]["secret_set"], false);
+
+    // 4. `POST /api/v0/config/import` with `online: null` / `library: null` also clears secrets.
+    let _ = api_response(put().json(&json!({
+        "enabled": true,
+        "library": { "endpoint": fake.base, "user": "demo", "secret": common::LIB_SECRET },
+        "online": { "endpoint": fake.base, "secret": common::ONLINE_TOKEN },
+        "revision": secret_cleared["revision"],
+    })))
+    .await;
+    let imported = api_response(
+        client
+            .post(format!("{base}/api/v0/config/import"))
+            .json(&json!({
+                "format": "home-mate-config",
+                "version": 1,
+                "music": { "enabled": false, "prefer_local": true, "library": null, "online": null }
+            })),
+    )
+    .await;
+    assert_eq!(imported["state"], "applied");
+    assert_eq!(
+        state
+            .store
+            .secret_get(hm_core::config::MUSIC_LIBRARY_SECRET)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        state
+            .store
+            .secret_get(hm_core::config::MUSIC_ONLINE_SECRET)
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn online_music_uses_bearer_auth_and_supports_keyless_lan() {
+    let (state, fake) = app().await;
+    let api = hm_core::api::router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let client = reqwest::Client::new();
+
+    // 1. Authenticated Bearer mode: works on probe + search, never sends X-Internal-Token.
+    let saved = api_response(
+        client
+            .put(format!("{base}/api/v0/config/services/music"))
+            .json(&json!({
+                "enabled": true,
+                "prefer_local": true,
+                "online": { "endpoint": fake.base, "secret": common::ONLINE_TOKEN },
+            })),
+    )
+    .await;
+    let probe =
+        api_response(client.post(format!("{base}/api/v0/config/services/music/test"))).await;
+    assert_eq!(probe["ok"], true, "{probe}");
+    assert_eq!(probe["online"]["ok"], true);
+    let r = state
+        .registry
+        .call("music.search", json!({ "query": "夜曲" }), &ctx("T-bearer"))
+        .await;
+    assert_eq!(r.status, ToolStatus::Completed);
+    assert_eq!(r.result.unwrap()["online_used"], true);
+    assert!(
+        !fake
+            .saw_legacy_internal_token
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "online music must send Authorization: Bearer, never X-Internal-Token"
+    );
+
+    // 2. Keyless LAN mode: clearing secret still keeps online configured and working
+    //    across probe, search, AND end-to-end `music.play` (`open_stream`) with zero auth headers.
+    let gw_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = gw_probe.local_addr().unwrap();
+    drop(gw_probe);
+    let hub = state.hub.clone();
+    tokio::spawn(async move {
+        let _ = hub.listen(gw_addr).await;
+    });
+    let _dev = common::spawn_fake_device(gw_addr.port()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while state.hub.primary_audio_out().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fake device registered");
+
+    fake.allow_keyless_online
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let keyless = api_response(
+        client
+            .put(format!("{base}/api/v0/config/services/music"))
+            .json(&json!({
+                "enabled": true,
+                "prefer_local": true,
+                "online": { "endpoint": fake.base, "secret": "" },
+                "revision": saved["revision"],
+            })),
+    )
+    .await;
+    assert_eq!(keyless["online"]["secret_set"], false);
+    let probe =
+        api_response(client.post(format!("{base}/api/v0/config/services/music/test"))).await;
+    assert_eq!(probe["ok"], true, "keyless LAN probe must pass: {probe}");
+    let r = state
+        .registry
+        .call(
+            "music.search",
+            json!({ "query": "夜曲", "source": "online" }),
+            &ctx("T-keyless"),
+        )
+        .await;
+    assert_eq!(r.status, ToolStatus::Completed);
+    let val = r.result.unwrap();
+    assert_eq!(val["online_configured"], true);
+    assert_eq!(val["online_used"], true);
+    let track_id = val["tracks"][0]["id"].as_str().unwrap().to_string();
+    let play = state
+        .registry
+        .call(
+            "music.play",
+            json!({ "source": "online", "id": track_id }),
+            &ctx("T-keyless"),
+        )
+        .await;
+    assert_eq!(
+        play.status,
+        ToolStatus::Completed,
+        "keyless LAN music.play must succeed end-to-end: {play:?}"
+    );
+    assert!(
+        fake.count("online_stream:") >= 1,
+        "keyless LAN music.play must reach /v1/stream/{{id}} without Authorization header"
+    );
+
+    // 3. Whitespace-only token clears the stored secret (`secret_set: false`) and
+    //    never emits a malformed `Authorization: Bearer ` header.
+    let ws_cleared = api_response(
+        client
+            .put(format!("{base}/api/v0/config/services/music"))
+            .json(&json!({
+                "enabled": true,
+                "prefer_local": true,
+                "online": { "endpoint": fake.base, "secret": "   " },
+                "revision": keyless["revision"],
+            })),
+    )
+    .await;
+    assert_eq!(
+        ws_cleared["online"]["secret_set"], false,
+        "whitespace-only token must clear secret_set"
+    );
+    assert_eq!(
+        state
+            .store
+            .secret_get(hm_core::config::MUSIC_ONLINE_SECRET)
+            .unwrap(),
+        None,
+        "whitespace-only token must delete music.online.secret"
+    );
+    // FakeMusic in allow_keyless_online mode rejects requests that carry ANY Authorization header.
+    let probe =
+        api_response(client.post(format!("{base}/api/v0/config/services/music/test"))).await;
+    assert_eq!(
+        probe["online"]["ok"], true,
+        "whitespace-only token must not send an Authorization header: {probe}"
+    );
+}
+
+#[tokio::test]
+async fn changing_music_endpoint_origin_clears_stale_secret_when_omitted() {
+    let (state, fake) = app().await;
+    let fake2 = common::spawn_fake_music().await;
+    let api = hm_core::api::router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let client = reqwest::Client::new();
+    let put = || client.put(format!("{base}/api/v0/config/services/music"));
+
+    // Seed both sources with secrets.
+    let seeded = api_response(put().json(&json!({
+        "enabled": true,
+        "library": { "endpoint": "http://nas.local/music", "user": "demo", "secret": common::LIB_SECRET },
+        "online": { "endpoint": "https://music.lan/api", "user": "ns", "secret": common::ONLINE_TOKEN },
+    })))
+    .await;
+    assert_eq!(seeded["library"]["secret_set"], true);
+    assert_eq!(seeded["online"]["secret_set"], true);
+
+    // 1. Same origin (default port :80 / :443 normalization + path change) preserves omitted secrets.
+    let same_origin = api_response(put().json(&json!({
+        "enabled": true,
+        "library": { "endpoint": "http://NAS.LOCAL.:80/v2", "user": "demo" },
+        "online": { "endpoint": "https://MUSIC.LAN:443/v2", "user": "ns" },
+        "revision": seeded["revision"],
+    })))
+    .await;
+    assert_eq!(same_origin["library"]["secret_set"], true);
+    assert_eq!(same_origin["online"]["secret_set"], true);
+
+    // 2. Scheme change (`http` -> `https`) with omitted secret clears stale secret.
+    let diff_scheme = api_response(put().json(&json!({
+        "enabled": true,
+        "library": { "endpoint": "https://nas.local/v2", "user": "demo" },
+        "online": { "endpoint": "http://music.lan/v2", "user": "ns" },
+        "revision": same_origin["revision"],
+    })))
+    .await;
+    assert_eq!(diff_scheme["library"]["secret_set"], false);
+    assert_eq!(diff_scheme["online"]["secret_set"], false);
+    assert_eq!(
+        state
+            .store
+            .secret_get(hm_core::config::MUSIC_LIBRARY_SECRET)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        state
+            .store
+            .secret_get(hm_core::config::MUSIC_ONLINE_SECRET)
+            .unwrap(),
+        None
+    );
+
+    // 3. Re-seed on `fake.base`, then switch port (`fake2.base`) with omitted secret -> clears secret.
+    let on_fake1 = api_response(put().json(&json!({
+        "enabled": true,
+        "library": { "endpoint": fake.base, "user": "demo", "secret": common::LIB_SECRET },
+        "online": { "endpoint": fake.base, "secret": common::ONLINE_TOKEN },
+        "revision": diff_scheme["revision"],
+    })))
+    .await;
+    assert_eq!(on_fake1["library"]["secret_set"], true);
+    assert_eq!(on_fake1["online"]["secret_set"], true);
+    let on_fake2_omitted = api_response(put().json(&json!({
+        "enabled": true,
+        "library": { "endpoint": fake2.base, "user": "demo" },
+        "online": { "endpoint": fake2.base },
+        "revision": on_fake1["revision"],
+    })))
+    .await;
+    assert_eq!(on_fake2_omitted["library"]["secret_set"], false);
+    assert_eq!(on_fake2_omitted["online"]["secret_set"], false);
+
+    // 4. Switching origin WITH a newly provided secret stores the new secret;
+    //    whitespace-only library secret clears it instead of storing spaces.
+    let on_fake1_new_secret = api_response(put().json(&json!({
+        "enabled": true,
+        "library": { "endpoint": fake.base, "user": "demo", "secret": "new-lib-pass" },
+        "online": { "endpoint": fake.base, "secret": "new-online-tok" },
+        "revision": on_fake2_omitted["revision"],
+    })))
+    .await;
+    assert_eq!(on_fake1_new_secret["library"]["secret_set"], true);
+    assert_eq!(on_fake1_new_secret["online"]["secret_set"], true);
+    let ws_lib = api_response(put().json(&json!({
+        "enabled": true,
+        "library": { "endpoint": fake.base, "user": "demo", "secret": "   " },
+        "online": { "endpoint": fake.base },
+        "revision": on_fake1_new_secret["revision"],
+    })))
+    .await;
+    assert_eq!(ws_lib["library"]["secret_set"], false);
+    assert_eq!(ws_lib["online"]["secret_set"], true);
+    assert_eq!(
+        state
+            .store
+            .secret_get(hm_core::config::MUSIC_LIBRARY_SECRET)
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn online_music_accepts_opaque_ids_percent_encodes_stream_path_and_rejects_invalid_ids() {
+    use axum::http::{HeaderMap, StatusCode, Uri};
+    use axum::routing::get;
+    use std::sync::Mutex;
+
+    // Minimal valid 24 kHz mono WAV (~0.1 s) for end-to-end Symphonia decode.
+    fn tiny_wav() -> Vec<u8> {
+        let rate = 24_000u32;
+        let samples = 2_400usize;
+        let data_len = (samples * 2) as u32;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..samples {
+            let s = ((440.0 * i as f32 * 2.0 * std::f32::consts::PI / rate as f32).sin() * 4000.0)
+                as i16;
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    let seen_uris: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen_uris.clone();
+    let max_valid_id = "k".repeat(160);
+    let max_valid_id_clone = max_valid_id.clone();
+
+    let svc_app = axum::Router::new()
+        .route(
+            "/v1/search",
+            get(
+                move |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >,
+                      headers: HeaderMap| {
+                    let long_valid = max_valid_id_clone.clone();
+                    async move {
+                        if headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            != Some("Bearer opaque-tok")
+                        {
+                            return (StatusCode::UNAUTHORIZED, axum::Json(json!({})))
+                                .into_response();
+                        }
+                        use axum::response::IntoResponse;
+                        let results = if q.get("q").map(String::as_str) == Some("badonly") {
+                            json!([
+                                { "id": "a\\b", "title": "Bad Backslash", "artist": "X" },
+                                { "id": "a?b", "title": "Bad Query", "artist": "X" },
+                                { "id": "a#b", "title": "Bad Frag", "artist": "X" },
+                                { "id": "a b", "title": "Bad Space", "artist": "X" },
+                                { "id": "a\u{007f}b", "title": "Bad DEL", "artist": "X" },
+                                { "id": "a\u{0085}b", "title": "Bad NEL", "artist": "X" },
+                                { "id": "a\u{2003}b", "title": "Bad UnicodeSpace", "artist": "X" },
+                                { "id": "x".repeat(161), "title": "Bad TooLong", "artist": "X" }
+                            ])
+                        } else {
+                            json!([
+                                { "id": "trk:abc-01", "title": "Track Colon", "artist": "A" },
+                                { "id": "曲目-01", "title": "Track UTF8", "artist": "C" },
+                                { "id": long_valid, "title": "Track 160", "artist": "D" },
+                                { "id": "trk%2F01", "title": "Bad Percent", "artist": "X" },
+                                { "id": ".", "title": "Bad Dot", "artist": "X" },
+                                { "id": "..", "title": "Bad DotDot", "artist": "X" },
+                                { "id": "a..b", "title": "Bad Traversal", "artist": "X" },
+                                { "id": "a/b", "title": "Bad Slash", "artist": "X" }
+                            ])
+                        };
+                        axum::Json(json!({ "results": results })).into_response()
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1/stream/{id}",
+            get(move |uri: Uri, headers: HeaderMap| {
+                let seen = seen_clone.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    if headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        != Some("Bearer opaque-tok")
+                    {
+                        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+                    }
+                    seen.lock().unwrap().push(uri.to_string());
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "audio/wav")],
+                        tiny_wav(),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+    let svc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let svc_base = format!("http://{}", svc_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(svc_listener, svc_app).await;
+    });
+
+    let (state, _fake) = app().await;
+    state
+        .config
+        .save_music(
+            hm_core::config::MusicConfig {
+                enabled: true,
+                prefer_local: true,
+                library: None,
+                online: Some(hm_core::config::MusicConnection {
+                    endpoint: svc_base.clone(),
+                    user: String::new(),
+                }),
+            },
+            None,
+            Some("opaque-tok"),
+            "test",
+        )
+        .unwrap();
+
+    // Connect a fake device so `music.play` completes end-to-end.
+    let gw_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = gw_probe.local_addr().unwrap();
+    drop(gw_probe);
+    let hub = state.hub.clone();
+    tokio::spawn(async move {
+        let _ = hub.listen(gw_addr).await;
+    });
+    let _dev = common::spawn_fake_device(gw_addr.port()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while state.hub.primary_audio_out().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fake device registered");
+
+    // 1. Search returns ONLY the 3 valid opaque IDs (all 13 invalid IDs including raw `%` dropped).
+    let search = state
+        .registry
+        .call(
+            "music.search",
+            json!({ "query": "opaque", "source": "online", "limit": 8 }),
+            &ctx("T-opaque"),
+        )
+        .await;
+    assert_eq!(search.status, ToolStatus::Completed);
+    let tracks = search.result.unwrap()["tracks"].as_array().unwrap().clone();
+    let ids: Vec<&str> = tracks.iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["trk:abc-01", "曲目-01", max_valid_id.as_str()]);
+    let bad_only = state
+        .registry
+        .call(
+            "music.search",
+            json!({ "query": "badonly", "source": "online", "limit": 8 }),
+            &ctx("T-opaque-bad"),
+        )
+        .await;
+    assert_eq!(bad_only.status, ToolStatus::Completed);
+    assert!(
+        bad_only.result.unwrap()["tracks"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "every invalid opaque ID must be filtered out"
+    );
+
+    // 2. Playing opaque IDs encodes UTF-8 bytes as single path segments while keeping `:`.
+    for (id, expected_uri) in [
+        ("trk:abc-01", "/v1/stream/trk:abc-01?max_br=192"),
+        ("曲目-01", "/v1/stream/%E6%9B%B2%E7%9B%AE-01?max_br=192"),
+    ] {
+        let play = state
+            .registry
+            .call(
+                "music.play",
+                json!({ "source": "online", "id": id }),
+                &ctx("T-opaque"),
+            )
+            .await;
+        assert_eq!(play.status, ToolStatus::Completed, "play {id}: {play:?}");
+        assert_eq!(
+            seen_uris.lock().unwrap().last().map(String::as_str),
+            Some(expected_uri)
+        );
+    }
+
+    // 3. Defense-in-depth: invalid IDs (traversal or raw `%`) injected directly into
+    //    candidates must be refused inside `open_stream` before issuing any HTTP request.
+    let before = seen_uris.lock().unwrap().len();
+    for bad_id in ["../etc/passwd", "trk%2F01"] {
+        state.music.remember_candidates(
+            "T-bad-id",
+            &[hm_core::tool::music::Track {
+                source: hm_core::tool::music::Source::Online,
+                id: bad_id.into(),
+                title: "Bad".into(),
+                artist: String::new(),
+                binding: format!("{svc_base}|"),
+            }],
+        );
+        let bad_play = state
+            .registry
+            .call(
+                "music.play",
+                json!({ "source": "online", "id": bad_id }),
+                &ctx("T-bad-id"),
+            )
+            .await;
+        assert_eq!(bad_play.status, ToolStatus::Failed);
+        assert_eq!(bad_play.error.unwrap().code, "MUSIC_RESPONSE");
+    }
+    assert_eq!(
+        seen_uris.lock().unwrap().len(),
+        before,
+        "invalid ID must never hit the network"
+    );
+}

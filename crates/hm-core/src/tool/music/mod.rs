@@ -6,8 +6,9 @@
 //! - `library` — Subsonic/OpenSubsonic (Navidrome on the NAS): `search3` /
 //!   `getRandomSongs` to search, `stream` to fetch. Auth is the Subsonic
 //!   salted-token form `u/t/md5(secret+salt)/s` (verified against A).
-//! - `online` — Personal Services: `GET /v1/search?q=` and
-//!   `GET /v1/stream/<id>`, authenticated with `X-Internal-Token`.
+//! - `online` — `music-svc/v1` online service: `GET /v1/search?q=` and
+//!   `GET /v1/stream/<id>`, authenticated with `Authorization: Bearer` (optional
+//!   on trusted LAN deployments).
 //!
 //! Playback is a real one: the service hands out the original file (mp3/flac)
 //! and the device only takes PCM, so the stream is decoded (symphonia) and
@@ -44,9 +45,16 @@ use crate::config::MusicConnection;
 #[cfg(test)]
 use md5::{Digest, Md5};
 #[cfg(test)]
-use remote::{subsonic_auth, valid_library_id, valid_online_id};
+use remote::{
+    encode_path_segment, is_forbidden_stream_media_type, sanitize_error_message,
+    sanitize_media_type, sniff_audio_prefix, subsonic_auth, valid_library_id, valid_online_id,
+    AudioSniff,
+};
 
-use remote::{library_search, online_search};
+use remote::{
+    library_search, online_health_probe, online_search, online_stream_probe, open_stream,
+    SEARCH_PROBE_TIMEOUT,
+};
 
 use crate::config::{ConfigService, MusicConfig};
 use crate::gateway::DeviceHub;
@@ -96,8 +104,7 @@ const PUSH_CHUNK_SECS: f64 = 0.04;
 const MAX_RESULTS: usize = 8;
 /// Bounded response bodies (a compromised/odd service must not OOM the box).
 const MAX_BODY: usize = 512 * 1024;
-/// The query the connection probe actually sends (Personal Services has no
-/// "ping"; an authenticated search IS the proof).
+/// The query the connection probe sends to `/v1/search`.
 const PROBE_QUERY: &str = "夜曲";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -322,6 +329,28 @@ pub enum MusicError {
     Http,
     #[error("music_response")]
     Response,
+    #[error("music_stream_invalid")]
+    StreamInvalid { media_type: String },
+    #[error("music_vip_required")]
+    VipRequired { detail: Option<String> },
+    #[error("music_geo_blocked")]
+    GeoBlocked { detail: Option<String> },
+    #[error("music_not_found")]
+    NotFound { detail: Option<String> },
+    #[error("music_rate_limited")]
+    RateLimited {
+        detail: Option<String>,
+        retryable: bool,
+    },
+    #[error("music_unsupported_format")]
+    UnsupportedFormat { detail: Option<String> },
+    #[error("music_unauthorized")]
+    Unauthorized { detail: Option<String> },
+    #[error("music_upstream_error")]
+    UpstreamError {
+        detail: Option<String>,
+        retryable: bool,
+    },
     #[error("music_rejected")]
     Rejected,
     #[error("music_candidate_required")]
@@ -357,6 +386,14 @@ impl MusicError {
             MusicError::Connection => "MUSIC_CONNECTION",
             MusicError::Http => "MUSIC_HTTP",
             MusicError::Response => "MUSIC_RESPONSE",
+            MusicError::StreamInvalid { .. } => "MUSIC_STREAM_INVALID",
+            MusicError::VipRequired { .. } => "MUSIC_VIP_REQUIRED",
+            MusicError::GeoBlocked { .. } => "MUSIC_GEO_BLOCKED",
+            MusicError::NotFound { .. } => "MUSIC_NOT_FOUND",
+            MusicError::RateLimited { .. } => "MUSIC_RATE_LIMITED",
+            MusicError::UnsupportedFormat { .. } => "MUSIC_UNSUPPORTED_FORMAT",
+            MusicError::Unauthorized { .. } => "MUSIC_UNAUTHORIZED",
+            MusicError::UpstreamError { .. } => "MUSIC_UPSTREAM_ERROR",
             MusicError::Rejected => "MUSIC_REJECTED",
             MusicError::CandidateRequired => "MUSIC_CANDIDATE_REQUIRED",
             MusicError::NotAvailable => "MUSIC_NOT_AVAILABLE",
@@ -369,6 +406,58 @@ impl MusicError {
                 "MUSIC_REPEAT_UNSUPPORTED"
             }
             MusicError::InvalidRepeatMode => "BAD_ARGS",
+        }
+    }
+
+    pub fn retryable(&self) -> bool {
+        match self {
+            MusicError::Connection | MusicError::Http => true,
+            MusicError::RateLimited { retryable, .. }
+            | MusicError::UpstreamError { retryable, .. } => *retryable,
+            // Semantic non-retryable codes always clamp to false (`music-svc/v1` §8).
+            MusicError::VipRequired { .. }
+            | MusicError::GeoBlocked { .. }
+            | MusicError::NotFound { .. }
+            | MusicError::UnsupportedFormat { .. }
+            | MusicError::Unauthorized { .. }
+            | MusicError::StreamInvalid { .. } => false,
+            _ => false,
+        }
+    }
+
+    /// Concise Chinese TTS phrase (<= 40 chars for `facts::render_fact`).
+    /// Never echoes raw untrusted upstream English messages.
+    pub fn tts_reason(&self) -> &'static str {
+        match self {
+            MusicError::VipRequired { .. } => "这首歌需要会员才能播放",
+            MusicError::GeoBlocked { .. } => "这首歌在当前地区无法播放",
+            MusicError::NotFound { .. } => "在线服务里没有找到这首歌",
+            MusicError::RateLimited { .. } => "在线音乐请求太频繁，稍后再试",
+            MusicError::UnsupportedFormat { .. } => "这首歌的音频格式暂不支持",
+            MusicError::Unauthorized { .. } => "在线音乐鉴权失败，请检查令牌",
+            MusicError::UpstreamError { .. } => "在线音乐上游暂时异常，稍后再试",
+            MusicError::StreamInvalid { .. } => "音频流格式异常，无法播放",
+            MusicError::Connection => "音乐服务暂时连不上",
+            MusicError::Rejected => "曲库拒绝了请求，请检查账号口令",
+            MusicError::Credential => "音乐服务缺少凭证",
+            MusicError::SourceDisabled => "该音乐来源未配置",
+            MusicError::Http | MusicError::Response => "取流失败，没有播放",
+            _ => "取流失败，没有播放",
+        }
+    }
+
+    /// Sanitized diagnostic detail for ring events / logs (zero URLs or secrets).
+    pub fn diagnostic_detail(&self) -> Option<String> {
+        match self {
+            MusicError::StreamInvalid { media_type } => Some(format!("media_type={media_type}")),
+            MusicError::VipRequired { detail }
+            | MusicError::GeoBlocked { detail }
+            | MusicError::NotFound { detail }
+            | MusicError::RateLimited { detail, .. }
+            | MusicError::UnsupportedFormat { detail }
+            | MusicError::Unauthorized { detail }
+            | MusicError::UpstreamError { detail, .. } => detail.clone(),
+            _ => None,
         }
     }
 }
@@ -432,6 +521,12 @@ pub struct MusicRuntime {
     /// Story streams use the same per-read streaming timeouts as `stream_client`
     /// plus `Policy::none()` redirects so `validate_news_url` cannot be bypassed.
     story_stream_client: reqwest::Client,
+    /// Dedicated DNS-rebinding-safe `Public`-only stream client used once any
+    /// stream redirect crosses origins (`music-svc/v1` §7 & DLNA redirects).
+    public_stream_client: reqwest::Client,
+    /// `hm-core`'s own HTTP bind port, blocked on loopback redirects to prevent
+    /// self-SSRF into `/api/v0/*`.
+    core_http_port: std::sync::atomic::AtomicU16,
     /// task_id → ids this turn's search actually returned (bounded FIFO eviction).
     candidates: Mutex<BoundedCandidateCache>,
     /// M3: device → the media session (queue + position). One per device;
@@ -510,6 +605,16 @@ impl MusicRuntime {
             .read_timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_default(),
+            public_stream_client: crate::tool::http::apply_policy_resolver(
+                reqwest::Client::builder(),
+                crate::tool::http::OutboundPolicy::Public { allow_loopback },
+            )
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_default(),
+            core_http_port: std::sync::atomic::AtomicU16::new(8930),
             candidates: Mutex::new(BoundedCandidateCache::default()),
             media: Mutex::new(HashMap::new()),
             takeover_pauses: Mutex::new(HashMap::new()),
@@ -538,6 +643,8 @@ impl MusicRuntime {
             hub,
             stream_client: client.clone(),
             story_stream_client: client.clone(),
+            public_stream_client: client.clone(),
+            core_http_port: std::sync::atomic::AtomicU16::new(8930),
             client,
             candidates: Mutex::new(BoundedCandidateCache::default()),
             media: Mutex::new(HashMap::new()),
@@ -553,6 +660,34 @@ impl MusicRuntime {
             ),
             media_state_tx: tokio::sync::broadcast::channel(128).0,
         })
+    }
+
+    pub fn set_http_port(&self, port: u16) {
+        self.core_http_port
+            .store(port, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn http_port(&self) -> u16 {
+        self.core_http_port
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn open_track_stream(
+        &self,
+        cfg: &MusicConfig,
+        secrets: &Secrets,
+        track: &Track,
+    ) -> Result<reqwest::Response, MusicError> {
+        open_stream(
+            &self.stream_client,
+            &self.public_stream_client,
+            self.store.allows_loopback_public(),
+            self.http_port(),
+            cfg,
+            secrets,
+            track,
+        )
+        .await
     }
 
     pub fn subscribe_media_events(&self) -> tokio::sync::broadcast::Receiver<MediaStateEvent> {
@@ -605,73 +740,274 @@ impl MusicRuntime {
         Ok((cfg, secrets))
     }
 
-    /// A REAL probe (MU-3): one request per configured source, no audio
-    /// played. Reports latency and how many results came back — "the endpoint
-    /// answers" is only true if it answered.
+    /// A REAL probe (MU-3 + `music-svc/v1` §4 & §9): probes configured sources
+    /// concurrently (`library` via Subsonic random query; `online` via 3-step
+    /// `/health` [404 -> `/v1/health`] -> `/v1/search` -> bounded `Range`
+    /// `/v1/stream/{id}` probe), playing no audio.
     pub async fn probe(&self) -> Value {
         let (cfg, secrets) = self.snapshot().unwrap_or_default();
+        let allow_loopback = self.store.allows_loopback_public();
+        let core_http_port = self.http_port();
+
+        let library_fut = async {
+            match (&cfg.library, &secrets.library) {
+                (Some(conn), Some(secret)) if !conn.endpoint.trim().is_empty() => {
+                    let started = std::time::Instant::now();
+                    let r = tokio::time::timeout(
+                        SEARCH_PROBE_TIMEOUT,
+                        library_search(&self.client, conn, secret, "", 1),
+                    )
+                    .await;
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    match r {
+                        Ok(Ok(t)) => (
+                            true,
+                            true,
+                            json!({
+                                "configured": true,
+                                "ok": true,
+                                "latency_ms": latency_ms,
+                                "count": t.len(),
+                                "detail": ""
+                            }),
+                        ),
+                        Ok(Err(e)) => (
+                            true,
+                            false,
+                            json!({
+                                "configured": true,
+                                "ok": false,
+                                "latency_ms": latency_ms,
+                                "count": 0,
+                                "detail": describe(&e)
+                            }),
+                        ),
+                        Err(_) => (
+                            true,
+                            false,
+                            json!({
+                                "configured": true,
+                                "ok": false,
+                                "latency_ms": latency_ms,
+                                "count": 0,
+                                "detail": "曲库探测超时（>6s）"
+                            }),
+                        ),
+                    }
+                }
+                (Some(_), None) => (
+                    true,
+                    false,
+                    json!({
+                        "configured": true,
+                        "ok": false,
+                        "latency_ms": 0,
+                        "count": 0,
+                        "detail": "缺少口令：请在控制台填写曲库密码"
+                    }),
+                ),
+                (Some(_), Some(_)) => (
+                    false,
+                    true,
+                    json!({
+                        "configured": false,
+                        "ok": false,
+                        "latency_ms": 0,
+                        "count": 0,
+                        "detail": "未填 endpoint"
+                    }),
+                ),
+                (None, _) => (
+                    false,
+                    true,
+                    json!({
+                        "configured": false,
+                        "ok": false,
+                        "latency_ms": 0,
+                        "count": 0,
+                        "detail": "未配置"
+                    }),
+                ),
+            }
+        };
+
+        let online_fut = async {
+            match &cfg.online {
+                Some(conn) if !conn.endpoint.trim().is_empty() => {
+                    let started = std::time::Instant::now();
+                    let token = secrets.online.as_deref();
+
+                    // Step 1: Health probe (`GET /health` -> 404-only fallback `GET /v1/health`).
+                    let health_path = match online_health_probe(
+                        &self.client,
+                        allow_loopback,
+                        core_http_port,
+                        conn,
+                        token,
+                    )
+                    .await
+                    {
+                        Ok(path) => path,
+                        Err(e) => {
+                            let latency_ms = started.elapsed().as_millis() as u64;
+                            let detail = describe(&e);
+                            return (
+                                true,
+                                false,
+                                json!({
+                                    "configured": true,
+                                    "ok": false,
+                                    "latency_ms": latency_ms,
+                                    "count": 0,
+                                    "detail": detail,
+                                    "health_path": Value::Null,
+                                    "stream_probe": {
+                                        "status": "skipped",
+                                        "bytes_read": 0,
+                                        "detail": "健康检查未通过，已跳过取流探测"
+                                    }
+                                }),
+                            );
+                        }
+                    };
+
+                    // Step 2: Search probe (`GET /v1/search?q=夜曲&limit=1`).
+                    let search_res = tokio::time::timeout(
+                        SEARCH_PROBE_TIMEOUT,
+                        online_search(&self.client, conn, token, PROBE_QUERY, 1),
+                    )
+                    .await
+                    .unwrap_or(Err(MusicError::Connection));
+                    let tracks = match search_res {
+                        Ok(t) => t,
+                        Err(e) => {
+                            let latency_ms = started.elapsed().as_millis() as u64;
+                            let detail = describe(&e);
+                            return (
+                                true,
+                                false,
+                                json!({
+                                    "configured": true,
+                                    "ok": false,
+                                    "latency_ms": latency_ms,
+                                    "count": 0,
+                                    "detail": detail,
+                                    "health_path": health_path,
+                                    "stream_probe": {
+                                        "status": "skipped",
+                                        "bytes_read": 0,
+                                        "detail": "搜索未通过，已跳过取流探测"
+                                    }
+                                }),
+                            );
+                        }
+                    };
+
+                    if tracks.is_empty() {
+                        let latency_ms = started.elapsed().as_millis() as u64;
+                        return (
+                            true,
+                            true,
+                            json!({
+                                "configured": true,
+                                "ok": true,
+                                "latency_ms": latency_ms,
+                                "count": 0,
+                                "detail": "",
+                                "health_path": health_path,
+                                "stream_probe": {
+                                    "status": "skipped",
+                                    "bytes_read": 0,
+                                    "detail": "搜索未返回曲目，已跳过取流探测"
+                                }
+                            }),
+                        );
+                    }
+
+                    // Step 3: Bounded `Range: bytes=0-4095` stream probe (`<= 6 s`).
+                    match online_stream_probe(
+                        &self.stream_client,
+                        &self.public_stream_client,
+                        allow_loopback,
+                        core_http_port,
+                        conn,
+                        token,
+                        &tracks[0],
+                    )
+                    .await
+                    {
+                        Ok(sp) => {
+                            let latency_ms = started.elapsed().as_millis() as u64;
+                            let status = if sp.warning.is_some() { "warn" } else { "ok" };
+                            let sp_detail = sp.warning.clone().unwrap_or_default();
+                            (
+                                true,
+                                true,
+                                json!({
+                                    "configured": true,
+                                    "ok": true,
+                                    "latency_ms": latency_ms,
+                                    "count": tracks.len(),
+                                    "detail": "",
+                                    "health_path": health_path,
+                                    "warning": sp.warning,
+                                    "stream_probe": {
+                                        "status": status,
+                                        "http_status": sp.http_status,
+                                        "media_type": sp.media_type,
+                                        "bytes_read": sp.bytes_read,
+                                        "sniff": sp.sniff.as_str(),
+                                        "warning": sp.warning,
+                                        "detail": sp_detail
+                                    }
+                                }),
+                            )
+                        }
+                        Err((e, custom_detail)) => {
+                            let latency_ms = started.elapsed().as_millis() as u64;
+                            let detail = custom_detail.unwrap_or_else(|| describe(&e));
+                            (
+                                true,
+                                false,
+                                json!({
+                                    "configured": true,
+                                    "ok": false,
+                                    "latency_ms": latency_ms,
+                                    "count": tracks.len(),
+                                    "detail": detail,
+                                    "health_path": health_path,
+                                    "stream_probe": {
+                                        "status": "failed",
+                                        "bytes_read": 0,
+                                        "code": e.code(),
+                                        "detail": detail
+                                    }
+                                }),
+                            )
+                        }
+                    }
+                }
+                _ => (
+                    false,
+                    true,
+                    json!({
+                        "configured": false,
+                        "ok": false,
+                        "latency_ms": 0,
+                        "count": 0,
+                        "detail": "未配置"
+                    }),
+                ),
+            }
+        };
+
+        let ((lib_cfg, lib_ok, library), (onl_cfg, onl_ok, online)) =
+            tokio::join!(library_fut, online_fut);
+        let configured = usize::from(lib_cfg) + usize::from(onl_cfg);
+        let all_ok = lib_ok && onl_ok;
+
         let mut out = serde_json::Map::new();
-        let mut configured = 0;
-        let mut all_ok = true;
-
-        let library = match (&cfg.library, &secrets.library) {
-            (Some(conn), Some(secret)) if !conn.endpoint.trim().is_empty() => {
-                configured += 1;
-                let started = std::time::Instant::now();
-                let r = library_search(&self.client, conn, secret, "", 1).await;
-                let latency_ms = started.elapsed().as_millis() as u64;
-                match r {
-                    Ok(t) => json!({ "configured": true, "ok": true, "latency_ms": latency_ms,
-                                     "count": t.len(), "detail": "" }),
-                    Err(e) => {
-                        all_ok = false;
-                        json!({ "configured": true, "ok": false, "latency_ms": latency_ms,
-                                "count": 0, "detail": describe(&e) })
-                    }
-                }
-            }
-            (Some(_), None) => {
-                configured += 1;
-                all_ok = false;
-                json!({ "configured": true, "ok": false, "latency_ms": 0, "count": 0,
-                        "detail": "缺少口令：请在控制台填写曲库密码" })
-            }
-            (Some(_), Some(_)) => json!({ "configured": false, "ok": false, "latency_ms": 0,
-                                          "count": 0, "detail": "未填 endpoint" }),
-            (None, _) => json!({ "configured": false, "ok": false, "latency_ms": 0, "count": 0,
-                                 "detail": "未配置" }),
-        };
         out.insert("library".into(), library);
-
-        let online = match (&cfg.online, &secrets.online) {
-            (Some(conn), Some(token)) if !conn.endpoint.trim().is_empty() => {
-                configured += 1;
-                let started = std::time::Instant::now();
-                // A search is the only authenticated read Personal Services
-                // offers; a probe query is a real query.
-                let r = online_search(&self.client, conn, token, PROBE_QUERY, 1).await;
-                let latency_ms = started.elapsed().as_millis() as u64;
-                match r {
-                    Ok(t) => json!({ "configured": true, "ok": true, "latency_ms": latency_ms,
-                                     "count": t.len(), "detail": "" }),
-                    Err(e) => {
-                        all_ok = false;
-                        json!({ "configured": true, "ok": false, "latency_ms": latency_ms,
-                                "count": 0, "detail": describe(&e) })
-                    }
-                }
-            }
-            (Some(_), None) => {
-                configured += 1;
-                all_ok = false;
-                json!({ "configured": true, "ok": false, "latency_ms": 0, "count": 0,
-                        "detail": "缺少 token：请在控制台填写在线服务令牌" })
-            }
-            (Some(_), Some(_)) => json!({ "configured": false, "ok": false, "latency_ms": 0,
-                                          "count": 0, "detail": "未填 endpoint" }),
-            (None, _) => json!({ "configured": false, "ok": false, "latency_ms": 0, "count": 0,
-                                 "detail": "未配置" }),
-        };
         out.insert("online".into(), online);
 
         let mut v = Value::Object(out);
@@ -764,6 +1100,20 @@ fn describe(e: &MusicError) -> String {
         MusicError::Credential => "缺少凭据（控制台里没填口令）".into(),
         MusicError::SourceDisabled => "该来源未配置".into(),
         MusicError::Response => "服务返回了无法解析的内容".into(),
+        MusicError::StreamInvalid { media_type } => {
+            if media_type.is_empty() {
+                "音频流返回了非音频内容".into()
+            } else {
+                format!("音频流返回了非音频内容（{media_type}）")
+            }
+        }
+        MusicError::VipRequired { .. }
+        | MusicError::GeoBlocked { .. }
+        | MusicError::NotFound { .. }
+        | MusicError::RateLimited { .. }
+        | MusicError::UnsupportedFormat { .. }
+        | MusicError::Unauthorized { .. }
+        | MusicError::UpstreamError { .. } => e.tts_reason().to_string(),
         other => other.code().to_string(),
     }
 }
@@ -889,8 +1239,34 @@ mod tests {
         assert!(valid_library_id("tr-1_2.3"));
         assert!(!valid_library_id("../etc/passwd"));
         assert!(!valid_library_id(""));
+
+        // music-svc/v1 §3: opaque URL-safe string 1..=160 bytes.
         assert!(valid_online_id("123456"));
-        assert!(!valid_online_id("12a"));
+        assert!(valid_online_id("trk:abc-01"));
+        assert!(valid_online_id("qq_001-abc.1"));
+        assert!(valid_online_id(&"a".repeat(160)));
+        assert!(!valid_online_id(""));
+        assert!(!valid_online_id(&"a".repeat(161)));
+        assert!(!valid_online_id("."));
+        assert!(!valid_online_id(".."));
+        assert!(!valid_online_id("a..b"));
+        assert!(!valid_online_id("trk%2F01"));
+        assert!(!valid_online_id("a/b"));
+        assert!(!valid_online_id("a\\b"));
+        assert!(!valid_online_id("a?b"));
+        assert!(!valid_online_id("a#b"));
+        assert!(!valid_online_id("a b"));
+        assert!(!valid_online_id("a\tb"));
+        assert!(!valid_online_id("a\nb"));
+        assert!(!valid_online_id("a\u{007f}b"));
+        assert!(!valid_online_id("a\u{0085}b"));
+        assert!(!valid_online_id("a\u{2003}b"));
+
+        // Single path-segment percent encoding keeps RFC 3986 unreserved + `:`
+        // intact while encoding `%` and non-ASCII UTF-8 bytes safely.
+        assert_eq!(encode_path_segment("trk:abc-01"), "trk:abc-01");
+        assert_eq!(encode_path_segment("trk%2F01"), "trk%252F01");
+        assert_eq!(encode_path_segment("曲目-1"), "%E6%9B%B2%E7%9B%AE-1");
     }
 
     #[test]
@@ -931,5 +1307,178 @@ mod tests {
         assert_eq!(oidx, 0);
         assert_eq!(ordered.len(), 2);
         assert_eq!(ordered[1].id, "jiandanai");
+    }
+
+    #[test]
+    fn forbidden_stream_media_types_and_error_redaction_and_tts_limits() {
+        for forbidden in [
+            "text/html",
+            "text/plain",
+            "application/json",
+            "application/problem+json",
+            "application/vnd.custom+json",
+            "application/xml",
+            "application/xhtml+xml",
+            "application/vnd.apple.mpegurl",
+            "application/x-mpegurl",
+            "audio/mpegurl",
+            "audio/x-mpegurl",
+        ] {
+            assert!(
+                is_forbidden_stream_media_type(forbidden),
+                "must forbid {forbidden}"
+            );
+        }
+        for allowed in [
+            "audio/mpeg",
+            "audio/flac",
+            "audio/wav",
+            "audio/mp4",
+            "audio/ogg",
+            "application/octet-stream",
+        ] {
+            assert!(
+                !is_forbidden_stream_media_type(allowed),
+                "must allow {allowed}"
+            );
+        }
+        assert_eq!(
+            sanitize_media_type("text/html\r\nX-Inject: http://secret"),
+            "text/htmlX-Injecthttp//secret"
+        );
+        assert!(sanitize_media_type(&"a".repeat(200)).len() <= 64);
+
+        let sanitized = sanitize_error_message(
+            "Upstream\r\n\u{0000}fail at https://cdn.example.invalid/a?token=abc123 with Bearer eyJ.secret and my-tok-999 and api_key=xyz789",
+            Some("my-tok-999"),
+        )
+        .unwrap();
+        assert!(
+            !sanitized.contains('\r') && !sanitized.contains('\n') && !sanitized.contains('\0')
+        );
+        assert!(!sanitized.contains("cdn.example.invalid"));
+        assert!(!sanitized.contains("eyJ.secret"));
+        assert!(!sanitized.contains("my-tok-999"));
+        assert!(!sanitized.contains("xyz789"));
+        assert!(sanitized.contains("[URL]"));
+        assert!(sanitized.contains("[REDACTED]"));
+
+        let long = sanitize_error_message(&"x".repeat(500), None).unwrap();
+        assert_eq!(long.chars().count(), 200);
+
+        // Verify all 7 canonical error codes' mappings, retryable clamps, and <= 40-char TTS.
+        let cases = [
+            (
+                MusicError::VipRequired { detail: None },
+                "MUSIC_VIP_REQUIRED",
+                false,
+                "这首歌需要会员才能播放",
+            ),
+            (
+                MusicError::GeoBlocked { detail: None },
+                "MUSIC_GEO_BLOCKED",
+                false,
+                "这首歌在当前地区无法播放",
+            ),
+            (
+                MusicError::NotFound { detail: None },
+                "MUSIC_NOT_FOUND",
+                false,
+                "在线服务里没有找到这首歌",
+            ),
+            (
+                MusicError::RateLimited {
+                    detail: None,
+                    retryable: true,
+                },
+                "MUSIC_RATE_LIMITED",
+                true,
+                "在线音乐请求太频繁，稍后再试",
+            ),
+            (
+                MusicError::UnsupportedFormat { detail: None },
+                "MUSIC_UNSUPPORTED_FORMAT",
+                false,
+                "这首歌的音频格式暂不支持",
+            ),
+            (
+                MusicError::Unauthorized { detail: None },
+                "MUSIC_UNAUTHORIZED",
+                false,
+                "在线音乐鉴权失败，请检查令牌",
+            ),
+            (
+                MusicError::UpstreamError {
+                    detail: None,
+                    retryable: true,
+                },
+                "MUSIC_UPSTREAM_ERROR",
+                true,
+                "在线音乐上游暂时异常，稍后再试",
+            ),
+        ];
+        for (err, code, retryable, tts) in cases {
+            assert_eq!(err.code(), code);
+            assert_eq!(err.retryable(), retryable);
+            assert_eq!(err.tts_reason(), tts);
+            assert!(err.tts_reason().chars().count() <= 40);
+        }
+    }
+
+    #[test]
+    fn audio_prefix_sniffer_covers_containers_ogg_and_non_audio() {
+        assert_eq!(sniff_audio_prefix(b""), AudioSniff::Empty);
+        assert_eq!(sniff_audio_prefix(b"ID3\x03\x00\x00\x00"), AudioSniff::Mp3);
+        // Raw MPEG-1 Layer III frame sync (128kbps, 44.1kHz) with and without leading zero padding.
+        assert_eq!(
+            sniff_audio_prefix(&[0xFF, 0xFB, 0x90, 0x64]),
+            AudioSniff::Mp3
+        );
+        assert_eq!(
+            sniff_audio_prefix(&[0x00, 0x00, 0xFF, 0xFB, 0x90, 0x64]),
+            AudioSniff::Mp3
+        );
+        // ADTS AAC frame sync (MPEG-4, 44.1kHz, frame_len >= 7).
+        assert_eq!(
+            sniff_audio_prefix(&[0xFF, 0xF1, 0x50, 0x80, 0x02, 0x00, 0xFC]),
+            AudioSniff::Adts
+        );
+        assert_eq!(
+            sniff_audio_prefix(b"fLaC\x00\x00\x00\x22"),
+            AudioSniff::Flac
+        );
+        assert_eq!(
+            sniff_audio_prefix(b"RIFF\x24\x00\x00\x00WAVEfmt "),
+            AudioSniff::Wav
+        );
+        assert_eq!(
+            sniff_audio_prefix(b"\x00\x00\x00\x20ftypM4A \x00\x00\x00\x00"),
+            AudioSniff::M4a
+        );
+        assert_eq!(
+            sniff_audio_prefix(b"OggS\x00\x02\x00\x00"),
+            AudioSniff::OggUnsupported
+        );
+        assert_eq!(
+            sniff_audio_prefix(b"  <!DOCTYPE html><html>vip</html>"),
+            AudioSniff::NonAudio("html_or_xml")
+        );
+        assert_eq!(
+            sniff_audio_prefix(b"#EXTM3U\n#EXT-X-VERSION:3\n"),
+            AudioSniff::NonAudio("hls_playlist")
+        );
+        assert_eq!(
+            sniff_audio_prefix(br#"{"error":{"code":"VIP_REQUIRED"}}"#),
+            AudioSniff::NonAudio("json")
+        );
+        assert_eq!(
+            sniff_audio_prefix(b"access denied: please login"),
+            AudioSniff::NonAudio("text")
+        );
+        // Unrecognized non-text binary bytes yield Unknown (warn, not hard-fail).
+        assert_eq!(
+            sniff_audio_prefix(&[0x01, 0x02, 0x80, 0xFE, 0x00, 0x99, 0xAB, 0xCD]),
+            AudioSniff::Unknown
+        );
     }
 }

@@ -51,6 +51,35 @@ pub async fn read_bounded(
     }
 }
 
+/// Read up to `limit` leading bytes from `resp`, stopping as soon as `limit`
+/// bytes have been collected and dropping `resp` cleanly. Unlike
+/// [`read_bounded`], a larger response (such as a `200 OK` audio stream from a
+/// server that ignored `Range`) is NOT an error — only the bounded prefix is
+/// returned and the remaining stream is closed immediately.
+pub async fn read_prefix(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    let mut out: Vec<u8> = Vec::with_capacity(limit.min(4096));
+    if limit == 0 {
+        return Ok(out);
+    }
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = limit - out.len();
+                let take = chunk.len().min(remaining);
+                out.extend_from_slice(&chunk[..take]);
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+            Ok(None) => return Ok(out),
+            Err(e) => return Err(classify_body_error(&e)),
+        }
+    }
+}
+
 fn classify_body_error(err: &reqwest::Error) -> BodyReadError {
     if err.is_timeout() {
         return BodyReadError::Timeout;
@@ -518,6 +547,191 @@ fn is_lan_hostname(host: &str) -> bool {
         || host.ends_with(".home.arpa")
 }
 
+/// Reject URLs targeting `hm-core`'s own loopback HTTP port so a LAN peer or
+/// malicious redirect cannot trigger authenticated loopback calls into `/api/v0/*`.
+pub fn reject_self_core_loopback(url: &reqwest::Url, core_http_port: u16) -> Result<(), String> {
+    if core_http_port == 0 {
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    if port != core_http_port {
+        return Ok(());
+    }
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    let host_lower = host.to_ascii_lowercase();
+    let is_loopback_host = host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host.parse::<IpAddr>().is_ok_and(crate::net::is_loopback_ip);
+    if is_loopback_host {
+        return Err("URL must not target hm-core's own loopback port".into());
+    }
+    Ok(())
+}
+
+/// Normalized `(scheme, host, effective_port)` origin tuple (`http:80` and
+/// `https:443` normalized, host lowercased with trailing dot and IPv6 brackets
+/// stripped).
+pub fn url_origin(url: &reqwest::Url) -> Option<(String, String, u16)> {
+    let scheme = url.scheme().to_ascii_lowercase();
+    let host = url
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    Some((scheme, host, port))
+}
+
+/// True when `a` and `b` share the exact same normalized `(scheme, host, port)`.
+pub fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    match (url_origin(a), url_origin(b)) {
+        (Some(oa), Some(ob)) => oa == ob,
+        _ => false,
+    }
+}
+
+/// True only for HTTP redirect status codes that clients may follow manually
+/// (`301`, `302`, `303`, `307`, `308`). Never follows `300`, `304`, or `305`.
+pub fn is_followable_redirect(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+
+/// Configuration for [`open_guarded_stream`].
+pub struct GuardedStreamOptions<'a> {
+    pub initial_url: &'a str,
+    pub initial_policy: OutboundPolicy,
+    pub allow_loopback: bool,
+    pub core_http_port: u16,
+    pub max_hops: usize,
+    /// Auth headers sent only while `same_origin` holds. Monotonically stripped
+    /// on any cross-origin redirect and never re-attached even on bounce-back.
+    pub auth_headers: Vec<(reqwest::header::HeaderName, String)>,
+    /// Non-auth headers sent on every hop (e.g. `Accept`, `User-Agent`, `Range`).
+    pub extra_headers: Vec<(reqwest::header::HeaderName, String)>,
+}
+
+/// Outcome error of [`open_guarded_stream`].
+#[derive(Debug)]
+pub enum GuardedStreamError {
+    InvalidUrl(String),
+    Transport(reqwest::Error),
+    MissingRedirectLocation,
+    TooManyRedirects {
+        max_hops: usize,
+    },
+    /// Final non-`2xx` HTTP response (including non-followable `3xx`, `4xx`,
+    /// `5xx`) returned intact so callers can perform bounded error parsing.
+    HttpStatus(Box<reqwest::Response>),
+}
+
+/// Open an outbound HTTP stream with manual bounded redirect following,
+/// per-hop SSRF validation, monotonic cross-origin `Public` policy + DNS
+/// resolver latching, permanent cross-origin auth-header stripping, and
+/// self-loopback port blocking.
+///
+/// Both `hop0_client` and `public_client` MUST be built with
+/// `reqwest::redirect::Policy::none()`. `public_client` MUST enforce
+/// `OutboundPolicy::Public { allow_loopback }` in its DNS resolver so
+/// cross-origin redirects cannot DNS-rebind back to private LAN / CGNAT /
+/// metadata addresses.
+pub async fn open_guarded_stream(
+    hop0_client: &reqwest::Client,
+    public_client: &reqwest::Client,
+    opts: &GuardedStreamOptions<'_>,
+) -> Result<reqwest::Response, GuardedStreamError> {
+    let mut current = opts.initial_url.trim().to_string();
+    let mut initial_origin: Option<(String, String, u16)> = None;
+    let mut latched_public = false;
+    let mut auth_stripped = false;
+    let public_policy = OutboundPolicy::Public {
+        allow_loopback: opts.allow_loopback,
+    };
+
+    for hop in 0..=opts.max_hops {
+        let active_policy = if latched_public {
+            public_policy
+        } else {
+            opts.initial_policy
+        };
+        let parsed = validate_outbound_url(&current, active_policy)
+            .map_err(|e| GuardedStreamError::InvalidUrl(e.to_string()))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(GuardedStreamError::InvalidUrl(
+                UrlPolicyError::UserInfoForbidden.to_string(),
+            ));
+        }
+        reject_self_core_loopback(&parsed, opts.core_http_port)
+            .map_err(GuardedStreamError::InvalidUrl)?;
+
+        let current_origin = url_origin(&parsed);
+        if hop == 0 {
+            initial_origin = current_origin;
+        }
+
+        let client = if latched_public {
+            public_client
+        } else {
+            hop0_client
+        };
+        let mut req = client.get(parsed.clone());
+        if !auth_stripped {
+            for (name, val) in &opts.auth_headers {
+                req = req.header(name, val);
+            }
+        }
+        for (name, val) in &opts.extra_headers {
+            // Defense-in-depth: never leak auth headers through `extra_headers`
+            // once cross-origin stripping has latched.
+            if auth_stripped
+                && (name == reqwest::header::AUTHORIZATION
+                    || name.as_str().eq_ignore_ascii_case("x-internal-token"))
+            {
+                continue;
+            }
+            req = req.header(name, val);
+        }
+
+        let resp = req.send().await.map_err(GuardedStreamError::Transport)?;
+        if is_followable_redirect(resp.status()) {
+            if hop == opts.max_hops {
+                return Err(GuardedStreamError::TooManyRedirects {
+                    max_hops: opts.max_hops,
+                });
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(GuardedStreamError::MissingRedirectLocation);
+            };
+            let next = parsed
+                .join(loc)
+                .map_err(|e| GuardedStreamError::InvalidUrl(e.to_string()))?;
+            if !same_origin(&parsed, &next) || url_origin(&next) != initial_origin {
+                latched_public = true;
+                auth_stripped = true;
+            }
+            current = next.to_string();
+            continue;
+        }
+        if !resp.status().is_success() {
+            return Err(GuardedStreamError::HttpStatus(Box::new(resp)));
+        }
+        return Ok(resp);
+    }
+
+    Err(GuardedStreamError::TooManyRedirects {
+        max_hops: opts.max_hops,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,6 +921,43 @@ mod tests {
             matches!(err, BodyReadError::Protocol(_)),
             "expected Protocol, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_prefix_caps_large_stream_and_drops_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let total = 2 * 1024 * 1024usize;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {total}\r\n\r\n"
+            );
+            let _ = sock.write_all(header.as_bytes()).await;
+            let mut chunk = vec![0xAAu8; 8192];
+            chunk[0..3].copy_from_slice(b"ID3");
+            for _ in 0..(total / chunk.len()) {
+                if sock.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let resp = client
+            .get(format!("http://{addr}/big"))
+            .send()
+            .await
+            .unwrap();
+        let prefix = read_prefix(resp, 4096).await.expect("read_prefix succeeds");
+        assert_eq!(prefix.len(), 4096);
+        assert!(prefix.starts_with(b"ID3"));
     }
 
     struct StaticResolver(Vec<SocketAddr>);
@@ -968,5 +1219,223 @@ mod tests {
                 Err(UrlPolicyError::PublicIpForbidden)
             );
         }
+    }
+
+    #[test]
+    fn origin_and_self_loopback_and_redirect_helpers() {
+        let a = reqwest::Url::parse("http://NAS.LOCAL.:80/v1/stream/1").unwrap();
+        let b = reqwest::Url::parse("http://nas.local/v1/stream/2").unwrap();
+        let c = reqwest::Url::parse("https://nas.local:443/v1/stream/1").unwrap();
+        let d = reqwest::Url::parse("https://nas.local/v1/stream/1").unwrap();
+        let e = reqwest::Url::parse("http://nas.local:18082/v1/stream/1").unwrap();
+        assert!(same_origin(&a, &b));
+        assert!(same_origin(&c, &d));
+        assert!(!same_origin(&a, &c));
+        assert!(!same_origin(&a, &e));
+
+        for status in [301, 302, 303, 307, 308] {
+            assert!(is_followable_redirect(
+                reqwest::StatusCode::from_u16(status).unwrap()
+            ));
+        }
+        for status in [200, 206, 300, 304, 305, 404, 500] {
+            assert!(!is_followable_redirect(
+                reqwest::StatusCode::from_u16(status).unwrap()
+            ));
+        }
+
+        for blocked in [
+            "http://127.0.0.1:8930/api/v0/status",
+            "http://[::1]:8930/api/v0/status",
+            "http://localhost:8930/api/v0/status",
+            "http://sub.localhost.:8930/api/v0/status",
+        ] {
+            let u = reqwest::Url::parse(blocked).unwrap();
+            assert!(reject_self_core_loopback(&u, 8930).is_err(), "{blocked}");
+        }
+        let other = reqwest::Url::parse("http://127.0.0.1:18082/v1/stream/1").unwrap();
+        assert!(reject_self_core_loopback(&other, 8930).is_ok());
+    }
+
+    #[tokio::test]
+    async fn open_guarded_stream_strips_both_auth_headers_on_cross_origin_and_latches_public_dns() {
+        use axum::http::HeaderMap;
+        use axum::routing::get;
+        use std::sync::Mutex;
+
+        type SeenAuthHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+        // Server B: captures headers on hop 1, then bounces back to Server A `/final`.
+        let seen_b: SeenAuthHeaders = Arc::new(Mutex::new(Vec::new()));
+        let seen_a_final: SeenAuthHeaders = Arc::new(Mutex::new(Vec::new()));
+        let seen_a_hop0: SeenAuthHeaders = Arc::new(Mutex::new(Vec::new()));
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+
+        let seen_b_c = seen_b.clone();
+        let app_b = axum::Router::new().route(
+            "/hop1",
+            get(move |headers: HeaderMap| {
+                let seen_b = seen_b_c.clone();
+                async move {
+                    seen_b.lock().unwrap().push((
+                        headers
+                            .get(reqwest::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned),
+                        headers
+                            .get("x-internal-token")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned),
+                    ));
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [("location", format!("http://{addr_a}/final"))],
+                    )
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_b, app_b).await;
+        });
+
+        let seen_a0_c = seen_a_hop0.clone();
+        let seen_af_c = seen_a_final.clone();
+        let app_a = axum::Router::new()
+            .route(
+                "/start",
+                get(move |headers: HeaderMap| {
+                    let seen = seen_a0_c.clone();
+                    async move {
+                        seen.lock().unwrap().push((
+                            headers
+                                .get(reqwest::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned),
+                            headers
+                                .get("x-internal-token")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned),
+                        ));
+                        (
+                            axum::http::StatusCode::FOUND,
+                            [("location", format!("http://{addr_b}/hop1"))],
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/final",
+                get(move |headers: HeaderMap| {
+                    let seen = seen_af_c.clone();
+                    async move {
+                        seen.lock().unwrap().push((
+                            headers
+                                .get(reqwest::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned),
+                            headers
+                                .get("x-internal-token")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned),
+                        ));
+                        (axum::http::StatusCode::OK, "audio-bytes")
+                    }
+                }),
+            )
+            .route(
+                "/rebind",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [("location", "http://rebind.example.com/track.mp3")],
+                    )
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_a, app_a).await;
+        });
+
+        let hop0_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let public_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(PolicyDnsResolver::with_resolver(
+                OutboundPolicy::Public {
+                    allow_loopback: true,
+                },
+                Arc::new(StaticResolver(vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+                    0,
+                )])),
+            )))
+            .build()
+            .unwrap();
+
+        // 1. A -> B -> A bounce-back strips BOTH Authorization and X-Internal-Token permanently.
+        let opts = GuardedStreamOptions {
+            initial_url: &format!("http://{addr_a}/start"),
+            initial_policy: OutboundPolicy::Lan {
+                reject_public_ip_literals: false,
+                allow_loopback: true,
+            },
+            allow_loopback: true,
+            core_http_port: 8930,
+            max_hops: 3,
+            auth_headers: vec![
+                (reqwest::header::AUTHORIZATION, "Bearer secret-tok".into()),
+                (
+                    reqwest::header::HeaderName::from_static("x-internal-token"),
+                    "legacy-tok".into(),
+                ),
+            ],
+            extra_headers: Vec::new(),
+        };
+        let resp = open_guarded_stream(&hop0_client, &public_client, &opts)
+            .await
+            .expect("bounce-back redirect should complete");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            seen_a_hop0.lock().unwrap().as_slice(),
+            &[(
+                Some("Bearer secret-tok".to_string()),
+                Some("legacy-tok".to_string())
+            )]
+        );
+        assert_eq!(seen_b.lock().unwrap().as_slice(), &[(None, None)]);
+        assert_eq!(
+            seen_a_final.lock().unwrap().as_slice(),
+            &[(None, None)],
+            "A->B->A bounce-back must NEVER re-attach Authorization or X-Internal-Token"
+        );
+
+        // 2. Cross-origin redirect to a domain that DNS-rebinds to private LAN
+        //    is rejected by the latched `public_client` DNS resolver.
+        let rebind_opts = GuardedStreamOptions {
+            initial_url: &format!("http://{addr_a}/rebind"),
+            initial_policy: OutboundPolicy::Lan {
+                reject_public_ip_literals: false,
+                allow_loopback: true,
+            },
+            allow_loopback: true,
+            core_http_port: 8930,
+            max_hops: 3,
+            auth_headers: Vec::new(),
+            extra_headers: Vec::new(),
+        };
+        let err = open_guarded_stream(&hop0_client, &public_client, &rebind_opts)
+            .await
+            .expect_err("DNS rebinding to 192.168.1.50 must be rejected by latched public_client");
+        assert!(
+            matches!(err, GuardedStreamError::Transport(_)),
+            "expected DNS policy rejection error, got {err:?}"
+        );
     }
 }

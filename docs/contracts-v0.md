@@ -365,7 +365,7 @@ The same Core gateway management snapshot exposes counts from its existing colle
 > **状态警告**：本补篇的帧与字段已在两仓实现、单测全绿并随 fw 0.0.17 / core_b 上机，
 > 但 **T5 真机验收失败**（自激循环，用户真人「一直卡」）。用户 2026-11-09 夜指示
 > 「本回合不处理」。**不得把本补篇当作功能验收记录**；失败详录＝网关仓
-> `docs/d/t5-semantic-bargein-20261109.md`。`hello.protocol` 仍为 0（加帧不加版，
+> `t5-semantic-bargein-20261109`。`hello.protocol` 仍为 0（加帧不加版，
 > 新帧只在 gateway→core 方向，部署顺序＝固件先；两仓镜像枚举，无共享代码）。
 
 新增 gateway→core 帧（设备只报**事实**，停不停由核心规则决定）：
@@ -1658,3 +1658,40 @@ GET  /api/v0/devices/{id}/mic/capture.wav // 16 kHz mono s16 WAV（完成后才�
 
 语义选择准确率需要真实模型另验；FakeLlm 只证明工具执行与提示词组装。页面一秒反映尚未浏览器实测，
 当前浏览器受审批策略与本地沙箱 Mach port 权限限制。设备/网关发送端、真实声学与发布不在本轮范围。
+
+---
+
+## Open Music Source Contract (`music-svc/v1`, `v0.7.5`)
+
+> Added in `v0.7.5` (PRs `#371–#373`). Aligns `hm-core` and the Web Console (`Services -> Music`) with the vendor-neutral `music-svc/v1` HTTP contract while keeping pure-Rust Symphonia decoding (`mp3`, `flac`, `wav`, `pcm`, and faststart `m4a-aac`) with **zero external `ffmpeg`** and **no `ogg`/`vorbis` decoder** added in `v0.7.5`.
+
+### 1. Authentication, Keyless LAN & Track IDs
+
+- **Bearer Auth**: Online music requests (`GET /health`, `GET /v1/health`, `GET /v1/search`, `GET /v1/stream/{id}`) send `Authorization: Bearer <token>` only when a trimmed, non-empty secret is configured (never `X-Internal-Token` and never an empty `Bearer ` header).
+- **Optional Keyless Trusted-LAN Mode**: `music.online` works without a configured secret across `probe()`, `music.search`, and `music.play` when pointed at a trusted LAN endpoint.
+- **Opaque URL-Safe Track IDs**: `valid_online_id` accepts `1..=160` bytes of opaque URL-safe IDs, rejecting `.`, `..`, `/`, `\`, `?`, `#`, raw `%`, Unicode whitespace, and control characters; enforced at both search parsing and `open_stream`. Path segments are RFC 3986 encoded while preserving unreserved bytes and `:` (e.g., `trk:abc-01`).
+
+### 2. Redirect Safety, SSRF Latch & Pre-Decoder MIME Guard
+
+- **Guarded Redirects (`<= 3` hops)**: Online stream requests follow only `301 | 302 | 303 | 307 | 308` (refusing `300`, `304`, `305`), resolve relative `Location`, reject userinfo and self-core loopback port (`core_http_port`), and reject all non-`2xx` final statuses on `/v1/search`, `/rest/search3`, `/v1/stream/{id}`, Story, and Radio streams.
+- **Monotonic `Public` SSRF / DNS-Rebinding Latch**: On any cross-origin redirect (`!same_origin` with normalized scheme, host, and effective port), `open_guarded_stream` latches permanently to the `Public` DNS-validated HTTP client (`public_stream_client`) and strips both `Authorization` and `X-Internal-Token` for all subsequent hops (including `A -> B -> A` bounce-back).
+- **Pre-Decoder Non-Audio Rejection (`MUSIC_STREAM_INVALID`)**: Before spawning Symphonia on `Source::Online` and `Source::Library`, base `Content-Type` is checked; `text/*`, `application/json`, `*+json` (including `application/problem+json`), `application/xml`, `application/xhtml+xml`, and HLS/M3U playlist types (`application/vnd.apple.mpegurl`, `application/x-mpegurl`, `audio/mpegurl`, `audio/x-mpegurl`) are rejected upfront with `MUSIC_STREAM_INVALID` and a `music_stream_rejected` diagnostic event (zero `play_begin`, zero URL/secret leak). `application/octet-stream` and missing `Content-Type` pass through to magic-byte inspection / Symphonia.
+
+### 3. Bounded Structured Non-`2xx` Errors & `music.search` Differentiation
+
+- Non-`2xx` JSON responses (`application/json` or `*+json`) are read with a strict `<= 8 KiB` bound (`MAX_ERROR_BODY`). Both nested `{ "error": { "code", "message", "retryable" } }` and flat `{ "code", "message", "retryable" }` payloads are accepted.
+- Server `message` text is sanitized (control chars stripped, tokens/URLs/credentials redacted, truncated to `<= 200` chars) and **never spoken verbatim over TTS**.
+- **7 Canonical Error Codes**: `VIP_REQUIRED`, `GEO_BLOCKED`, `NOT_FOUND`, `RATE_LIMITED`, `UNSUPPORTED_FORMAT`, `UNAUTHORIZED`, and `UPSTREAM_ERROR` map to `MUSIC_*` codes with non-retryable clamping and concise Chinese TTS (`<= 40` chars). Non-JSON, `> 8 KiB`, empty, or unknown codes fall back to `MUSIC_HTTP`.
+- `music.search` returns `status: "online_error"` with `online_error` metadata and a concise Chinese `rendered_answer` instead of falsely reporting no matching tracks.
+
+### 4. Concurrent 3-Step Connection Probe (`POST /api/v0/config/services/music/test`)
+
+- `library` and `online` probes execute concurrently via `tokio::join!`; each online step is bounded to **`6 s`** (`HEALTH_PROBE_TIMEOUT`, `SEARCH_PROBE_TIMEOUT`, `STREAM_PROBE_TIMEOUT`), with a **`25 s`** console client timeout (`testMusic`):
+  1. **Health**: `GET /health` with automatic `404` fallback to `GET /v1/health` (requires JSON with `status: "ok"` (case-insensitive) or `ok: true`; rejects empty or non-JSON bodies with `MusicError::Response`, ignores unknown fields, and leaks no tokens/URLs).
+  2. **Search**: `GET /v1/search?q=...&limit=1` (0 valid hits passes with `stream_probe.status = "skipped"`).
+  3. **Bounded Stream Probe**: `GET /v1/stream/{id}` with `Range: bytes=0-4095` and prefix read capped at `4096` bytes (`read_prefix`, immediately dropping the response body even if a server ignores `Range` with a multi-MB `200 OK`), reusing `open_guarded_stream`, MIME rejection, and structured error parsing. Sniffs magic bytes (`ID3`/MPEG sync, `fLaC`, `RIFF..WAVE`, ISO BMFF `ftyp`, ADTS, `OggS`): rejects empty bodies and HTML/XML/HLS/JSON/plaintext with `MUSIC_STREAM_INVALID`; flags `OggS` as `status: "warn", sniff: "ogg"` because `hm-core` omits `ogg`/`vorbis`.
+
+### 5. Stale-Secret Cleanup (`PUT /api/v0/config/services/music` & `/api/v0/config/import`)
+
+- Blank/whitespace-only endpoints normalize to `None`.
+- Sending `online: null`, `library: null`, omitting a source, clearing an endpoint to blank, changing an endpoint's origin without supplying a new secret, or passing a whitespace-only secret deletes the stored `music.online.secret` / `music.library.secret` from SQLite while preserving Config Delivery v2 rollback semantics.

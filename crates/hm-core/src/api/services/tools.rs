@@ -72,10 +72,28 @@ pub(in crate::api) async fn config_music_put(
                 user: c.user.as_deref().unwrap_or_default().trim().into(),
             }),
     };
+    let library_cleared = body
+        .library
+        .as_ref()
+        .is_none_or(|c| c.endpoint.trim().is_empty());
+    let online_cleared = body
+        .online
+        .as_ref()
+        .is_none_or(|c| c.endpoint.trim().is_empty());
+    let library_secret = if library_cleared {
+        Some("")
+    } else {
+        body.library.as_ref().and_then(|c| c.secret.as_deref())
+    };
+    let online_secret = if online_cleared {
+        Some("")
+    } else {
+        body.online.as_ref().and_then(|c| c.secret.as_deref())
+    };
     match state.config.save_music_expected(
         cfg,
-        body.library.as_ref().and_then(|c| c.secret.as_deref()),
-        body.online.as_ref().and_then(|c| c.secret.as_deref()),
+        library_secret,
+        online_secret,
         "console",
         body.revision.as_deref(),
         body.online.as_ref().is_some_and(|c| c.user.is_none()),

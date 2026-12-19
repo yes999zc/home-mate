@@ -56,12 +56,26 @@ export interface MusicStatus {
   revision: string
 }
 
+export interface MusicStreamProbe {
+  status: 'ok' | 'warn' | 'skipped' | 'failed'
+  http_status?: number
+  media_type?: string | null
+  bytes_read: number
+  sniff?: string
+  code?: string
+  warning?: string | null
+  detail?: string
+}
+
 export interface MusicProbeSource {
   configured: boolean
   ok: boolean
   latency_ms: number
   count: number
   detail: string
+  health_path?: string | null
+  warning?: string | null
+  stream_probe?: MusicStreamProbe
 }
 
 export interface MusicProbe {
@@ -75,8 +89,8 @@ export interface MusicProbe {
 export interface MusicPatch {
   enabled: boolean
   prefer_local: boolean
-  library?: { endpoint: string; user: string; secret?: string }
-  online?: { endpoint: string; user?: string; secret?: string }
+  library?: { endpoint: string; user: string; secret?: string } | null
+  online?: { endpoint: string; user?: string; secret?: string } | null
   revision?: string
 }
 
@@ -94,7 +108,7 @@ export const testMusic = (opts?: RequestOptions) =>
   request<MusicProbe>(
     '/api/v0/config/services/music/test',
     { method: 'POST' },
-    { timeoutMs: 20000, ...opts },
+    { timeoutMs: 25000, ...opts },
   )
 
 // ── DLNA / Music Assistant Renderer ─────────────────────────────────────

@@ -1,6 +1,5 @@
 //! The music block (R1e, [music-service-20261112]): a household library
-//! (Subsonic/OpenSubsonic, e.g. Navidrome) and an online service (Personal
-//! Services).
+//! (Subsonic/OpenSubsonic, e.g. Navidrome) and an online service (`music-svc/v1`).
 //!
 //! Both optional, both user-configured. `prefer_local` is the RUI-local
 //! priority: a library hit is not followed by an online request. `secret` never
@@ -32,9 +31,9 @@ pub struct MusicConnection {
 }
 
 /// The music block (R1e, [music-service-20261112]): a household library
-/// (Subsonic/OpenSubsonic, e.g. Navidrome) and an online service (Personal
-/// Services). Both optional, both user-configured. `prefer_local` is the
-/// RUI-local priority: a library hit is not followed by an online request.
+/// (Subsonic/OpenSubsonic, e.g. Navidrome) and an online service (`music-svc/v1`).
+/// Both optional, both user-configured. `prefer_local` is the RUI-local
+/// priority: a library hit is not followed by an online request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MusicConfig {
     #[serde(default)]
@@ -97,8 +96,11 @@ impl MusicConfig {
         allow_loopback: bool,
     ) -> Result<Self, super::ConfigError> {
         for (which, connection) in [("library", &mut self.library), ("online", &mut self.online)] {
-            if let Some(connection) = connection {
-                connection.normalize_with(which, allow_loopback)?;
+            if let Some(conn) = connection {
+                conn.normalize_with(which, allow_loopback)?;
+                if conn.endpoint.is_empty() {
+                    *connection = None;
+                }
             }
         }
         Ok(self)

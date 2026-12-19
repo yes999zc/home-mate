@@ -92,6 +92,18 @@ fn read(store: &Store, c: &Connection, allow_repair: bool) -> store::Result<Musi
     })
 }
 
+fn endpoint_origin(conn: Option<&crate::config::MusicConnection>) -> Option<(String, String, u16)> {
+    let ep = conn?.endpoint.trim();
+    if ep.is_empty() {
+        return None;
+    }
+    let url = reqwest::Url::parse(ep).ok()?;
+    let scheme = url.scheme().to_ascii_lowercase();
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    Some((scheme, host, port))
+}
+
 impl ConfigDelivery {
     pub(crate) fn music_snapshot(
         store: &Store,
@@ -113,6 +125,12 @@ impl ConfigDelivery {
     ) -> Result<MusicStatus, ConfigError> {
         let allow_loopback = store.allows_loopback_public();
         let mut cfg = cfg.normalized_with(allow_loopback)?;
+        // Normalize whitespace-only secrets to "" (clear) so blank text is
+        // never stored with `secret_set: true`.
+        let proposed = [
+            proposed[0].map(|v| if v.trim().is_empty() { "" } else { v }),
+            proposed[1].map(str::trim),
+        ];
         let mut sealed = [None, None];
         for ((slot, key), value) in sealed.iter_mut().zip(KEYS).zip(proposed) {
             *slot = value
@@ -129,17 +147,26 @@ impl ConfigDelivery {
                     return Err(ConfigError::ServiceConflict { revision: actual });
                 }
             }
+            let previous: MusicConfig = decode(raw.as_deref()).unwrap_or_default();
             if let Some(online) = cfg.online.as_mut().filter(|_| preserve_online_user) {
-                let previous: MusicConfig = decode(raw.as_deref()).unwrap_or_default();
-                if let Some(previous) = previous.online {
-                    online.user = previous.user;
+                if let Some(prev_online) = previous.online.as_ref() {
+                    online.user = prev_online.user.clone();
                     online.normalize_with("online", allow_loopback)?;
                 }
             }
-            for ((name, value), change) in KEYS.into_iter().zip(sealed).zip(proposed) {
+            let origin_changed = [
+                endpoint_origin(previous.library.as_ref()) != endpoint_origin(cfg.library.as_ref()),
+                endpoint_origin(previous.online.as_ref()) != endpoint_origin(cfg.online.as_ref()),
+            ];
+            for (((name, value), change), changed_origin) in KEYS
+                .into_iter()
+                .zip(sealed)
+                .zip(proposed)
+                .zip(origin_changed)
+            {
                 if let Some(value) = value {
                     tx.execute("INSERT INTO secrets(name,value) VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value", params![name, value]).map_err(store::StoreError::from)?;
-                } else if change.is_some() {
+                } else if change.is_some() || changed_origin {
                     tx.execute("DELETE FROM secrets WHERE name=?1", [name]).map_err(store::StoreError::from)?;
                 }
             }

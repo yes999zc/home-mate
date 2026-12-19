@@ -13,7 +13,7 @@ use crate::tool::{
     ToolFact, ToolResult, ToolStatus,
 };
 
-use super::remote::{library_search, online_search, open_stream};
+use super::remote::{library_search, online_search};
 use super::{describe, MusicError, MusicRuntime, Source, Track, MAX_RESULTS};
 
 // --- tools -----------------------------------------------------------------
@@ -138,14 +138,30 @@ impl Tool for MusicSearchTool {
             Some(Source::Library | Source::Story | Source::Radio | Source::Dlna) => false,
             None => !library_available || (!cfg.prefer_local && !library_hit),
         };
+        let mut online_error: Option<MusicError> = None;
+        let online_conn = cfg
+            .online
+            .as_ref()
+            .filter(|c| !c.endpoint.trim().is_empty());
         if want_online {
-            if let (Some(conn), Some(token)) = (cfg.online.as_ref(), secrets.online.as_ref()) {
-                match online_search(&self.rt.client, conn, token, &query, limit).await {
+            if let Some(conn) = online_conn {
+                match online_search(
+                    &self.rt.client,
+                    conn,
+                    secrets.online.as_deref(),
+                    &query,
+                    limit,
+                )
+                .await
+                {
                     Ok(mut t) => {
                         tracks.append(&mut t);
                         used_online = true;
                     }
-                    Err(e) => notes.push(format!("online:{}", e.code())),
+                    Err(e) => {
+                        notes.push(format!("online:{}", e.code()));
+                        online_error = Some(e);
+                    }
                 }
             } else {
                 notes.push("online:not_configured".into());
@@ -158,40 +174,60 @@ impl Tool for MusicSearchTool {
         // source=library, got no_matches and asked the person to confirm an
         // online search the person had already asked for).
         let library_configured = cfg.library.is_some() && secrets.library.is_some();
-        let online_configured = cfg.online.is_some() && secrets.online.is_some();
-        let hint = if tracks.is_empty() && !library_configured && online_configured {
-            Value::String(
-                "本家庭没有配置曲库；用 source=auto 或 online 直接搜在线源，不要用 library".into(),
-            )
-        } else if tracks.is_empty() && !notes.is_empty() {
-            // An honest hint for the model: "本地没有" is a fact, and asking
-            // for online music is the person's decision.
-            Value::String(format!(
-                "没有命中（{}）；需要网络音乐会消耗在线服务配额，先问用户",
-                notes.join(", ")
-            ))
-        } else if tracks.is_empty() {
-            Value::String("没有命中：如实告诉用户没有这首歌".into())
+        let online_configured = online_conn.is_some();
+        let hint = if tracks.is_empty() {
+            if let Some(ref err) = online_error {
+                Value::String(format!(
+                    "在线音乐服务报错（{}）：{}；如实转告用户，不要说没找到这首歌",
+                    err.code(),
+                    err.tts_reason()
+                ))
+            } else if !library_configured && online_configured {
+                Value::String(
+                    "本家庭没有配置曲库；用 source=auto 或 online 直接搜在线源，不要用 library"
+                        .into(),
+                )
+            } else if !notes.is_empty() {
+                // An honest hint for the model: "本地没有" is a fact, and asking
+                // for online music is the person's decision.
+                Value::String(format!(
+                    "没有命中（{}）；需要网络音乐会消耗在线服务配额，先问用户",
+                    notes.join(", ")
+                ))
+            } else {
+                Value::String("没有命中：如实告诉用户没有这首歌".into())
+            }
         } else if source.is_none() && library_configured && !library_hit && used_online {
             Value::String("本地曲库没有搜到，已自动通过在线音乐源搜到结果；回复用户时自然说明「本地曲库没有搜到，帮你在线搜到了……」".into())
         } else {
             Value::Null
         };
+        let status = if !tracks.is_empty() {
+            "available"
+        } else if online_error.is_some() {
+            "online_error"
+        } else {
+            "no_matches"
+        };
+        let rendered_answer = if !tracks.is_empty() {
+            Value::Null
+        } else if let Some(ref err) = online_error {
+            json!(format!("{}。", err.tts_reason()))
+        } else {
+            json!("没找到这首歌，换个说法或说在线搜。")
+        };
         let value = json!({
-            "status": if tracks.is_empty() { "no_matches" } else { "available" },
+            "status": status,
             "tracks": tracks,
             "online_used": used_online,
+            "online_error": online_error.as_ref().map(MusicError::code),
             "library_configured": library_configured,
             "online_configured": online_configured,
             "hint": hint,
-            // M7 residual (2026-11-13): "no match" is an ANSWER, not a
-            // reason to explain. The core speaks this line and drops the
-            // model's prose (an empty result counts as a failed delivery).
-            "rendered_answer": if tracks.is_empty() {
-                json!("没找到这首歌，换个说法或说在线搜。")
-            } else {
-                Value::Null
-            },
+            // M7 residual (2026-11-13): "no match" (or an explicit online
+            // service error) is an ANSWER, not a reason to explain. The core
+            // speaks this line and drops the model's prose.
+            "rendered_answer": rendered_answer,
         });
         ToolResult::observed_ok(value)
     }
@@ -332,23 +368,34 @@ impl Tool for MusicPlayTool {
         }
 
         self.rt.register_control(&device, ctx.cancel_flag());
-        let resp = match open_stream(&self.rt.stream_client, &cfg, &secrets, &track).await {
+        let resp = match self.rt.open_track_stream(&cfg, &secrets, &track).await {
             Ok(r) => r,
             Err(e) => {
+                self.rt.note(
+                    "music_stream_rejected",
+                    json!({
+                        "device": device,
+                        "source": track.source.as_str(),
+                        "id": track.id,
+                        "title": track.title,
+                        "code": e.code(),
+                        "cause": e.diagnostic_detail().unwrap_or_else(|| e.code().to_string()),
+                    }),
+                );
                 // R2-BM5: a failed fetch still has a fact to speak — the core
-                // says "没有完成…的播放", never the model's paraphrase.
+                // says "没有完成…的播放：<concise reason>。", never the model's paraphrase.
                 let fact = ToolFact {
                     subject: format!("《{}》", track.title),
                     action: "play".into(),
                     basis: FactBasis::DeviceStage,
                     confirmed: false,
-                    detail: Some("取流失败，没有播放".into()),
+                    detail: Some(e.tts_reason().into()),
                     value: None,
                 };
                 return ToolResult::failed(
                     e.code(),
                     format!("取流失败：{} — 没有播放", describe(&e)),
-                    matches!(e, MusicError::Connection | MusicError::Http),
+                    e.retryable(),
                 )
                 .with_fact(fact);
             }

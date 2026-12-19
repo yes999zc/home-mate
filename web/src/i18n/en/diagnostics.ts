@@ -184,6 +184,8 @@ export default {
   evAssistantState: 'light state',
   evTtsPlayed: 'play submitted',
   evPlayStage: 'play receipt',
+  evMusicStreamOpen: 'stream open',
+  evMusicStreamRejected: 'stream rejected',
   evBargeIn: 'barge-in',
   evTurnEnd: 'turn end',
   evVolume: 'volume',

@@ -1091,8 +1091,24 @@ pub async fn apply_config_import(
                         Json(json!({ "error": format!("music: {e}") })),
                     )
                 })?;
-            let lib = secret("music.library.secret");
-            let online = secret("music.online.secret");
+            let lib = if cfg
+                .library
+                .as_ref()
+                .is_none_or(|c| c.endpoint.trim().is_empty())
+            {
+                Some(String::new())
+            } else {
+                secret("music.library.secret")
+            };
+            let online = if cfg
+                .online
+                .as_ref()
+                .is_none_or(|c| c.endpoint.trim().is_empty())
+            {
+                Some(String::new())
+            } else {
+                secret("music.online.secret")
+            };
             state
                 .config
                 .save_music(cfg, lib.as_deref(), online.as_deref(), actor)

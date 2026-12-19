@@ -17,6 +17,8 @@ const KIND_KEYS: Record<string, Key> = {
   tts_played: 'evTtsPlayed',
   play_stage: 'evPlayStage',
   play_finished: 'evPlayStage',
+  music_stream_open: 'evMusicStreamOpen',
+  music_stream_rejected: 'evMusicStreamRejected',
   button: 'evButton',
   button_stop: 'evButton',
   barge_in_stopped_plays: 'evBargeIn',
@@ -63,6 +65,10 @@ export function formatEvent(e: RingEvent): string {
     case 'play_stage':
     case 'play_finished':
       return `${s(e.play_id)} ${s(e.stage)}${e.played_ms ? ` (${n(e.played_ms)}ms)` : ''}`
+    case 'music_stream_open':
+      return `${s(e.device)} · ${s(e.source)} · HTTP ${n(e.status)}${e.content_type ? ` (${s(e.content_type)})` : ''}`
+    case 'music_stream_rejected':
+      return `${s(e.device)} · ${s(e.source)}${e.code ? ` · ${s(e.code)}` : ''}${e.cause ? ` (${s(e.cause)})` : ''}`
     case 'barge_in_stopped_plays':
       return `${s(e.reason)}: ${(e.plays as string[] | undefined)?.length ?? 0} plays`
     case 'barge_in_cancelled_task':

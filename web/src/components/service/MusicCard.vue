@@ -65,34 +65,57 @@ watch(
   { immediate: true },
 )
 
+function buildPatch(current: Draft, clearWhich?: 'library' | 'online') {
+  const libraryEndpoint = current.libraryEndpoint.trim()
+  const onlineEndpoint = current.onlineEndpoint.trim()
+  const onlineSecret = current.onlineSecret.trim()
+  return {
+    enabled: current.enabled,
+    prefer_local: current.prefer_local,
+    library: libraryEndpoint
+      ? {
+          endpoint: libraryEndpoint,
+          user: current.libraryUser.trim(),
+          ...(clearWhich === 'library'
+            ? { secret: '' }
+            : current.librarySecret
+              ? { secret: current.librarySecret }
+              : {}),
+        }
+      : null,
+    online: onlineEndpoint
+      ? {
+          endpoint: onlineEndpoint,
+          user: current.onlineUser.trim(),
+          ...(clearWhich === 'online'
+            ? { secret: '' }
+            : onlineSecret
+              ? { secret: onlineSecret }
+              : {}),
+        }
+      : null,
+    revision: current.revision || undefined,
+  }
+}
+
 async function save(): Promise<void> {
   if (!draft.value) return
   const current = draft.value
   await run(async () => {
-    const status = await putMusic(
-      {
-        enabled: current.enabled,
-        prefer_local: current.prefer_local,
-        library: current.libraryEndpoint
-          ? {
-              endpoint: current.libraryEndpoint.trim(),
-              user: current.libraryUser.trim(),
-              ...(current.librarySecret ? { secret: current.librarySecret } : {}),
-            }
-          : undefined,
-        online: current.onlineEndpoint
-          ? {
-              endpoint: current.onlineEndpoint.trim(),
-              user: current.onlineUser,
-              ...(current.onlineSecret ? { secret: current.onlineSecret } : {}),
-            }
-          : undefined,
-        revision: current.revision || undefined,
-      },
-      { timeoutMs: 10000 },
-    )
+    const status = await putMusic(buildPatch(current), { timeoutMs: 10000 })
     // The server returns the NEW revision; keeping the old one would make the
     // next save a 409.
+    draft.value = { ...fromStatus(status), librarySecret: '', onlineSecret: '' }
+    touched.value = false
+    await music.load()
+  })
+}
+
+async function clearSecret(which: 'library' | 'online'): Promise<void> {
+  if (!draft.value) return
+  const current = draft.value
+  await run(async () => {
+    const status = await putMusic(buildPatch(current, which), { timeoutMs: 10000 })
     draft.value = { ...fromStatus(status), librarySecret: '', onlineSecret: '' }
     touched.value = false
     await music.load()
@@ -163,6 +186,16 @@ function reload(): void {
             :placeholder="music.data.value?.library?.secret_set ? t('musicSecretSet') : t('musicSecretUnset')"
             @update:model-value="touched = true"
           />
+          <div v-if="music.data.value?.library?.secret_set" class="music__source-actions">
+            <button
+              type="button"
+              class="btn btn--danger"
+              :disabled="busy"
+              @click="clearSecret('library')"
+            >
+              {{ t('musicLibrarySecretClear') }}
+            </button>
+          </div>
         </div>
         <div class="music__source">
           <p class="music__source-title">{{ t('musicOnline') }}</p>
@@ -181,6 +214,16 @@ function reload(): void {
             :placeholder="music.data.value?.online?.secret_set ? t('musicSecretSet') : t('musicSecretUnset')"
             @update:model-value="touched = true"
           />
+          <div v-if="music.data.value?.online?.secret_set" class="music__source-actions">
+            <button
+              type="button"
+              class="btn btn--danger"
+              :disabled="busy"
+              @click="clearSecret('online')"
+            >
+              {{ t('musicOnlineSecretClear') }}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -195,8 +238,8 @@ function reload(): void {
         <span v-if="message" class="music__msg" :class="`music__msg--${tone}`">{{ message }}</span>
       </div>
 
-      <div v-if="probe" class="music__probe">
-        <Pill :tone="probe.ok ? 'ok' : 'danger'" size="sm" mono>
+      <div v-if="probe" class="music__probe" role="status" aria-live="polite">
+        <Pill :tone="probe.ok ? (probe.online.warning ? 'warn' : 'ok') : 'danger'" size="sm" mono>
           {{
             probe.ok
               ? t('musicTestOk', {
@@ -212,6 +255,36 @@ function reload(): void {
                       : probe.online.detail,
                 })
           }}
+        </Pill>
+        <span
+          v-if="
+            probe.online.configured &&
+            (probe.online.stream_probe?.status === 'ok' ||
+              probe.online.stream_probe?.status === 'warn')
+          "
+          class="music__probe-sub mono"
+        >
+          {{
+            t('musicStreamProbeOk', {
+              health: probe.online.health_path ?? '/health',
+              status: probe.online.stream_probe.http_status ?? 200,
+              sniff: probe.online.stream_probe.sniff ?? '',
+              bytes: probe.online.stream_probe.bytes_read,
+            })
+          }}
+        </span>
+        <span
+          v-else-if="probe.online.configured && probe.online.ok && probe.online.stream_probe?.status === 'skipped'"
+          class="music__probe-sub mono"
+        >
+          {{ t('musicStreamProbeSkipped', { health: probe.online.health_path ?? '/health' }) }}
+        </span>
+        <Pill
+          v-if="probe.online.warning || probe.online.stream_probe?.warning"
+          tone="warn"
+          size="sm"
+        >
+          {{ probe.online.warning || probe.online.stream_probe?.warning }}
         </Pill>
       </div>
       <p v-if="probeError" class="music__msg music__msg--error">{{ probeError }}</p>
@@ -249,6 +322,12 @@ function reload(): void {
   color: var(--ink-2);
 }
 
+.music__source-actions {
+  display: flex;
+  justify-content: flex-start;
+  padding-top: var(--sp-1);
+}
+
 .music__actions {
   display: flex;
   align-items: center;
@@ -272,6 +351,11 @@ function reload(): void {
   color: var(--on-accent);
 }
 
+.btn--danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
 .btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
@@ -285,6 +369,18 @@ function reload(): void {
 .music__msg--error {
   color: var(--danger);
   font-size: var(--fs-sm);
+}
+
+.music__probe {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.music__probe-sub {
+  color: var(--muted);
+  font-size: var(--fs-xs);
 }
 
 .muted {

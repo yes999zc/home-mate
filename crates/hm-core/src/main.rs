@@ -359,7 +359,9 @@ async fn async_main(data_dir: PathBuf, profile: hm_core::profile::RuntimeProfile
         hm_core::discovery::spawn_discovery_beacon(state.clone(), disc_cfg);
     }
 
-    // Built-in UPnP / DLNA DMR (dormant until `dlna.enabled = true`).
+    // Built-in UPnP / DLNA DMR (dormant until `dlna.enabled = true`) and
+    // music runtime self-loopback port guard.
+    state.music.set_http_port(bind.port());
     state.dlna.start_background(state.clone(), bind);
 
     // On drop-by-default Linux speaker firewalls (Dot2 emOS as root), ensure
@@ -380,6 +382,12 @@ async fn async_main(data_dir: PathBuf, profile: hm_core::profile::RuntimeProfile
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .unwrap_or_else(|e| panic!("cannot bind {bind}: {e}"));
+    state.music.set_http_port(
+        listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(bind.port()),
+    );
 
     // Keep the build marker in the binary: `hm-release pack` reads it from
     // .rodata so the manifest's build id cannot drift from the artifact.

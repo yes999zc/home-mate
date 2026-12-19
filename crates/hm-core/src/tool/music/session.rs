@@ -17,7 +17,6 @@ use super::decode::{
     select_media_decimation, spawn_decoder_with_hint, DecoderCancel, PcmBlock, PcmDecimator,
     StreamStop,
 };
-use super::remote::open_stream;
 use super::{
     describe, next_story_index, remote_play_ahead_budget_secs, MediaSession, MediaState,
     MediaStateEventKind, MusicError, MusicRuntime, RepeatMode, Source, Track, MEDIA_SESSION_TTL_MS,
@@ -1761,21 +1760,19 @@ impl MusicRuntime {
                 req = req.bearer_auth(tok.trim());
             }
         }
-        req.send()
-            .await
-            .map_err(|e| {
-                (
-                    "STORY_STREAM_ERROR".into(),
-                    format!("故事续播取流失败：{e}"),
-                )
-            })?
-            .error_for_status()
-            .map_err(|e| {
-                (
-                    "STORY_STREAM_ERROR".into(),
-                    format!("故事续播 HTTP 错误：{e}"),
-                )
-            })
+        let resp = req.send().await.map_err(|e| {
+            (
+                "STORY_STREAM_ERROR".into(),
+                format!("故事续播取流失败：{e}"),
+            )
+        })?;
+        if !resp.status().is_success() {
+            return Err((
+                "STORY_STREAM_ERROR".into(),
+                format!("故事续播 HTTP 错误：{}", resp.status().as_u16()),
+            ));
+        }
+        Ok(resp)
     }
 
     /// Start a `radio.play` live stream as a first-class `MediaSession`
@@ -1852,41 +1849,42 @@ impl MusicRuntime {
         core_http_port: u16,
     ) -> Result<reqwest::Response, (String, String)> {
         let allow_loopback = self.store.allows_loopback_public();
-        let mut current = uri.trim().to_string();
-        for _hop in 0..=5 {
-            let parsed = crate::dlna::validate_dlna_url(&current, allow_loopback, core_http_port)
-                .map_err(|e| ("DLNA_INVALID_URL".to_string(), e))?;
-            let resp = self
-                .story_stream_client
-                .get(parsed.clone())
-                .header(reqwest::header::ACCEPT, "*/*")
-                .header(reqwest::header::USER_AGENT, "HomeMate-DLNA/1.0")
-                .send()
-                .await
-                .map_err(|e| ("DLNA_HTTP".to_string(), format!("取流失败：{e}")))?;
-            if resp.status().is_redirection() {
-                let Some(loc) = resp
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                else {
-                    return Err(("DLNA_HTTP".into(), "重定向缺少 Location".into()));
-                };
-                let next = parsed
-                    .join(loc)
-                    .map_err(|e| ("DLNA_INVALID_URL".to_string(), e.to_string()))?;
-                current = next.to_string();
-                continue;
+        let opts = crate::tool::http::GuardedStreamOptions {
+            initial_url: uri.trim(),
+            initial_policy: crate::tool::http::OutboundPolicy::PublicOrLan { allow_loopback },
+            allow_loopback,
+            core_http_port,
+            max_hops: 5,
+            auth_headers: Vec::new(),
+            extra_headers: vec![
+                (reqwest::header::ACCEPT, "*/*".into()),
+                (reqwest::header::USER_AGENT, "HomeMate-DLNA/1.0".into()),
+            ],
+        };
+        crate::tool::http::open_guarded_stream(
+            &self.story_stream_client,
+            &self.public_stream_client,
+            &opts,
+        )
+        .await
+        .map_err(|err| match err {
+            crate::tool::http::GuardedStreamError::InvalidUrl(e) => {
+                ("DLNA_INVALID_URL".to_string(), e)
             }
-            if !resp.status().is_success() {
-                return Err((
-                    "DLNA_HTTP".to_string(),
-                    format!("音频源返回 HTTP {}", resp.status().as_u16()),
-                ));
+            crate::tool::http::GuardedStreamError::Transport(e) => {
+                ("DLNA_HTTP".to_string(), format!("取流失败：{e}"))
             }
-            return Ok(resp);
-        }
-        Err(("DLNA_HTTP".into(), "音频流重定向次数过多".into()))
+            crate::tool::http::GuardedStreamError::MissingRedirectLocation => {
+                ("DLNA_HTTP".into(), "重定向缺少 Location".into())
+            }
+            crate::tool::http::GuardedStreamError::TooManyRedirects { .. } => {
+                ("DLNA_HTTP".into(), "音频流重定向次数过多".into())
+            }
+            crate::tool::http::GuardedStreamError::HttpStatus(resp) => (
+                "DLNA_HTTP".to_string(),
+                format!("音频源返回 HTTP {}", resp.status().as_u16()),
+            ),
+        })
     }
 
     pub(crate) async fn start_radio(
@@ -1947,11 +1945,17 @@ impl MusicRuntime {
                 req = req.bearer_auth(tok.trim());
             }
         }
-        req.send()
+        let resp = req
+            .send()
             .await
-            .map_err(|e| ("RADIO_STREAM_ERROR".into(), format!("电台取流失败：{e}")))?
-            .error_for_status()
-            .map_err(|e| ("RADIO_STREAM_ERROR".into(), format!("电台 HTTP 错误：{e}")))
+            .map_err(|e| ("RADIO_STREAM_ERROR".into(), format!("电台取流失败：{e}")))?;
+        if !resp.status().is_success() {
+            return Err((
+                "RADIO_STREAM_ERROR".into(),
+                format!("电台 HTTP 错误：{}", resp.status().as_u16()),
+            ));
+        }
+        Ok(resp)
     }
 
     /// Open the stream for `tracks[index]` and start it at `start_ms`.
@@ -2006,9 +2010,23 @@ impl MusicRuntime {
                 let (cfg, secrets) = self
                     .ready()
                     .map_err(|e| (e.code().to_string(), describe(&e)))?;
-                let r = open_stream(&self.stream_client, &cfg, &secrets, &track)
+                let r = self
+                    .open_track_stream(&cfg, &secrets, &track)
                     .await
-                    .map_err(|e| (e.code().to_string(), format!("取流失败：{}", describe(&e))))?;
+                    .map_err(|e| {
+                        self.note(
+                            "music_stream_rejected",
+                            json!({
+                                "device": device,
+                                "source": track.source.as_str(),
+                                "id": track.id,
+                                "title": track.title,
+                                "code": e.code(),
+                                "cause": e.diagnostic_detail().unwrap_or_else(|| e.code().to_string()),
+                            }),
+                        );
+                        (e.code().to_string(), format!("取流失败：{}", describe(&e)))
+                    })?;
                 (r, start_ms)
             }
         };

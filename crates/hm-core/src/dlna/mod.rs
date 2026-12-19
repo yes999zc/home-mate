@@ -713,7 +713,7 @@ pub fn validate_dlna_url(
 ) -> Result<reqwest::Url, String> {
     let url = validate_outbound_url(raw, OutboundPolicy::PublicOrLan { allow_loopback })
         .map_err(|e| e.to_string())?;
-    reject_self_core_loopback(&url, core_http_port)?;
+    crate::tool::http::reject_self_core_loopback(&url, core_http_port)?;
     Ok(url)
 }
 
@@ -736,26 +736,6 @@ pub fn validate_gena_callback_url(
     if !url.username().is_empty() || url.password().is_some() {
         return Err("GENA callback URL must not contain userinfo".into());
     }
-    reject_self_core_loopback(&url, core_http_port)?;
+    crate::tool::http::reject_self_core_loopback(&url, core_http_port)?;
     Ok(url)
-}
-
-fn reject_self_core_loopback(url: &reqwest::Url, core_http_port: u16) -> Result<(), String> {
-    let port = url.port_or_known_default().unwrap_or(80);
-    if port != core_http_port {
-        return Ok(());
-    }
-    let host = url
-        .host_str()
-        .unwrap_or("")
-        .trim_matches(['[', ']'])
-        .trim_end_matches('.');
-    let host_lower = host.to_ascii_lowercase();
-    let is_loopback_host = host_lower == "localhost"
-        || host_lower.ends_with(".localhost")
-        || host.parse::<IpAddr>().is_ok_and(crate::net::is_loopback_ip);
-    if is_loopback_host {
-        return Err("URL must not target hm-core's own loopback port".into());
-    }
-    Ok(())
 }
