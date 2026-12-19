@@ -8,10 +8,10 @@ the R1 may switch ``wake_arbitration`` from ``observe`` to ``enforce``.
 Why 80 ms: during a real wake the arbiter fans its claim out to every peer
 concurrently and caps each peer request at ``min(window, 80 ms)``
 (``arbitration.rs`` ``Arbiter::exchange`` -> ``FleetService::wake_claim``).
-A peer answer that misses that budget is dead evidence. The owner-approved
-gate (``docs/luna/HANDOFF-NEXT.md``, household mesh item): run several hundred
-probes against EVERY speaker; switch to ``enforce`` only if the p95 is clearly
-below the 80 ms budget. This tool encodes "clearly below" as
+A peer answer that misses that budget is dead evidence. The household mesh
+readiness gate: run several hundred probes against EVERY speaker; switch to
+``enforce`` only if the p95 is clearly below the 80 ms budget. This tool
+encodes "clearly below" as
 ``p95 <= 0.75 * budget`` (60 ms), plus ``p99 <= 80 ms``, zero errors and at
 least 100 recorded probes per target.
 
